@@ -65,6 +65,25 @@ pub enum WorldProjection {
     Utm32(Utm32Projection),
 }
 
+// Upstream Arnis hands its Web Mercator frame straight to the helpers below.
+impl From<WebMercatorProjection> for WorldProjection {
+    fn from(p: WebMercatorProjection) -> Self {
+        Self::WebMercator(p)
+    }
+}
+
+impl From<&WebMercatorProjection> for WorldProjection {
+    fn from(p: &WebMercatorProjection) -> Self {
+        Self::WebMercator(*p)
+    }
+}
+
+impl From<&WorldProjection> for WorldProjection {
+    fn from(p: &WorldProjection) -> Self {
+        *p
+    }
+}
+
 impl WorldProjection {
     /// Block `(x, z)` as fractions; north is -Z.
     pub fn forward(&self, lat: f64, lon: f64) -> (f64, f64) {
@@ -99,6 +118,8 @@ pub struct ProjectionSpec {
     /// and a block rectangle are different areas there and the rectangle is
     /// the one that counts. Web Mercator derives it from the bbox as before.
     pub rect: Option<[i32; 4]>,
+    /// The parser leaves 3D model footprints as mapped: a One World that places models.
+    pub model_footprints: bool,
 }
 
 impl ProjectionSpec {
@@ -110,6 +131,7 @@ impl ProjectionSpec {
             scale,
             clip_pad: 0,
             rect: None,
+            model_footprints: false,
         }
     }
 
@@ -121,6 +143,7 @@ impl ProjectionSpec {
                 scale: args.scale,
                 clip_pad: crate::one_world::CLIP_PAD_BLOCKS,
                 rect: Some(run.rect),
+                model_footprints: args.use_3d,
             },
             None => Self {
                 kind: args.projection,
@@ -128,6 +151,7 @@ impl ProjectionSpec {
                 scale: args.scale,
                 clip_pad: 0,
                 rect: None,
+                model_footprints: false,
             },
         }
     }
@@ -177,6 +201,20 @@ impl ProjectionSpec {
             return *llbbox;
         };
         llbbox_for_rect(&self.frame(llbbox), &self.clip_bbox(&rect)).unwrap_or(*llbbox)
+    }
+
+    /// `xzbbox`, the untransformed frame of `llbbox`, cut down to the drawn shapes if any.
+    pub fn shaped(
+        &self,
+        llbbox: &LLBBox,
+        xzbbox: XZBBox,
+        shapes: Option<&crate::coordinate_system::geographic::LLShapes>,
+    ) -> Result<XZBBox, String> {
+        let Some(shapes) = shapes else {
+            return Ok(xzbbox);
+        };
+        let (transformer, _) = self.transformer(llbbox)?;
+        xzbbox.with_outline(transformer.transform_shapes(shapes))
     }
 
     pub fn clip_bbox(&self, xzbbox: &XZBBox) -> XZBBox {
@@ -317,9 +355,10 @@ pub fn enclosing_llbbox(
 /// so the two describe the same area; in UTM the bbox reaches a little past
 /// the rectangle's corners.
 pub fn snap_bbox_to_chunks(
-    proj: &WorldProjection,
+    proj: impl Into<WorldProjection>,
     llbbox: &LLBBox,
 ) -> Result<(XZBBox, LLBBox), String> {
+    let proj = &proj.into();
     let [x_w, x_e, z_n, z_s] = projected_edges(proj, llbbox);
     check_projected_edges([x_w, x_e, z_n, z_s])?;
 
@@ -374,7 +413,11 @@ pub fn snap_rect_to_chunks([x0, z0, x1, z1]: [i32; 4]) -> Result<XZBBox, String>
 }
 
 /// The lat/lon bbox covering a block rectangle, outer edges included.
-pub fn llbbox_for_rect(proj: &WorldProjection, xzbbox: &XZBBox) -> Result<LLBBox, String> {
+pub fn llbbox_for_rect(
+    proj: impl Into<WorldProjection>,
+    xzbbox: &XZBBox,
+) -> Result<LLBBox, String> {
+    let proj = &proj.into();
     match proj {
         WorldProjection::WebMercator(p) => LLBBox::new(
             p.lat_for_z(xzbbox.max_z() as f64 + 1.0),
@@ -480,6 +523,7 @@ mod tests {
             scale: 0.7,
             clip_pad: 0,
             rect: None,
+            model_footprints: false,
         };
         let (_, again) = spec.transformer(&eff).unwrap();
         assert_eq!(
@@ -583,6 +627,7 @@ mod tests {
             scale: 1.0,
             clip_pad: 0,
             rect: Some([48128, 56832, 49151, 57855]),
+            model_footprints: false,
         };
         let eff = llbbox_for_rect(&utm32(1.0), &rect).unwrap();
         let (t, again) = spec.transformer(&eff).unwrap();
@@ -634,6 +679,7 @@ mod tests {
             scale: 1.0,
             clip_pad: 64,
             rect: Some([48128, 57344, 49151, 58367]),
+            model_footprints: false,
         };
         let area = llbbox_for_rect(
             &utm32(1.0),
@@ -657,6 +703,7 @@ mod tests {
             scale: 1.0,
             clip_pad: 64,
             rect: None,
+            model_footprints: false,
         };
         let rect = XZBBox::rect_from_min_max(-160, 0, 159, 319).unwrap();
         let clip = spec.clip_bbox(&rect);

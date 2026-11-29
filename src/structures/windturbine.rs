@@ -86,6 +86,9 @@ fn fit(size: TurbineSize, scale: f64, base_y: i32, ceiling: i32) -> Option<(f64,
 /// Builds the turbine standing at (x, z). The rotor faces west, into the
 /// prevailing wind, with the blades at a different angle on every turbine.
 pub fn place(editor: &mut WorldEditor, x: i32, z: i32, tags: &HashMap<String, String>) {
+    if !editor.place_prop(super::Prop::Windturbine) {
+        return;
+    }
     let base = editor.get_absolute_y(x, 1, z);
     let Some((hub, radius)) = fit(
         size_from_tags(tags),

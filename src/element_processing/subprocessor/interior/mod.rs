@@ -13,7 +13,7 @@ pub use index::{Claim, InteriorUseIndex};
 pub use uses::{plan_interior, InteriorPlan, PlanInputs};
 
 use crate::block_definitions::*;
-use crate::element_processing::buildings::{cached_prop_block, BUILDING_PASSAGE_HEIGHT};
+use crate::element_processing::buildings::cached_prop_block;
 use crate::element_processing::subprocessor::buildings_loot::{themed_chest_loot, LootTheme};
 use crate::floodfill_cache::CoordinateBitmap;
 use crate::world_editor::WorldEditor;
@@ -37,6 +37,8 @@ pub struct InteriorRequest<'a> {
     pub plan: &'a InteriorPlan,
     pub abandoned: bool,
     pub passages: &'a CoordinateBitmap,
+    /// Rows the passages are open for over the floor.
+    pub passage_height: i32,
     /// Doors in the outer wall at ground level.
     pub entrances: &'a [Entry],
     /// Corners of the outline's bounding box.
@@ -103,7 +105,7 @@ pub fn generate_building_interior(editor: &mut WorldEditor, req: &InteriorReques
     } else {
         None
     };
-    let passage_top = req.start_y_offset + BUILDING_PASSAGE_HEIGHT.min(req.building_height);
+    let passage_top = req.start_y_offset + req.passage_height.min(req.building_height);
     let homes_fit = max_x - min_x + 1 >= 8 && max_z - min_z + 1 >= 8 && own.len() > 100;
 
     for (i, &floor_rel) in req.floor_levels.iter().enumerate() {
@@ -460,15 +462,52 @@ mod tests {
         let cache = FloodFillCache::new();
         let passages = CoordinateBitmap::new_empty();
         let road = CoordinateBitmap::new(xz);
-        let footprints = CoordinateBitmap::new(xz);
+        // As the real pipeline does: every building outline is in the footprint map.
+        let mut footprints = CoordinateBitmap::new(xz);
+        for element in elements {
+            if let ProcessedElement::Way(way) = element {
+                if !way.tags.contains_key("building") {
+                    continue;
+                }
+                let pts: Vec<(i32, i32)> = way.nodes.iter().map(|n| (n.x, n.z)).collect();
+                let (x0, x1) = (
+                    pts.iter().map(|p| p.0).min().unwrap_or(0),
+                    pts.iter().map(|p| p.0).max().unwrap_or(-1),
+                );
+                let (z0, z1) = (
+                    pts.iter().map(|p| p.1).min().unwrap_or(0),
+                    pts.iter().map(|p| p.1).max().unwrap_or(-1),
+                );
+                for x in x0..=x1 {
+                    for z in z0..=z1 {
+                        let (px, pz) = (x as f64 + 0.5, z as f64 + 0.5);
+                        let mut inside = false;
+                        for (a, b) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+                            let (ax, az, bx, bz) = (a.0 as f64, a.1 as f64, b.0 as f64, b.1 as f64);
+                            if (az > pz) != (bz > pz) && px < ax + (pz - az) * (bx - ax) / (bz - az)
+                            {
+                                inside = !inside;
+                            }
+                        }
+                        if inside || pts.contains(&(x, z)) {
+                            footprints.set(x, z);
+                        }
+                    }
+                }
+            }
+        }
         let groups: FnvHashMap<u64, Vec<u64>> = FnvHashMap::default();
         let index = InteriorUseIndex::build(elements, xz);
         let ctx = BuildingContext {
             flood_fill_cache: &cache,
             building_passages: &passages,
+            rail_passages: crate::element_processing::railways::RailPassages::none(),
             road_mask: &road,
             building_footprints: &footprints,
             group_members: &groups,
+            housing_relation_parts: &Default::default(),
+            neighbour_heights: crate::element_processing::buildings::no_neighbour_heights(),
+            inset_plan: crate::element_processing::buildings::no_inset_plan(),
             interior_uses: &index,
         };
         let args = interior_args();
@@ -515,12 +554,13 @@ mod tests {
         blocks.iter().filter(|b| b.name().ends_with(suffix)).count()
     }
 
-    /// Rows holding a floor slab across most of the footprint.
+    /// Rows holding a floor slab across most of the footprint, inside walls
+    /// that may stand a block in from the outline under a pitched roof's eave.
     fn floor_rows(editor: &WorldEditor, way: &ProcessedWay, max_y: i32) -> Vec<i32> {
         let (x0, x1, z0, z1) = bbox(way);
         let ring: Vec<(i32, i32)> = way.nodes.iter().map(|n| (n.x, n.z)).collect();
-        let cells: Vec<(i32, i32)> = (z0 + 1..z1)
-            .flat_map(|z| (x0 + 1..x1).map(move |x| (x, z)))
+        let cells: Vec<(i32, i32)> = (z0 + 2..z1 - 1)
+            .flat_map(|z| (x0 + 2..x1 - 1).map(move |x| (x, z)))
             .filter(|&(x, z)| index::covers(&ring, x, z))
             .collect();
         (0..max_y)
@@ -977,9 +1017,13 @@ mod tests {
         let ctx = BuildingContext {
             flood_fill_cache: &cache,
             building_passages: &passages,
+            rail_passages: crate::element_processing::railways::RailPassages::none(),
             road_mask: &road,
             building_footprints: &footprints,
             group_members: &groups,
+            housing_relation_parts: &Default::default(),
+            neighbour_heights: crate::element_processing::buildings::no_neighbour_heights(),
+            inset_plan: crate::element_processing::buildings::no_inset_plan(),
             interior_uses: InteriorUseIndex::empty(),
         };
         generate_buildings(
@@ -1124,6 +1168,12 @@ mod tests {
             let way = way_of(&elements);
             let (x0, x1, z0, z1) = bbox(way);
             let mut doors = 0;
+            // The walls stand on the outline, or a block in under an eave.
+            let (x0, x1, z0, z1) = if editor.get_block_absolute(x0, 2, (z0 + z1) / 2).is_some() {
+                (x0, x1, z0, z1)
+            } else {
+                (x0 + 1, x1 - 1, z0 + 1, z1 - 1)
+            };
             for (x, z) in (z0..=z1).flat_map(|z| (x0..=x1).map(move |x| (x, z))) {
                 let on_rim = x == x0 || x == x1 || z == z0 || z == z1;
                 let is_door = editor
@@ -1357,8 +1407,9 @@ mod tests {
             WHITE_CONCRETE,
             DAYLIGHT_DETECTOR,
         ];
-        for x in 30..=40 {
-            for z in 20..=28 {
+        // Inside the cafe's walls only: a wall may itself be white concrete.
+        for x in 31..40 {
+            for z in 21..28 {
                 for y in 1..=2 {
                     let b = editor.get_block_absolute(x, y, z);
                     assert!(
@@ -1387,6 +1438,14 @@ mod tests {
                             continue;
                         };
                         let inside = index::covers(&ring, x, z);
+                        // Sills and trim of the facade sit one block out from the wall.
+                        let facade_layer = !inside
+                            && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                                .iter()
+                                .any(|&(dx, dz)| index::covers(&ring, x + dx, z + dz));
+                        if facade_layer {
+                            continue;
+                        }
                         let name = b.name();
                         let furniture = name.ends_with("_stairs")
                             || name.ends_with("_wool")

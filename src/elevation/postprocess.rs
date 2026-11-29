@@ -45,10 +45,9 @@ const LEVEL_RUN_M: f64 = 30.0;
 /// Runs iteratively so that multi-pixel artifact clusters are eroded from the outside
 /// in — each pass fixes boundary pixels that have enough normal neighbors.
 ///
-/// Each pass reads from a row-snapshot of the grid taken at the top of the pass and
-/// writes only into the inner cells of `heights`, so the per-row work is independent
-/// and parallelised with rayon. On a 16k² grid (the worst case the elevation
-/// pipeline allows) this is the dominant elevation post-processing cost.
+/// Every cell of a pass reads the grid as the pass found it, and the repairs land after.
+/// Repairs are rare, so after the first pass only the cells that read a repaired one are
+/// judged again: the rest see the same inputs as before and reach the same verdict.
 ///
 /// `m_per_cell` keeps the erosion reach at a constant physical scale: the window is
 /// cell-based, so at tens of metres per cell (a capped grid, or a very low `--scale`)
@@ -72,92 +71,117 @@ pub fn repair_terrain_anomalies(heights: &mut [Vec<f64>], m_per_cell: f64) {
     let passes = if m_per_cell > 4.0 { 2 } else { 10 };
 
     let r = RADIUS as usize;
-    // Reuse the snapshot buffer across passes (saves ~128 MB/pass of allocs
-    // on a 4096² grid). The inner `clone_from` copies in place.
-    let mut snapshot: Vec<Vec<f64>> = heights.to_vec();
+    // The median cell (y, x) is repaired to, if it is an outlier.
+    let judge = |heights: &[Vec<f64>],
+                 y: usize,
+                 x: usize,
+                 (neighbors, abs_devs): &mut (Vec<f64>, Vec<f64>)|
+     -> Option<f64> {
+        let center = heights[y][x];
+        if !center.is_finite() {
+            return None;
+        }
+
+        neighbors.clear();
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for dy in -RADIUS..=RADIUS {
+            for dx in -RADIUS..=RADIUS {
+                if dy == 0 && dx == 0 {
+                    continue;
+                }
+                let v = heights[(y as i32 + dy) as usize][(x as i32 + dx) as usize];
+                if v.is_finite() {
+                    neighbors.push(v);
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+        }
+        if neighbors.len() < 8 {
+            return None;
+        }
+        // The median lies within the neighbours' range, so a centre within
+        // the threshold of both ends cannot deviate past it. Most terrain is
+        // that smooth, and this skips both selects there.
+        if center - lo <= abs_threshold && hi - center <= abs_threshold {
+            return None;
+        }
+
+        let mid = neighbors.len() / 2;
+        neighbors.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap());
+        let median = neighbors[mid];
+
+        abs_devs.clear();
+        abs_devs.extend(neighbors.iter().map(|&v| (v - median).abs()));
+        let mad_mid = abs_devs.len() / 2;
+        abs_devs.select_nth_unstable_by(mad_mid, |a, b| a.partial_cmp(b).unwrap());
+        let mad = abs_devs[mad_mid];
+
+        let deviation = (center - median).abs();
+        (deviation > abs_threshold && deviation > RELATIVE_FACTOR * mad.max(1.0)).then_some(median)
+    };
+    let scratch = || (Vec::with_capacity(24), Vec::with_capacity(24));
+
     let mut total_repaired = 0usize;
     let mut passes_ran = 0usize;
+    // Cells to judge in the next pass, a bit each in rows of `words`; None for all of them.
+    // A bitmap stays at one bit per cell however dense the repairs get.
+    let words = grid_w.div_ceil(64);
+    let mut candidates: Option<Vec<u64>> = None;
 
     for pass in 0..passes {
-        if pass > 0 {
-            // Refresh the snapshot to last pass's writes — also done in
-            // parallel because both sides are large contiguous allocs and
-            // the row-pair copy is independent.
-            snapshot
-                .par_iter_mut()
-                .zip(heights.par_iter())
-                .for_each(|(dst, src)| dst.clone_from(src));
-        }
-
-        // Stream writes directly into `heights` per row in parallel, reading
-        // from the immutable snapshot. Avoids buffering all changes in a Vec.
-        let snapshot_ref: &[Vec<f64>] = &snapshot;
-        let repaired: usize = heights
-            .par_iter_mut()
-            .enumerate()
-            .filter(|(y, _)| *y >= r && *y < grid_h - r)
-            .map_init(
-                || (Vec::with_capacity(24), Vec::with_capacity(24)),
-                |(neighbors, abs_devs), (y, row)| {
-                    let mut row_repaired = 0usize;
-                    for x in r..grid_w - r {
-                        let center = snapshot_ref[y][x];
-                        if !center.is_finite() {
-                            continue;
-                        }
-
-                        neighbors.clear();
-                        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-                        for dy in -RADIUS..=RADIUS {
-                            for dx in -RADIUS..=RADIUS {
-                                if dy == 0 && dx == 0 {
-                                    continue;
-                                }
-                                let v = snapshot_ref[(y as i32 + dy) as usize]
-                                    [(x as i32 + dx) as usize];
-                                if v.is_finite() {
-                                    neighbors.push(v);
-                                    lo = lo.min(v);
-                                    hi = hi.max(v);
-                                }
+        let grid: &[Vec<f64>] = heights;
+        let repairs: Vec<(u32, u32, f64)> = match &candidates {
+            None => (r..grid_h - r)
+                .into_par_iter()
+                .map_init(scratch, |buf, y| {
+                    (r..grid_w - r)
+                        .filter_map(|x| judge(grid, y, x, buf).map(|m| (y as u32, x as u32, m)))
+                        .collect::<Vec<_>>()
+                })
+                .flatten()
+                .collect(),
+            Some(bits) => bits
+                .par_chunks(words)
+                .enumerate()
+                .map_init(scratch, |buf, (y, row)| {
+                    let mut found = Vec::new();
+                    for (w, &word) in row.iter().enumerate() {
+                        let mut word = word;
+                        while word != 0 {
+                            let x = w * 64 + word.trailing_zeros() as usize;
+                            word &= word - 1;
+                            if let Some(m) = judge(grid, y, x, buf) {
+                                found.push((y as u32, x as u32, m));
                             }
                         }
-                        if neighbors.len() < 8 {
-                            continue;
-                        }
-                        // The median lies within the neighbours' range, so a centre within
-                        // the threshold of both ends cannot deviate past it. Most terrain is
-                        // that smooth, and this skips both selects there.
-                        if center - lo <= abs_threshold && hi - center <= abs_threshold {
-                            continue;
-                        }
-
-                        let mid = neighbors.len() / 2;
-                        neighbors.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap());
-                        let median = neighbors[mid];
-
-                        abs_devs.clear();
-                        abs_devs.extend(neighbors.iter().map(|&v| (v - median).abs()));
-                        let mad_mid = abs_devs.len() / 2;
-                        abs_devs.select_nth_unstable_by(mad_mid, |a, b| a.partial_cmp(b).unwrap());
-                        let mad = abs_devs[mad_mid];
-
-                        let deviation = (center - median).abs();
-                        if deviation > abs_threshold && deviation > RELATIVE_FACTOR * mad.max(1.0) {
-                            row[x] = median;
-                            row_repaired += 1;
-                        }
                     }
-                    row_repaired
-                },
-            )
-            .sum();
-
-        if repaired == 0 {
+                    found
+                })
+                .flatten()
+                .collect(),
+        };
+        if repairs.is_empty() {
             break;
         }
-        total_repaired += repaired;
+        for &(y, x, median) in &repairs {
+            heights[y as usize][x as usize] = median;
+        }
+        total_repaired += repairs.len();
         passes_ran = pass + 1;
+        if passes_ran == passes {
+            break;
+        }
+        let bits = candidates.get_or_insert_with(|| vec![0; words * grid_h]);
+        bits.fill(0);
+        for &(y, x, _) in &repairs {
+            let (y, x) = (y as usize, x as usize);
+            for ny in y.saturating_sub(r).max(r)..(y + r + 1).min(grid_h - r) {
+                for nx in x.saturating_sub(r).max(r)..(x + r + 1).min(grid_w - r) {
+                    bits[ny * words + nx / 64] |= 1 << (nx % 64);
+                }
+            }
+        }
     }
 
     if total_repaired > 0 {
@@ -235,7 +259,7 @@ pub fn apply_land_cover_repair(
     // surface (ESA-misclassified riverbank walls / piers / shoreline
     // structures kept at their DSM elevation). Without this, the downstream
     // renderer still sees them as water, can't place water above the real
-    // water level, and falls through to grass + shoreline sand — producing
+    // water level, and falls through to land ground, producing
     // visible embankments and grid-aligned ridges INSIDE the water body.
     //
     // After reclassification the water_distance grid must be refreshed so
@@ -489,7 +513,7 @@ fn level_water_surfaces(
             // tight bulk (near-zero IQR) even with a few noisy cells; a
             // river descending 5+ m over the bbox has a broad bulk because
             // roughly half the cells are at each end of the gradient.
-            let iqr = interquartile_range(&values);
+            let iqr = interquartile_range(&mut values);
 
             // In place: the mode below does not depend on the order.
             let fallback_median = {
@@ -778,11 +802,11 @@ fn smooth_sparse_field(cells: &[(u32, u32, f32)], sigma_cells: f64) -> Vec<f64> 
 /// Compute the interquartile range of a slice of elevations.
 /// Uses `select_nth_unstable_by` twice — O(n) total, no full sort.
 /// Returns 0.0 for slices with fewer than 4 elements.
-fn interquartile_range(values: &[f64]) -> f64 {
-    if values.len() < 4 {
+/// Reorders `v`; quantiles don't depend on the order, so no copy is made.
+fn interquartile_range(v: &mut [f64]) -> f64 {
+    if v.len() < 4 {
         return 0.0;
     }
-    let mut v = values.to_vec();
     let q1_idx = v.len() / 4;
     let q3_idx = (v.len() * 3) / 4;
     v.select_nth_unstable_by(q1_idx, |a, b| a.partial_cmp(b).unwrap());
@@ -2031,9 +2055,6 @@ fn smooth_built_up_gaussian(
         return;
     }
 
-    let h = heights.len();
-    let w = heights[0].len();
-
     // Early out: if there are no built-up cells, nothing to do.
     let built_up_count: usize = lc_grid
         .iter()
@@ -2044,52 +2065,143 @@ fn smooth_built_up_gaussian(
         return;
     }
 
-    // Blur the binary built-up mask -> feathered weights with a smooth 0..1 falloff
-    // across the built-up boundary. Without this we'd get a visible seam. The mask is
-    // read straight out of lc_grid and kept as f32: it is only ever a lerp weight.
-    // Mask blur is the first half of this step's progress, heights blur the second.
-    let feathered_mask =
-        gaussian_blur_mask_to_f32_reported(lc_grid, LC_BUILT_UP, w, h, sigma_cells, &|f| {
-            report(0.5 * f)
-        });
-
-    // Blur the heights with *water-surface* cells read as NaN so they don't
-    // contribute. Without this the blur averages water (low) into nearby built-up
-    // cells and produces a visible "rising ramp" from water into the city, the
-    // coastal artifact we already fix with the explicit pull-down pass. Using
-    // is_water_surface (not LC_WATER) means canyon wall cells misclassified as
-    // water still contribute like the terrain they actually are.
-    let blurred_heights =
-        gaussian_blur_heights_masked(heights, is_water_surface, sigma_cells, &|f| {
-            report(0.5 + 0.5 * f)
-        });
-
-    // Blend through the feathered mask. Water-surface cells are skipped so
-    // the leveled water surface from the previous pass survives intact.
-    let mut total_influenced = 0usize;
-    for y in 0..h {
-        for x in 0..w {
-            if is_water_surface[y][x] {
-                continue;
-            }
-            let m = (feathered_mask[y][x] as f64).clamp(0.0, 1.0);
-            if m <= 1.0e-4 {
-                continue;
-            }
-            let orig = heights[y][x];
-            let blur = blurred_heights[y][x];
-            if !orig.is_finite() || !blur.is_finite() {
-                continue;
-            }
-            heights[y][x] = (1.0 - m) * orig + m * blur;
-            total_influenced += 1;
-        }
-    }
+    let total_influenced = blend_built_up_blur(
+        heights,
+        lc_grid,
+        is_water_surface,
+        sigma_cells,
+        SMOOTH_BAND_ROWS,
+        report,
+    );
 
     eprintln!(
         "Land cover repair: built-up Gaussian smoothing σ={:.2} cells applied to {} built-up + feathered cells ({} core built-up cells)",
         sigma_cells, total_influenced, built_up_count
     );
+}
+
+/// Blends the blurred heights into `heights` through the blurred built-up mask and
+/// returns how many cells it moved.
+///
+/// The mask blurred into a 0..1 weight feathers the boundary, so no seam shows. The
+/// heights are blurred with water-surface cells read as NaN: water would otherwise ramp
+/// up into the city. Both blurs are separable and made `band_rows` rows at a time, so
+/// neither is held for the whole grid; the result is the same to the bit.
+fn blend_built_up_blur(
+    heights: &mut [Vec<f64>],
+    lc_grid: &[Vec<u8>],
+    is_water_surface: &[Vec<bool>],
+    sigma_cells: f64,
+    band_rows: usize,
+    report: &dyn Fn(f64),
+) -> usize {
+    let h = heights.len();
+    let w = heights.first().map_or(0, Vec::len);
+    let kernel_size: usize = (sigma_cells * 3.0).ceil() as usize * 2 + 1;
+    let kernel = create_gaussian_kernel(kernel_size, sigma_cells);
+    let half = kernel_size as i32 / 2;
+    let reach = half as usize;
+
+    // Horizontal blurs of rows `first..`, made before any blend touched them.
+    let mut rows_h: VecDeque<Vec<f64>> = VecDeque::new();
+    let mut rows_m: VecDeque<Vec<f64>> = VecDeque::new();
+    let mut first = 0usize;
+    let mut total_influenced = 0usize;
+    let mut y0 = 0usize;
+    while y0 < h {
+        let y1 = (y0 + band_rows.max(1)).min(h);
+        let (lo, hi) = (y0.saturating_sub(reach), (y1 + reach).min(h));
+        while first < lo {
+            rows_h.pop_front();
+            rows_m.pop_front();
+            first += 1;
+        }
+        let made: Vec<(Vec<f64>, Vec<f64>)> = (first + rows_h.len()..hi)
+            .into_par_iter()
+            .map(|y| {
+                let (row, water) = (&heights[y], &is_water_surface[y]);
+                let blurred = blur_line(
+                    w,
+                    &kernel,
+                    half,
+                    |i| if water[i] { f64::NAN } else { row[i] },
+                );
+                let built: Vec<f64> = lc_grid[y][..w]
+                    .iter()
+                    .map(|&c| if c == LC_BUILT_UP { 1.0 } else { 0.0 })
+                    .collect();
+                (blurred, blur_values(&built, &kernel, half, true))
+            })
+            .collect();
+        for (blurred, built) in made {
+            rows_h.push_back(blurred);
+            rows_m.push_back(built);
+        }
+
+        // Each output reads only its own window, so a band's columns give what the
+        // whole grid's would.
+        let band = (y0 - lo)..(y1 - lo);
+        let groups: Vec<(usize, Vec<f64>, Vec<f64>)> = (0..w)
+            .step_by(BLUR_GROUP)
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|gx| {
+                let gw = BLUR_GROUP.min(w - gx);
+                let gather = |rows: &VecDeque<Vec<f64>>, binary: bool| {
+                    let mut cols: Vec<Vec<f64>> = vec![Vec::with_capacity(rows.len()); gw];
+                    for row in rows {
+                        for (c, col) in cols.iter_mut().enumerate() {
+                            col.push(row[gx + c]);
+                        }
+                    }
+                    let cols: Vec<Vec<f64>> = cols
+                        .iter()
+                        .map(|col| blur_values_range(col, &kernel, half, binary, band.clone()))
+                        .collect();
+                    let mut out = Vec::with_capacity(band.len() * gw);
+                    for y in 0..band.len() {
+                        out.extend(cols.iter().map(|col| col[y]));
+                    }
+                    out
+                };
+                (gx, gather(&rows_h, false), gather(&rows_m, true))
+            })
+            .collect();
+
+        // Blend through the feathered mask, kept as f32 as before; the leveled water
+        // surface is left as it is.
+        total_influenced += heights[y0..y1]
+            .par_iter_mut()
+            .enumerate()
+            .map(|(r, row)| {
+                let water = &is_water_surface[y0 + r];
+                let mut n = 0usize;
+                for (gx, blurred, built) in &groups {
+                    let gw = blurred.len() / band.len();
+                    for c in 0..gw {
+                        let x = gx + c;
+                        if water[x] {
+                            continue;
+                        }
+                        let m = f64::from(built[r * gw + c] as f32).clamp(0.0, 1.0);
+                        if m <= 1.0e-4 {
+                            continue;
+                        }
+                        let (orig, blur) = (row[x], blurred[r * gw + c]);
+                        if !orig.is_finite() || !blur.is_finite() {
+                            continue;
+                        }
+                        row[x] = (1.0 - m) * orig + m * blur;
+                        n += 1;
+                    }
+                }
+                n
+            })
+            .sum::<usize>();
+        y0 = y1;
+        report(y0 as f64 / h as f64);
+    }
+    total_influenced
 }
 
 /// 2D Gaussian blur (separable: horizontal then vertical pass).
@@ -2140,7 +2252,8 @@ fn gaussian_blur_grid_reported(
 
 /// `gaussian_blur_grid_reported` over `heights` with every `masked` cell read as NaN,
 /// so it contributes nothing. Identical output to blurring a pre-built masked copy,
-/// without allocating one.
+/// without allocating one. The reference the banded built-up smoothing is tested against.
+#[cfg(test)]
 fn gaussian_blur_heights_masked(
     heights: &[Vec<f64>],
     masked: &[Vec<bool>],
@@ -2191,45 +2304,164 @@ fn gaussian_blur_heights_masked(
 /// rayon barriers cost nothing measurable.
 const BLUR_CHUNKS: usize = 10;
 
+/// Columns gathered per task: one cache line per row instead of one per cell.
+const BLUR_GROUP: usize = 8;
+
+/// Rows the built-up smoothing blends per band. Its blurs are held for one band and the
+/// kernel's reach either side, never for the whole grid.
+const SMOOTH_BAND_ROWS: usize = 512;
+
 /// One separable pass over a line of `len` samples. `get` supplies the source value so
 /// a caller can synthesise masked-out cells without materialising a copy of the grid.
 /// Edges are handled by renormalizing over the valid samples.
 #[inline]
 fn blur_line(len: usize, kernel: &[f64], half: i32, get: impl Fn(usize) -> f64) -> Vec<f64> {
-    let line_len = len as i32;
     let vals: Vec<f64> = (0..len).map(get).collect();
-    let bad = prefix_counts(&vals, |v| !v.is_finite());
+    blur_values(&vals, kernel, half, false)
+}
+
+/// `blur_line` over `vals`. With `binary`, a window of all 0.0 or all 1.0 takes its exact
+/// answer (see `window_hits`) instead of the full kernel.
+fn blur_values(vals: &[f64], kernel: &[f64], half: i32, binary: bool) -> Vec<f64> {
+    blur_values_range(vals, kernel, half, binary, 0..vals.len())
+}
+
+/// `blur_values` for the outputs in `range` only, each the same as the full call's.
+fn blur_values_range(
+    vals: &[f64],
+    kernel: &[f64],
+    half: i32,
+    binary: bool,
+    range: std::ops::Range<usize>,
+) -> Vec<f64> {
+    let len = vals.len();
+    let bad = prefix_counts(vals, |v| !v.is_finite());
+    let uniform = binary.then(|| {
+        (
+            prefix_counts(vals, |&v| v == 1.0),
+            prefix_counts(vals, |&v| v == 0.0),
+        )
+    });
     // Same additions in the same order as the edge path's `wsum`, so interior output is bit-identical.
     let full_wsum = kernel.iter().fold(0.0, |acc, &k| acc + k);
     let h = half as usize;
-    (0..len)
-        .map(|i| {
-            if i >= h && i + h < len && bad[i + h + 1] == bad[i - h] {
-                let mut sum = 0.0;
-                for (&k, &v) in kernel.iter().zip(&vals[i - h..=i + h]) {
-                    sum += v * k;
-                }
-                return sum / full_wsum;
+    // Interior cells are summed LANES at a time, each with its own accumulator and tap
+    // order, so the output is unchanged but the add chains overlap instead of queueing.
+    const LANES: usize = 8;
+    let mut out = Vec::with_capacity(range.len());
+    let mut i = range.start;
+    while i < range.end {
+        if let Some((ones, zeros)) = &uniform {
+            let (n, window) = window_hits(ones, i, half, len);
+            if n == window {
+                out.push(1.0);
+                i += 1;
+                continue;
             }
-            let mut sum = 0.0;
-            let mut wsum = 0.0;
+            let (n, window) = window_hits(zeros, i, half, len);
+            if n == window {
+                out.push(0.0);
+                i += 1;
+                continue;
+            }
+        }
+        if i >= h
+            && i + LANES + h <= len
+            && i + LANES <= range.end
+            && bad[i + LANES + h] == bad[i - h]
+        {
+            let window = &vals[i - h..i + LANES + h];
+            let mut sums = [0.0f64; LANES];
             for (j, &k) in kernel.iter().enumerate() {
-                let idx = i as i32 + j as i32 - half;
-                if idx >= 0 && idx < line_len {
-                    let v = vals[idx as usize];
-                    if v.is_finite() {
-                        sum += v * k;
-                        wsum += k;
-                    }
+                for (sum, &v) in sums.iter_mut().zip(&window[j..j + LANES]) {
+                    *sum += v * k;
                 }
             }
-            if wsum > 0.0 {
-                sum / wsum
-            } else {
-                f64::NAN
+            out.extend(sums.map(|sum| sum / full_wsum));
+            i += LANES;
+            continue;
+        }
+        if i >= h && i + h < len && bad[i + h + 1] == bad[i - h] {
+            let mut sum = 0.0;
+            for (&k, &v) in kernel.iter().zip(&vals[i - h..=i + h]) {
+                sum += v * k;
             }
+            out.push(sum / full_wsum);
+            i += 1;
+            continue;
+        }
+        let mut sum = 0.0;
+        let mut wsum = 0.0;
+        for (j, &k) in kernel.iter().enumerate() {
+            let idx = i as i32 + j as i32 - half;
+            if idx >= 0 && (idx as usize) < len {
+                let v = vals[idx as usize];
+                if v.is_finite() {
+                    sum += v * k;
+                    wsum += k;
+                }
+            }
+        }
+        out.push(if wsum > 0.0 { sum / wsum } else { f64::NAN });
+        i += 1;
+    }
+    out
+}
+
+/// Blurs columns `x0..x1` of `src` as (first column, row-major values of up to eight
+/// columns). Columns are gathered eight at a time: one cache line per row instead of one
+/// per cell.
+fn blur_column_chunk(
+    src: &[Vec<f64>],
+    x0: usize,
+    x1: usize,
+    kernel: &[f64],
+    half: i32,
+    binary: bool,
+) -> Vec<(usize, Vec<f64>)> {
+    (x0..x1)
+        .step_by(BLUR_GROUP)
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|gx| {
+            let gw = BLUR_GROUP.min(x1 - gx);
+            let mut cols: Vec<Vec<f64>> = vec![Vec::with_capacity(src.len()); gw];
+            for row in src {
+                for (c, col) in cols.iter_mut().enumerate() {
+                    col.push(row[gx + c]);
+                }
+            }
+            let cols: Vec<Vec<f64>> = cols
+                .iter()
+                .map(|col| blur_values(col, kernel, half, binary))
+                .collect();
+            let mut rows = Vec::with_capacity(src.len() * gw);
+            for y in 0..src.len() {
+                rows.extend(cols.iter().map(|col| col[y]));
+            }
+            (gx, rows)
         })
         .collect()
+}
+
+/// Writes `blur_column_chunk` output into `dst`, a row per task.
+fn store_column_chunk<T: Send>(
+    dst: &mut [Vec<T>],
+    groups: &[(usize, Vec<f64>)],
+    cast: impl Fn(f64) -> T + Sync,
+) {
+    let h = dst.len();
+    dst.par_iter_mut().enumerate().for_each(|(y, row)| {
+        for (gx, vals) in groups {
+            let gw = vals.len() / h;
+            for (cell, &v) in row[*gx..gx + gw]
+                .iter_mut()
+                .zip(&vals[y * gw..(y + 1) * gw])
+            {
+                *cell = cast(v);
+            }
+        }
+    });
 }
 
 /// Vertical half of the separable blur, written back over the horizontal result.
@@ -2247,33 +2479,8 @@ fn gaussian_blur_vertical_in_place(
     let mut x0 = 0usize;
     while x0 < w {
         let x1 = (x0 + col_chunk).min(w);
-        let blurred: Vec<(usize, Vec<f64>)> = {
-            let src: &[Vec<f64>] = after_h;
-            // Columns are gathered eight at a time: one cache line per row instead of one per cell.
-            const GROUP: usize = 8;
-            (x0..x1)
-                .step_by(GROUP)
-                .collect::<Vec<_>>()
-                .into_par_iter()
-                .flat_map_iter(|gx| {
-                    let gw = GROUP.min(x1 - gx);
-                    let mut cols: Vec<Vec<f64>> = vec![Vec::with_capacity(src.len()); gw];
-                    for row in src {
-                        for (c, col) in cols.iter_mut().enumerate() {
-                            col.push(row[gx + c]);
-                        }
-                    }
-                    cols.into_iter().enumerate().map(move |(c, column)| {
-                        (gx + c, blur_line(column.len(), kernel, half, |i| column[i]))
-                    })
-                })
-                .collect()
-        };
-        for (x, col) in blurred {
-            for (y, v) in col.into_iter().enumerate() {
-                after_h[y][x] = v;
-            }
-        }
+        let groups = blur_column_chunk(after_h, x0, x1, kernel, half, false);
+        store_column_chunk(after_h, &groups, |v| v);
         x0 = x1;
         report(0.5 + 0.5 * (x0 as f64 / w as f64));
     }
@@ -2317,46 +2524,18 @@ pub(crate) fn gaussian_blur_mask_to_f32_reported(
         return vec![Vec::new(); h];
     }
 
-    const CHUNKS: usize = 10;
-
-    // Horizontal pass: rows are independent, mask read on the fly.
-    let row_chunk = h.div_ceil(CHUNKS);
+    // Horizontal pass: rows are independent.
+    let row_chunk = h.div_ceil(BLUR_CHUNKS);
     let mut after_h: Vec<Vec<f64>> = Vec::with_capacity(h);
     for rows in grid[..h].chunks(row_chunk) {
         let mut part: Vec<Vec<f64>> = rows
             .par_iter()
             .map(|row| {
-                let len = row.len().min(width);
-                let row_len = len as i32;
-                let hits = prefix_counts(&row[..len], |&c| c == target);
-                (0..len)
-                    .map(|i| {
-                        match window_hits(&hits, i, half, len) {
-                            (0, _) => return 0.0,
-                            (n, window) if n == window => return 1.0,
-                            _ => {}
-                        }
-                        let mut sum = 0.0;
-                        let mut wsum = 0.0;
-                        for (j, &k) in kernel.iter().enumerate() {
-                            let idx = i as i32 + j as i32 - half;
-                            if idx >= 0 && idx < row_len {
-                                let v = if row[idx as usize] == target {
-                                    1.0
-                                } else {
-                                    0.0
-                                };
-                                sum += v * k;
-                                wsum += k;
-                            }
-                        }
-                        if wsum > 0.0 {
-                            sum / wsum
-                        } else {
-                            f64::NAN
-                        }
-                    })
-                    .collect()
+                let vals: Vec<f64> = row[..row.len().min(width)]
+                    .iter()
+                    .map(|&c| if c == target { 1.0 } else { 0.0 })
+                    .collect();
+                blur_values(&vals, &kernel, half, true)
             })
             .collect();
         after_h.append(&mut part);
@@ -2364,55 +2543,13 @@ pub(crate) fn gaussian_blur_mask_to_f32_reported(
     }
 
     // Vertical pass: f64 throughout, cast only on store.
-    let col_chunk = w.div_ceil(CHUNKS);
+    let col_chunk = w.div_ceil(BLUR_CHUNKS);
     let mut out: Vec<Vec<f32>> = vec![vec![0.0; w]; h];
     let mut x0 = 0usize;
     while x0 < w {
         let x1 = (x0 + col_chunk).min(w);
-        let blurred: Vec<(usize, Vec<f32>)> = (x0..x1)
-            .into_par_iter()
-            .map(|x| {
-                let column: Vec<f64> = after_h.iter().map(|row| row[x]).collect();
-                let col_len = column.len() as i32;
-                let ones = prefix_counts(&column, |&v| v == 1.0);
-                let zeros = prefix_counts(&column, |&v| v == 0.0);
-                let col: Vec<f32> = (0..column.len())
-                    .map(|y| {
-                        let (n, window) = window_hits(&ones, y, half, column.len());
-                        if n == window {
-                            return 1.0;
-                        }
-                        let (n, window) = window_hits(&zeros, y, half, column.len());
-                        if n == window {
-                            return 0.0;
-                        }
-                        let mut sum = 0.0;
-                        let mut wsum = 0.0;
-                        for (j, &k) in kernel.iter().enumerate() {
-                            let idx = y as i32 + j as i32 - half;
-                            if idx >= 0 && idx < col_len {
-                                let v = column[idx as usize];
-                                if v.is_finite() {
-                                    sum += v * k;
-                                    wsum += k;
-                                }
-                            }
-                        }
-                        if wsum > 0.0 {
-                            (sum / wsum) as f32
-                        } else {
-                            f64::NAN as f32
-                        }
-                    })
-                    .collect();
-                (x, col)
-            })
-            .collect();
-        for (x, col) in blurred {
-            for (y, v) in col.into_iter().enumerate() {
-                out[y][x] = v;
-            }
-        }
+        let groups = blur_column_chunk(&after_h, x0, x1, &kernel, half, true);
+        store_column_chunk(&mut out, &groups, |v| v as f32);
         x0 = x1;
         report(0.5 + 0.5 * (x0 as f64 / w as f64));
     }
@@ -2708,13 +2845,179 @@ pub enum AffinePolicy {
 /// Most headroom `FitWithHeadroom` keeps below the lowest cell.
 const HEADROOM_MAX_BLOCKS: f64 = 96.0;
 
-fn terrain_ceiling(disable_height_limit: bool, extended_max_y: i32) -> i32 {
+pub(crate) fn terrain_ceiling(disable_height_limit: bool, extended_max_y: i32) -> i32 {
     let effective_max_y = if disable_height_limit {
         extended_max_y
     } else {
         MAX_Y
     };
     effective_max_y - TERRAIN_HEIGHT_BUFFER
+}
+
+/// The fit `derive_affine` makes under `ceiling`: the base level, sunk towards
+/// `min_ground_level` when the relief needs it, and the relief in blocks.
+fn fit_geometry(
+    height_range: f64,
+    scale: f64,
+    ceiling: i32,
+    ground_level: i32,
+    min_ground_level: i32,
+    disable_height_limit: bool,
+) -> (i32, f64) {
+    let ideal_scaled_range: f64 = height_range * scale;
+    // Sink the terrain base to reach the extended floor, but only as far as the relief
+    // actually needs. Blindly sinking would drop a low-relief bbox thousands of blocks down
+    // with an empty sky above it; not sinking at all would waste the pack's lower half.
+    // Only ever fires with the extended floor: callers pass min_ground_level == ground_level
+    // otherwise, so an explicit --ground-level is never silently overridden.
+    let ground_level = if disable_height_limit
+        && min_ground_level < ground_level
+        && ideal_scaled_range.is_finite()
+    {
+        let needed = ideal_scaled_range.ceil() as i32;
+        (ceiling.saturating_sub(needed)).clamp(min_ground_level, ground_level)
+    } else {
+        ground_level
+    };
+    let available_y_range: f64 = (ceiling - ground_level) as f64;
+    let scaled_range = if ideal_scaled_range <= available_y_range {
+        ideal_scaled_range
+    } else {
+        let compression_factor: f64 = available_y_range / height_range;
+        height_range * compression_factor
+    };
+    (ground_level, scaled_range)
+}
+
+/// Blocks `FitWithHeadroom` lifts the terrain by, leaving room below for lower neighbours.
+fn headroom_margin(ceiling: i32, ground_level: i32, scaled_range: f64) -> f64 {
+    let free = (ceiling - ground_level) as f64 - scaled_range;
+    (free * 0.5).min(HEADROOM_MAX_BLOCKS).floor().max(0.0)
+}
+
+/// Blocks to take off the top of the height fit so each model, `height_m` tall at
+/// `model_scale` blocks per metre on terrain of `ground_m`, ends under the build
+/// limit; the terrain buffer counts as room. Zero when no model needs it. Solved
+/// against the fit itself: a lower ceiling lowers a model by less than the
+/// reserve unless it stands on the highest terrain.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn top_reserve_for(
+    heights: &[Vec<f64>],
+    models: &[(f64, f64)],
+    scale: f64,
+    model_scale: f64,
+    ground_level: i32,
+    min_ground_level: i32,
+    disable_height_limit: bool,
+    extended_max_y: i32,
+    headroom: bool,
+) -> i32 {
+    if models.is_empty() {
+        return 0;
+    }
+    let (lo, hi) = heights
+        .iter()
+        .flatten()
+        .filter(|h| h.is_finite())
+        .fold((f64::MAX, f64::MIN), |(a, b), &h| (a.min(h), b.max(h)));
+    if lo > hi {
+        return 0;
+    }
+    let range = hi - lo;
+    let ceiling = terrain_ceiling(disable_height_limit, extended_max_y);
+    let limit = (ceiling + TERRAIN_HEIGHT_BUFFER - 2) as f64;
+    let model_top = |reserve: i32| {
+        let top = ceiling - reserve;
+        let (base, scaled) = fit_geometry(
+            range,
+            scale,
+            top,
+            ground_level,
+            min_ground_level,
+            disable_height_limit,
+        );
+        let bpm = if range > 0.0 { scaled / range } else { 0.0 };
+        let lift = if headroom {
+            headroom_margin(top, base, scaled)
+        } else {
+            0.0
+        };
+        models
+            .iter()
+            .map(|&(ground_m, height_m)| {
+                base as f64 + lift + (ground_m - lo) * bpm + height_m * model_scale
+            })
+            .fold(f64::MIN, f64::max)
+    };
+    if model_top(0) <= limit {
+        return 0;
+    }
+    // Never more than half the column, or the terrain would flatten to nothing.
+    let cap = (ceiling - ground_level).max(0) / 2;
+    // Model tops only fall as the reserve grows, so the smallest that fits is a bisection.
+    let (mut fits, mut short) = (cap, 0);
+    if model_top(cap) > limit {
+        return cap;
+    }
+    while fits - short > 1 {
+        let mid = (fits + short) / 2;
+        if model_top(mid) <= limit {
+            fits = mid;
+        } else {
+            short = mid;
+        }
+    }
+    fits
+}
+
+/// Why the vanilla build height cannot hold this area at full height, or None when it can:
+/// the relief fits without compression and every model or structure in `tops` (ground
+/// metres, height metres) stays under the ceiling. The fit on `ground_level` then needs
+/// neither compression nor a top reserve. `scale` is the terrain's blocks per metre,
+/// `model_scale` the structures'.
+pub(crate) fn vanilla_overflow(
+    heights: &[Vec<f64>],
+    tops: &[(f64, f64)],
+    scale: f64,
+    model_scale: f64,
+    ground_level: i32,
+) -> Option<String> {
+    let ceiling = terrain_ceiling(false, 0);
+    let room = ceiling - ground_level;
+    let (lo, hi) = heights
+        .iter()
+        .flatten()
+        .filter(|h| h.is_finite())
+        .fold((f64::MAX, f64::MIN), |(a, b), &h| (a.min(h), b.max(h)));
+    let range = if lo < hi { hi - lo } else { 0.0 };
+    let relief = range * scale;
+    if room < 0 || relief > room as f64 {
+        return Some(format!(
+            "the terrain needs {:.0} blocks, vanilla Minecraft holds {} above the base",
+            relief.ceil(),
+            room.max(0)
+        ));
+    }
+    // Uncompressed, the fit puts every cell at the base plus its height above the lowest.
+    let limit = (MAX_Y - 2) as f64;
+    let top = tops
+        .iter()
+        .map(|&(ground_m, height_m)| {
+            let lift = if range > 0.0 {
+                (ground_m - lo) * scale
+            } else {
+                0.0
+            };
+            ground_level as f64 + lift + height_m * model_scale
+        })
+        .fold(f64::MIN, f64::max);
+    (top > limit).then(|| {
+        format!(
+            "a building or landmark reaches Y {:.0}, vanilla Minecraft has room up to Y {}",
+            top.ceil(),
+            MAX_Y - 2
+        )
+    })
 }
 
 fn derive_affine(
@@ -2724,6 +3027,7 @@ fn derive_affine(
     min_ground_level: i32,
     disable_height_limit: bool,
     extended_max_y: i32,
+    top_reserve: i32,
 ) -> (ElevationAffine, FitRange) {
     // Derive min/max
     let (min_height, max_height) = blurred_heights
@@ -2761,43 +3065,30 @@ fn derive_affine(
         };
 
     let ideal_scaled_range: f64 = height_range * scale;
-    let ceiling = terrain_ceiling(disable_height_limit, extended_max_y);
-
-    // Sink the terrain base to reach the extended floor, but only as far as the relief
-    // actually needs. Blindly sinking would drop a low-relief bbox thousands of blocks down
-    // with an empty sky above it; not sinking at all would waste the pack's lower half.
-    // Only ever fires with the extended floor: callers pass min_ground_level == ground_level
-    // otherwise, so an explicit --ground-level is never silently overridden.
-    let ground_level = if disable_height_limit
-        && min_ground_level < ground_level
-        && ideal_scaled_range.is_finite()
-    {
-        let needed = ideal_scaled_range.ceil() as i32;
-        (ceiling.saturating_sub(needed)).clamp(min_ground_level, ground_level)
-    } else {
-        ground_level
-    };
-
+    let ceiling = terrain_ceiling(disable_height_limit, extended_max_y) - top_reserve;
+    let (ground_level, scaled_range) = fit_geometry(
+        height_range,
+        scale,
+        ceiling,
+        ground_level,
+        min_ground_level,
+        disable_height_limit,
+    );
     let available_y_range: f64 = (ceiling - ground_level) as f64;
-
-    let scaled_range: f64 = if ideal_scaled_range <= available_y_range {
+    if ideal_scaled_range <= available_y_range {
         eprintln!(
             "Realistic elevation: {:.1}m range fits in {} available blocks",
             height_range, available_y_range as i32
         );
-        ideal_scaled_range
     } else {
-        let compression_factor: f64 = available_y_range / height_range;
-        let compressed_range: f64 = height_range * compression_factor;
         eprintln!(
             "Elevation compressed: {:.1}m range -> {:.0} blocks ({:.2}:1 ratio, 1 block = {:.2}m)",
             height_range,
-            compressed_range,
-            height_range / compressed_range,
-            compressed_range / height_range
+            scaled_range,
+            height_range / scaled_range,
+            scaled_range / height_range
         );
-        compressed_range
-    };
+    }
 
     let blocks_per_meter = if height_range > 0.0 {
         scaled_range / height_range
@@ -2825,46 +3116,30 @@ struct FitRange {
 }
 
 /// Kept in its original arithmetic so default worlds round exactly as before.
-fn apply_fit(
-    blurred_heights: &[Vec<f64>],
-    affine: &ElevationAffine,
-    fit: FitRange,
-    upper_clamp: f64,
-) -> Vec<Vec<f64>> {
+fn apply_fit(heights: &mut [Vec<f64>], affine: &ElevationAffine, fit: FitRange, upper_clamp: f64) {
     let base = affine.ground_level as f64;
-    blurred_heights
-        .par_iter()
-        .map(|row| {
-            row.iter()
-                .map(|&h| {
-                    let relative_height: f64 = if fit.height_range > 0.0 {
-                        (h - affine.min_height_m) / fit.height_range
-                    } else {
-                        0.0
-                    };
-                    (base + relative_height * fit.scaled_range).clamp(base, upper_clamp)
-                })
-                .collect()
-        })
-        .collect()
+    heights.par_iter_mut().for_each(|row| {
+        for h in row {
+            let relative_height: f64 = if fit.height_range > 0.0 {
+                (*h - affine.min_height_m) / fit.height_range
+            } else {
+                0.0
+            };
+            *h = (base + relative_height * fit.scaled_range).clamp(base, upper_clamp);
+        }
+    });
 }
 
-fn apply_affine(
-    blurred_heights: &[Vec<f64>],
-    affine: &ElevationAffine,
-    upper_clamp: f64,
-) -> Vec<Vec<f64>> {
+fn apply_affine(heights: &mut [Vec<f64>], affine: &ElevationAffine, upper_clamp: f64) {
     let base = affine.ground_level as f64;
-    blurred_heights
-        .par_iter()
-        .map(|row| {
-            row.iter()
-                .map(|&h| affine.y_for_metres(h).clamp(base, upper_clamp))
-                .collect()
-        })
-        .collect()
+    heights.par_iter_mut().for_each(|row| {
+        for h in row {
+            *h = affine.y_for_metres(*h).clamp(base, upper_clamp);
+        }
+    });
 }
 
+#[cfg(test)]
 pub fn scale_to_minecraft_with(
     blurred_heights: &[Vec<f64>],
     scale: f64,
@@ -2874,6 +3149,58 @@ pub fn scale_to_minecraft_with(
     extended_max_y: i32,
     policy: AffinePolicy,
 ) -> (Vec<Vec<f64>>, ElevationAffine) {
+    scale_to_minecraft_reserving(
+        blurred_heights,
+        scale,
+        ground_level,
+        min_ground_level,
+        disable_height_limit,
+        extended_max_y,
+        policy,
+        0,
+    )
+}
+
+/// `scale_to_minecraft_with`, fitting the relief `top_reserve` blocks lower.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn scale_to_minecraft_reserving(
+    blurred_heights: &[Vec<f64>],
+    scale: f64,
+    ground_level: i32,
+    min_ground_level: i32,
+    disable_height_limit: bool,
+    extended_max_y: i32,
+    policy: AffinePolicy,
+    top_reserve: i32,
+) -> (Vec<Vec<f64>>, ElevationAffine) {
+    let mut mc_heights = blurred_heights.to_vec();
+    let affine = scale_to_minecraft_in_place(
+        &mut mc_heights,
+        scale,
+        ground_level,
+        min_ground_level,
+        disable_height_limit,
+        extended_max_y,
+        policy,
+        top_reserve,
+    );
+    (mc_heights, affine)
+}
+
+/// Turns the metre grid into block heights where it lies, so a second full grid is never held.
+#[allow(clippy::too_many_arguments)]
+pub fn scale_to_minecraft_in_place(
+    heights: &mut [Vec<f64>],
+    scale: f64,
+    ground_level: i32,
+    min_ground_level: i32,
+    disable_height_limit: bool,
+    extended_max_y: i32,
+    policy: AffinePolicy,
+    top_reserve: i32,
+) -> ElevationAffine {
+    let blurred_heights: &[Vec<f64>] = heights;
     let ceiling = terrain_ceiling(disable_height_limit, extended_max_y);
     let upper_clamp = ceiling as f64;
 
@@ -2887,6 +3214,7 @@ pub fn scale_to_minecraft_with(
                 min_ground_level,
                 disable_height_limit,
                 extended_max_y,
+                top_reserve,
             );
             fit = Some(range);
             affine
@@ -2899,13 +3227,18 @@ pub fn scale_to_minecraft_with(
                 min_ground_level,
                 disable_height_limit,
                 extended_max_y,
+                top_reserve,
             );
             // A flat first area chose no slope; later areas need one.
             if affine.blocks_per_meter <= 0.0 {
                 affine.blocks_per_meter = scale;
             }
-            let free = (ceiling - affine.ground_level) as f64 - range.scaled_range;
-            let margin_blocks = (free * 0.5).min(HEADROOM_MAX_BLOCKS).floor().max(0.0);
+            // Measured under the reserved ceiling, or the lift would fill the models' room.
+            let margin_blocks = headroom_margin(
+                ceiling - top_reserve,
+                affine.ground_level,
+                range.scaled_range,
+            );
             if margin_blocks > 0.0 {
                 affine.min_height_m -= margin_blocks / affine.blocks_per_meter;
                 eprintln!(
@@ -2934,14 +3267,10 @@ pub fn scale_to_minecraft_with(
         }
     };
 
-    let mc_heights = match fit {
-        Some(range) => apply_fit(blurred_heights, &affine, range, upper_clamp),
-        None => apply_affine(blurred_heights, &affine, upper_clamp),
-    };
-
-    if let AffinePolicy::Fixed(_) = policy {
+    // Counted on the metre heights, before they turn into block heights.
+    let outside = matches!(policy, AffinePolicy::Fixed(_)).then(|| {
         let base = affine.ground_level as f64;
-        let (clamped, total) = blurred_heights
+        blurred_heights
             .par_iter()
             .map(|row| {
                 let mut c = 0usize;
@@ -2958,7 +3287,15 @@ pub fn scale_to_minecraft_with(
                 }
                 (c, n)
             })
-            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    });
+
+    match fit {
+        Some(range) => apply_fit(heights, &affine, range, upper_clamp),
+        None => apply_affine(heights, &affine, upper_clamp),
+    }
+
+    if let Some((clamped, total)) = outside {
         if total > 0 && clamped * 200 > total {
             let pct = clamped as f64 * 100.0 / total as f64;
             eprintln!(
@@ -2981,7 +3318,7 @@ pub fn scale_to_minecraft_with(
     // The map preview shades over the band the terrain fills, so publish where it ended up.
     let top = match fit {
         Some(range) => affine.ground_level as f64 + range.scaled_range,
-        None => mc_heights
+        None => heights
             .par_iter()
             .map(|row| row.iter().cloned().fold(f64::MIN, f64::max))
             .reduce(|| f64::MIN, f64::max),
@@ -2993,7 +3330,7 @@ pub fn scale_to_minecraft_with(
     };
     crate::world_editor::common::set_terrain_top_y(top.min(upper_clamp).round() as i32);
 
-    (mc_heights, affine)
+    affine
 }
 
 #[cfg(test)]
@@ -3084,6 +3421,46 @@ mod mask_blur_tests {
         // Everything one class, and nothing of it.
         check(&vec![vec![1u8; 40]; 30], 40, 30, 3.0);
         check(&vec![vec![0u8; 40]; 30], 40, 30, 3.0);
+    }
+
+    #[test]
+    fn blur_line_matches_one_cell_at_a_time() {
+        let mut s = 11u64;
+        let vals: Vec<f64> = (0..700)
+            .map(|i| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let gap = (230..234).contains(&i) || i == 401 || i == 650;
+                if gap {
+                    f64::NAN
+                } else {
+                    (s >> 11) as f64 / (1u64 << 53) as f64 * 80.0 - 20.0
+                }
+            })
+            .collect();
+        for sigma in [1.5, 4.0, 30.0] {
+            let size = (sigma * 3.0f64).ceil() as usize * 2 + 1;
+            let kernel = create_gaussian_kernel(size, sigma);
+            let half = size as i32 / 2;
+            for len in [5, 9, size + 7, 700] {
+                let got = blur_line(len, &kernel, half, |i| vals[i]);
+                for (i, &g) in got.iter().enumerate() {
+                    let (mut sum, mut wsum) = (0.0, 0.0);
+                    for (j, &k) in kernel.iter().enumerate() {
+                        let idx = i as i32 + j as i32 - half;
+                        if idx >= 0 && (idx as usize) < len && vals[idx as usize].is_finite() {
+                            sum += vals[idx as usize] * k;
+                            wsum += k;
+                        }
+                    }
+                    let want = if wsum > 0.0 { sum / wsum } else { f64::NAN };
+                    assert_eq!(
+                        g.to_bits(),
+                        want.to_bits(),
+                        "sigma {sigma} len {len} cell {i}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -3711,6 +4088,77 @@ mod tests {
         assert_eq!(seen.last().copied(), Some(1.0));
     }
 
+    /// The whole-grid blend the banded one replaced.
+    fn blend_whole_grid(
+        heights: &mut [Vec<f64>],
+        lc: &[Vec<u8>],
+        water: &[Vec<bool>],
+        sigma: f64,
+    ) -> usize {
+        let (h, w) = (heights.len(), heights[0].len());
+        let mask = gaussian_blur_mask_to_f32(lc, LC_BUILT_UP, w, h, sigma);
+        let blurred = gaussian_blur_heights_masked(heights, water, sigma, &|_| {});
+        let mut n = 0;
+        for y in 0..h {
+            for x in 0..w {
+                if water[y][x] {
+                    continue;
+                }
+                let m = (mask[y][x] as f64).clamp(0.0, 1.0);
+                if m <= 1.0e-4 {
+                    continue;
+                }
+                let (orig, blur) = (heights[y][x], blurred[y][x]);
+                if !orig.is_finite() || !blur.is_finite() {
+                    continue;
+                }
+                heights[y][x] = (1.0 - m) * orig + m * blur;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn the_banded_built_up_blend_matches_the_whole_grid_one() {
+        // Taller and shorter than the kernel, with NaNs, water and uniform built-up runs.
+        for (w, h) in [(53, 61), (70, 9)] {
+            let mut heights = wobbly(w, h);
+            heights[7][9] = f64::NAN;
+            heights[h - 1][3] = f64::NAN;
+            let lc: Vec<Vec<u8>> = (0..h)
+                .map(|y| {
+                    (0..w)
+                        .map(|x| {
+                            if (x / 6 + y / 5) % 3 != 0 || x > 40 {
+                                LC_BUILT_UP
+                            } else {
+                                LC_GRASSLAND
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let water: Vec<Vec<bool>> = (0..h)
+                .map(|y| {
+                    (0..w)
+                        .map(|x| (x + 2 * y) % 11 == 0 || (y + 4 > h && x < 10))
+                        .collect()
+                })
+                .collect();
+            for sigma in [1.5, 2.0, 4.5] {
+                let mut want = heights.clone();
+                let n_want = blend_whole_grid(&mut want, &lc, &water, sigma);
+                for band in [1, 3, 7, 16, 64, 512] {
+                    let mut got = heights.clone();
+                    let n = blend_built_up_blur(&mut got, &lc, &water, sigma, band, &|_| {});
+                    assert_eq!(n, n_want, "{w}x{h} sigma {sigma} band {band}");
+                    assert_bits_eq(&got, &want);
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_nan_free_grid_comes_back_untouched() {
         let g = wobbly(19, 17);
@@ -3882,6 +4330,32 @@ mod tests {
                 .count();
             assert!(changed > 0, "the fixture has spikes to repair");
         }
+    }
+
+    #[test]
+    fn later_passes_judging_only_repaired_neighbourhoods_match_full_passes() {
+        // Towers erode from the outside in over several passes.
+        for width in 3..=9 {
+            let mut got = plateau_with_tower(width);
+            let mut want = got.clone();
+            repair_terrain_anomalies(&mut got, 1.0);
+            repair_by_medians(&mut want, 1.0);
+            assert_bits_eq(&got, &want);
+        }
+        // Towers astride the bitmap's 64-cell words, and one on the grid's last word.
+        let mut got = vec![vec![100.0f64; 150]; 41];
+        for (i, cx) in [63usize, 128, 145].into_iter().enumerate() {
+            for row in got.iter_mut().skip(10 + 8 * i).take(7) {
+                for c in row.iter_mut().skip(cx - 3).take(7) {
+                    *c = 180.0;
+                }
+            }
+        }
+        let mut want = got.clone();
+        repair_terrain_anomalies(&mut got, 1.0);
+        repair_by_medians(&mut want, 1.0);
+        assert_bits_eq(&got, &want);
+        assert_eq!(got[13][63], 100.0, "the towers erode");
     }
 
     #[test]
@@ -4081,5 +4555,144 @@ mod affine_policy_tests {
         assert_eq!(mc[0][1], -1594.0);
         assert_eq!(mc[0][2], -1064.0);
         assert!(mc[1][0] < mc[1][1] && mc[1][1] < mc[1][2] && mc[1][2] <= 2016.0);
+    }
+}
+
+#[cfg(test)]
+mod vanilla_fit_tests {
+    use super::*;
+
+    /// 8 x 8 cells rising evenly from `lo` to `hi` metres.
+    fn ramp(lo: f64, hi: f64) -> Vec<Vec<f64>> {
+        (0..8)
+            .map(|z| {
+                (0..8)
+                    .map(|x| lo + (hi - lo) * f64::from(x + z * 8) / 63.0)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn relief_within_the_vanilla_column_needs_no_pack() {
+        // 366 blocks of room above Y -62.
+        assert!(vanilla_overflow(&ramp(500.0, 866.0), &[], 1.0, 1.0, -62).is_none());
+        assert!(vanilla_overflow(&ramp(500.0, 867.0), &[], 1.0, 1.0, -62).is_some());
+        assert!(vanilla_overflow(&ramp(0.0, 700.0), &[], 0.5, 0.5, -62).is_none());
+        assert!(vanilla_overflow(&ramp(0.0, 200.0), &[], 2.0, 1.0, -62).is_some());
+        // A raised base leaves less room.
+        assert!(vanilla_overflow(&ramp(0.0, 300.0), &[], 1.0, 1.0, 10).is_some());
+        assert!(vanilla_overflow(&[], &[], 1.0, 1.0, 304).is_none());
+        assert!(vanilla_overflow(&[], &[], 1.0, 1.0, 305).is_some());
+    }
+
+    #[test]
+    fn a_tower_past_the_ceiling_needs_the_pack() {
+        let grid = ramp(10.0, 20.0);
+        // On the lowest ground, a 379 m tower ends at Y 317.
+        assert!(vanilla_overflow(&grid, &[(10.0, 379.0)], 1.0, 1.0, -62).is_none());
+        assert!(vanilla_overflow(&grid, &[(10.0, 380.0)], 1.0, 1.0, -62).is_some());
+        assert!(vanilla_overflow(&grid, &[(20.0, 370.0)], 1.0, 1.0, -62).is_some());
+        // The multiplier lifts the ground it stands on, not the tower.
+        assert!(vanilla_overflow(&grid, &[(20.0, 300.0)], 3.0, 1.0, -62).is_none());
+        assert!(vanilla_overflow(&grid, &[(20.0, 300.0)], 1.0, 1.5, -62).is_some());
+        // Flat ground puts every structure on the base.
+        assert!(vanilla_overflow(&[], &[(500.0, 379.0)], 1.0, 1.0, -62).is_none());
+        assert!(vanilla_overflow(&[], &[(500.0, 380.0)], 1.0, 1.0, -62).is_some());
+    }
+
+    /// No overflow exactly when the vanilla fit keeps every metre: no reserve, no compression.
+    #[test]
+    fn agrees_with_the_vanilla_fit() {
+        for hi in [100.0, 365.0, 366.0, 367.0, 800.0] {
+            for model in [
+                None,
+                Some((0.0, 50.0)),
+                Some((hi, 20.0)),
+                Some((hi * 0.5, 300.0)),
+            ] {
+                let grid = ramp(0.0, hi);
+                let models: Vec<(f64, f64)> = model.into_iter().collect();
+                let reserve = top_reserve_for(&grid, &models, 1.0, 1.0, -62, -62, false, 0, false);
+                let (_, affine) = scale_to_minecraft_reserving(
+                    &grid,
+                    1.0,
+                    -62,
+                    -62,
+                    false,
+                    0,
+                    AffinePolicy::Fit,
+                    reserve,
+                );
+                let exact = reserve == 0 && (affine.blocks_per_meter - 1.0).abs() < 1e-12;
+                assert_eq!(
+                    vanilla_overflow(&grid, &models, 1.0, 1.0, -62).is_none(),
+                    exact,
+                    "relief {hi} m, model {model:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod top_reserve_tests {
+    use super::*;
+
+    const LIMIT: f64 = (MAX_Y - 2) as f64;
+
+    /// Model top after fitting `grid` with the reserve the solver picks.
+    fn fitted_top(grid: &[Vec<f64>], model: (f64, f64), policy: AffinePolicy) -> (i32, f64) {
+        let headroom = matches!(policy, AffinePolicy::FitWithHeadroom);
+        let reserve = top_reserve_for(grid, &[model], 1.0, 1.0, -62, -62, false, 0, headroom);
+        let (_, affine) =
+            scale_to_minecraft_reserving(grid, 1.0, -62, -62, false, 0, policy, reserve);
+        (reserve, affine.y_for_metres(model.0) + model.1)
+    }
+
+    fn relief_0_to_1000() -> Vec<Vec<f64>> {
+        vec![vec![0.0, 500.0, 1000.0]]
+    }
+
+    #[test]
+    fn no_model_or_a_model_that_fits_reserves_nothing() {
+        let grid = relief_0_to_1000();
+        assert_eq!(
+            top_reserve_for(&grid, &[], 1.0, 1.0, -62, -62, false, 0, false),
+            0
+        );
+        let low = top_reserve_for(&grid, &[(0.0, 30.0)], 1.0, 1.0, -62, -62, false, 0, false);
+        assert_eq!(low, 0);
+    }
+
+    #[test]
+    fn a_model_halfway_up_the_relief_ends_under_the_limit() {
+        let (reserve, top) = fitted_top(&relief_0_to_1000(), (500.0, 250.0), AffinePolicy::Fit);
+        assert!(reserve > 0);
+        assert!(top <= LIMIT, "top {top} with reserve {reserve}");
+        // The smallest such reserve: one block less overflows.
+        let grid = relief_0_to_1000();
+        let (_, affine) = scale_to_minecraft_reserving(
+            &grid,
+            1.0,
+            -62,
+            -62,
+            false,
+            0,
+            AffinePolicy::Fit,
+            reserve - 1,
+        );
+        assert!(affine.y_for_metres(500.0) + 250.0 > LIMIT);
+    }
+
+    #[test]
+    fn one_world_headroom_stays_out_of_the_reserve() {
+        let (reserve, top) = fitted_top(
+            &relief_0_to_1000(),
+            (1000.0, 110.0),
+            AffinePolicy::FitWithHeadroom,
+        );
+        assert!(reserve > 0);
+        assert!(top <= LIMIT, "top {top} with reserve {reserve}");
     }
 }

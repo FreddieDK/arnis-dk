@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Reads AOT1 and AOT2 alike, so a re-bake is swapped in here via archives.json without a release.
@@ -70,8 +70,24 @@ impl NodeIds {
 /// Refuse a tile that decompresses to more than this.
 const MAX_TILE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Guards against a bbox that would ask for the whole planet tile by tile.
-const MAX_TILES: usize = 4096;
+/// Ground the archive serves at world scale 1. A smaller scale builds the same blocks from more
+/// ground, so the limit grows with 1/scale², up to [`MAX_AREA_KM2`].
+const AREA_KM2_AT_SCALE_1: f64 = 25_000.0;
+
+/// Ground served at any scale: past this the OSM data alone outgrows memory.
+const MAX_AREA_KM2: f64 = 100_000.0;
+
+/// Guards against a bbox that would ask for the whole planet tile by tile. Tiles shrink toward
+/// the poles; this still holds the area limit up to about 75 degrees of latitude.
+const MAX_TILES: usize = 65_536;
+
+/// Tiles fetched and decompressed at once.
+const TILE_BATCH: usize = 512;
+
+/// Ground the archive serves for a world at `scale`, in km².
+fn max_area_km2(scale: f64) -> f64 {
+    (AREA_KM2_AT_SCALE_1 / (scale * scale)).min(MAX_AREA_KM2)
+}
 
 /// Zoom of the index's coverage cells. Continent bboxes overlap enormously - north-america,
 /// russia and antarctica all span every longitude - so a bbox test alone opens up to six
@@ -104,6 +120,21 @@ fn default_cell_zoom() -> u8 {
     CELL_ZOOM
 }
 
+impl Manifest {
+    /// The index in `dir`, if this build reads it.
+    fn read(dir: &Path) -> Option<Manifest> {
+        let m: Manifest =
+            serde_json::from_slice(&std::fs::read(dir.join("archives.json")).ok()?).ok()?;
+        (m.zoom == ZOOM && m.cell_zoom <= ZOOM).then_some(m)
+    }
+
+    /// The coverage cell of z13 tile `(x, y)`.
+    fn cell(&self, x: u32, y: u32) -> u32 {
+        let shift = ZOOM - self.cell_zoom;
+        (y >> shift) * (1u32 << self.cell_zoom) + (x >> shift)
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 struct ArchiveEntry {
     file: String,
@@ -111,10 +142,18 @@ struct ArchiveEntry {
     /// then only the bbox is available.
     #[serde(default)]
     cells: Vec<u32>,
+    /// Bake date as YYYYMMDD. Absent in older indexes.
+    #[serde(default)]
+    built: Option<String>,
     min_lat: f64,
     min_lon: f64,
     max_lat: f64,
     max_lon: f64,
+    /// The extract a local bake was made from, and the file's size.
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    bytes: Option<u64>,
 }
 
 impl ArchiveEntry {
@@ -147,7 +186,12 @@ impl ArchiveEntry {
 }
 
 pub fn cache_root() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join("arnis").join("osm-tiles"))
+    crate::elevation::cache::user_cache_dir().map(|d| cache_root_in(&d))
+}
+
+/// The archive cache under the cache root `root`.
+fn cache_root_in(root: &Path) -> PathBuf {
+    root.join("arnis").join("osm-tiles")
 }
 
 /// Frees the whole archive cache, including dirs left by older cache layouts.
@@ -160,16 +204,123 @@ pub fn clear_osm_tiles_cache() -> crate::elevation::cache::CacheClearStats {
 
 /// Cached ranges are offsets into one specific file, so each base URL gets its own dir.
 fn cache_root_for(base_url: &str) -> Option<PathBuf> {
+    cache_root().map(|d| d.join(url_dir(base_url)))
+}
+
+fn url_dir(base_url: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in base_url.trim_end_matches('/').as_bytes() {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    cache_root().map(|d| d.join(format!("{h:016x}")))
+    format!("{h:016x}")
+}
+
+/// The tiles under the cache root `root` that a read of `bbox` takes, from the archive index
+/// cached there; `None` with no index on disk or past the tile cap. A tile cached by any
+/// archive that covers it counts. Tiles the archive holds nothing for (open sea) are never
+/// cached, so they count as missing. The whole relations a read completes are not counted.
+pub(crate) fn cache_files(root: &Path, base_url: &str, bbox: &LLBBox) -> Option<Vec<PathBuf>> {
+    let dir = cache_root_in(root).join(url_dir(base_url));
+    let manifest = Manifest::read(&dir)?;
+    let (xs, xe, ys, ye) = tile_range(bbox)?;
+    let mut out = Vec::new();
+    for x in xs..=xe {
+        for y in ys..=ye {
+            let cell = HashSet::from([manifest.cell(x, y)]);
+            let paths: Vec<PathBuf> = manifest
+                .archives
+                .iter()
+                .filter(|a| a.file_is_safe() && a.covers(&cell, bbox))
+                .map(|a| pmtiles::tile_cache_path(&dir.join(&a.file), ZOOM, x, y))
+                .collect();
+            if let Some(first) = paths.first() {
+                out.push(paths.iter().find(|p| p.exists()).unwrap_or(first).clone());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The z13 tiles a read of `bbox` takes, as `(min_x, max_x, min_y, max_y)`; `None` past the
+/// tile cap.
+fn tile_range(bbox: &LLBBox) -> Option<(u32, u32, u32, u32)> {
+    let (xs, xe, ys, ye) = pmtiles::tile_range(bbox, ZOOM);
+    (((xe - xs) as usize + 1).saturating_mul((ye - ys) as usize + 1) <= MAX_TILES)
+        .then_some((xs, xe, ys, ye))
+}
+
+/// One archive in a local archive folder.
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct LocalArchive {
+    /// The extract it was baked from (`romania`), or its file name.
+    pub name: String,
+    pub bytes: Option<u64>,
+    /// Holds part of the selection.
+    pub covers: bool,
+}
+
+/// What a local archive folder holds for a selection, from its archives.json and coverage
+/// cells alone.
+#[derive(serde::Serialize, Debug, Default, PartialEq)]
+pub struct LocalCoverage {
+    pub archives: Vec<LocalArchive>,
+    /// z13 tiles the selection reads, and how many of them some archive holds.
+    pub tiles: usize,
+    pub covered: usize,
+}
+
+/// The coverage of `bbox` by the local archive in `dir`; an empty folder covers nothing.
+/// `None` past the tile cap.
+pub(crate) fn local_coverage(dir: &Path, bbox: &LLBBox) -> Option<LocalCoverage> {
+    let (xs, xe, ys, ye) = tile_range(bbox)?;
+    let tiles = (xe - xs + 1) as usize * (ye - ys + 1) as usize;
+    let Some(manifest) = Manifest::read(dir) else {
+        return Some(LocalCoverage {
+            tiles,
+            ..LocalCoverage::default()
+        });
+    };
+    // An entry whose file is gone holds nothing.
+    let present: Vec<&ArchiveEntry> = manifest
+        .archives
+        .iter()
+        .filter(|a| a.file_is_safe() && dir.join(&a.file).is_file())
+        .collect();
+    let mut covering = vec![false; present.len()];
+    let mut covered = 0;
+    for x in xs..=xe {
+        for y in ys..=ye {
+            let cell = HashSet::from([manifest.cell(x, y)]);
+            let mut any = false;
+            for (i, a) in present.iter().enumerate() {
+                if a.covers(&cell, bbox) {
+                    covering[i] = true;
+                    any = true;
+                }
+            }
+            covered += usize::from(any);
+        }
+    }
+    Some(LocalCoverage {
+        archives: present
+            .iter()
+            .zip(covering)
+            .map(|(a, covers)| LocalArchive {
+                name: a.name.clone().unwrap_or_else(|| a.file.clone()),
+                bytes: a.bytes,
+                covers,
+            })
+            .collect(),
+        tiles,
+        covered,
+    })
 }
 
 fn client() -> Result<Client> {
     Client::builder()
+        // A host that never answers would otherwise hold off the Overpass fallback for 2 min.
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120))
         .user_agent(crate::retrieve_data::OSM_USER_AGENT)
         .build()
@@ -179,6 +330,12 @@ fn client() -> Result<Client> {
 /// The archive directory, refreshed daily. A stale copy still names archives that exist.
 fn manifest(client: &Client, base_url: &str) -> Result<Manifest> {
     let url = format!("{}/archives.json", base_url.trim_end_matches('/'));
+    // A local archive folder: the index is read in place, never cached.
+    if let Some(path) = pmtiles::local_path(&url) {
+        let body = std::fs::read(&path)
+            .map_err(|e| format!("tile archive index {}: {e}", path.display()))?;
+        return serde_json::from_slice(&body).map_err(|e| format!("bad archive index: {e}"));
+    }
     let cached = cache_root_for(base_url).map(|d| d.join("archives.json"));
     if let Some(p) = &cached {
         if let Ok(md) = std::fs::metadata(p) {
@@ -187,7 +344,8 @@ fn manifest(client: &Client, base_url: &str) -> Result<Manifest> {
                 .ok()
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age < Duration::from_secs(86_400));
-            if fresh {
+            // Offline, any copy beats none: archives it names stay published.
+            if fresh || crate::net::offline() {
                 if let Ok(body) = std::fs::read(p) {
                     if let Ok(m) = serde_json::from_slice::<Manifest>(&body) {
                         return Ok(m);
@@ -196,18 +354,21 @@ fn manifest(client: &Client, base_url: &str) -> Result<Manifest> {
             }
         }
     }
+    crate::net::ensure_online("OSM tile archive index")?;
     let body = client
         .get(&url)
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.bytes())
-        .map_err(|e| format!("tile archive index unreachable: {e}"))?;
+        .map_err(|e| {
+            let kind = crate::net::failure_kind(&e);
+            format!("tile archive index unreachable [{kind}]: {e}")
+        })?;
     let parsed: Manifest =
         serde_json::from_slice(&body).map_err(|e| format!("bad archive index: {e}"))?;
     if let Some(p) = &cached {
         if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(p, &body);
+            crate::elevation::cache::write_atomic(p, &body);
             prune_stale(
                 dir,
                 &parsed.archives.iter().map(|a| a.file.as_str()).collect(),
@@ -244,24 +405,72 @@ struct Collected {
     relations: HashMap<u64, RelationBody>,
 }
 
-pub fn fetch_data_from_tiles(bbox: LLBBox, base_url: &str) -> Result<OsmData> {
+pub fn fetch_data_from_tiles(bbox: LLBBox, base_url: &str, scale: f64) -> Result<OsmData> {
     println!("{} Fetching data from the tile archive...", "[1/7]".bold());
     emit_gui_progress_update(1.0, "Downloading data...");
-    let (data, tiles_read, bytes) = read_tiles(bbox, base_url)?;
+    let (data, tiles_read, bytes, built) = read_tiles(bbox, base_url, max_area_km2(scale))?;
+    // The bake date tells support whether a missing feature is just newer than the data.
+    let built = if built.is_empty() {
+        String::new()
+    } else {
+        format!(", built {}", built.join(", "))
+    };
     println!(
-        "Read {tiles_read} tiles ({:.1} MB) from the archive",
+        "Read {tiles_read} tiles ({:.1} MB) from the archive{built}",
         bytes as f64 / 1e6
     );
     emit_gui_progress_update(5.0, "");
     Ok(data)
 }
 
-/// [`fetch_data_from_tiles`] without progress output.
+/// [`fetch_data_from_tiles`] without progress output, held to the scale 1 limit: the facade
+/// fetch reads real buildings whatever the world's scale.
 pub fn fetch_data_from_tiles_quietly(bbox: LLBBox, base_url: &str) -> Result<OsmData> {
-    read_tiles(bbox, base_url).map(|(data, _, _)| data)
+    read_tiles(bbox, base_url, AREA_KM2_AT_SCALE_1).map(|(data, ..)| data)
 }
 
-fn read_tiles(bbox: LLBBox, base_url: &str) -> Result<(OsmData, usize, u64)> {
+/// `20261025` as `2026-10-25`; anything else as it is.
+fn display_date(built: &str) -> String {
+    if built.len() == 8 && built.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{}-{}-{}", &built[..4], &built[4..6], &built[6..])
+    } else {
+        built.to_string()
+    }
+}
+
+fn tiles_needed(bbox: &LLBBox) -> usize {
+    usize::try_from(pmtiles::tile_count(bbox, ZOOM)).unwrap_or(usize::MAX)
+}
+
+/// Whether the archive serves `bbox` for a world at `scale`. Needs no network, so a run can
+/// refuse a box before it fetches anything.
+pub fn check_size(bbox: &LLBBox, scale: f64) -> Result<()> {
+    size_limit(bbox, max_area_km2(scale))
+}
+
+fn size_limit(bbox: &LLBBox, max_area_km2: f64) -> Result<()> {
+    let area = bbox.area_km2();
+    if area > max_area_km2 {
+        return Err(format!(
+            "that area needs {area:.0} km², past the {max_area_km2:.0} km² the archive serves at this world scale"
+        ));
+    }
+    let needed = tiles_needed(bbox);
+    if needed > MAX_TILES {
+        return Err(format!(
+            "that area needs {needed} tiles, past the {MAX_TILES} cap"
+        ));
+    }
+    Ok(())
+}
+
+/// The area's data, the tiles read, the bytes fetched and the bake dates of the archives used.
+fn read_tiles(
+    bbox: LLBBox,
+    base_url: &str,
+    max_area_km2: f64,
+) -> Result<(OsmData, usize, u64, Vec<String>)> {
+    size_limit(&bbox, max_area_km2)?;
     let client = client()?;
     let manifest = manifest(&client, base_url)?;
     if manifest.zoom != ZOOM {
@@ -271,18 +480,7 @@ fn read_tiles(bbox: LLBBox, base_url: &str) -> Result<(OsmData, usize, u64)> {
         ));
     }
 
-    let (min_x, min_y) = pmtiles::lonlat_to_tile(bbox.min().lng(), bbox.max().lat(), ZOOM);
-    let (max_x, max_y) = pmtiles::lonlat_to_tile(bbox.max().lng(), bbox.min().lat(), ZOOM);
-    let (xs, xe) = (min_x.min(max_x), min_x.max(max_x));
-    let (ys, ye) = (min_y.min(max_y), min_y.max(max_y));
-    // Counted before collecting: a planet-sized bbox is 67M tiles, and the vector would be
-    // hundreds of megabytes before the cap ever ran.
-    let needed = ((xe - xs) as usize + 1).saturating_mul((ye - ys) as usize + 1);
-    if needed > MAX_TILES {
-        return Err(format!(
-            "that area needs {needed} tiles, past the {MAX_TILES} cap"
-        ));
-    }
+    let (xs, xe, ys, ye) = pmtiles::tile_range(&bbox, ZOOM);
     let wanted: Vec<(u32, u32)> = (xs..=xe)
         .flat_map(|x| (ys..=ye).map(move |y| (x, y)))
         .collect();
@@ -290,6 +488,7 @@ fn read_tiles(bbox: LLBBox, base_url: &str) -> Result<(OsmData, usize, u64)> {
     let mut collected = Collected::default();
     let mut tiles_read = 0usize;
     let mut bytes = 0u64;
+    let mut built: Vec<String> = Vec::new();
 
     if manifest.cell_zoom > ZOOM {
         return Err(format!(
@@ -317,7 +516,10 @@ fn read_tiles(bbox: LLBBox, base_url: &str) -> Result<(OsmData, usize, u64)> {
             ));
         }
         let url = format!("{}/{}", base_url.trim_end_matches('/'), entry.file);
-        let cache = cache_root_for(base_url).map(|d| d.join(&entry.file));
+        // A local archive is read in place; copying it into the cache would only double it.
+        let cache = cache_root_for(base_url)
+            .filter(|_| pmtiles::local_path(base_url).is_none())
+            .map(|d| d.join(&entry.file));
         let mut archive = Archive::open_allowing(&client, &url, cache, &[TILE_TYPE_UNKNOWN])?;
 
         let mut located = Vec::new();
@@ -326,34 +528,51 @@ fn read_tiles(bbox: LLBBox, base_url: &str) -> Result<(OsmData, usize, u64)> {
                 located.push((*x, *y, loc));
             }
         }
-        // Fetched and decompressed in parallel: a large bbox is dozens of tiles, and serially
-        // that is dominated by round trips (72 tiles took 94s, most of it waiting).
-        let fetched: Vec<Result<(u64, Vec<u8>)>> = located
-            .par_iter()
-            .map(|(x, y, loc)| {
-                let raw = archive.tile(&client, ZOOM, *x, *y, *loc)?;
-                unpack(raw, &format!("tile {ZOOM}/{x}/{y}"))
-            })
-            .collect();
-
         let k = opened.len();
         let mut is_aot2 = false;
-        for entry in fetched {
-            let (on_wire, plain) = entry?;
-            if plain.is_empty() {
-                continue;
-            }
-            bytes += on_wire;
-            is_aot2 |= plain.starts_with(b"AOT2");
-            let tile = decode(&plain)?;
-            for r in &tile.relations {
-                let list = seen_in.entry(r.0).or_default();
-                if list.last() != Some(&k) {
-                    list.push(k);
+        let tiles_before = tiles_read;
+        // Fetched and decompressed in parallel: a large bbox is dozens of tiles, and serially
+        // that is dominated by round trips (72 tiles took 94s, most of it waiting). In batches,
+        // so a large area holds one batch of tiles rather than all of them.
+        for batch in located.chunks(TILE_BATCH) {
+            // Decoded here too, so only the merge below runs on one thread.
+            let fetched: Vec<Result<Option<(u64, bool, DecodedTile)>>> = batch
+                .par_iter()
+                .map(|(x, y, loc)| {
+                    let raw = archive.tile(&client, ZOOM, *x, *y, *loc)?;
+                    let (on_wire, plain) = unpack(raw, &format!("tile {ZOOM}/{x}/{y}"))?;
+                    if plain.is_empty() {
+                        return Ok(None);
+                    }
+                    let tile = decode(&plain)?;
+                    Ok(Some((on_wire, plain.starts_with(b"AOT2"), tile)))
+                })
+                .collect();
+            for fetched_tile in fetched {
+                let Some((on_wire, aot2_tile, tile)) = fetched_tile? else {
+                    continue;
+                };
+                bytes += on_wire;
+                is_aot2 |= aot2_tile;
+                for r in &tile.relations {
+                    let list = seen_in.entry(r.0).or_default();
+                    if list.last() != Some(&k) {
+                        list.push(k);
+                    }
                 }
+                absorb(tile, &mut collected);
+                tiles_read += 1;
             }
-            absorb(tile, &mut collected);
-            tiles_read += 1;
+        }
+        if tiles_read > tiles_before {
+            let date = entry
+                .built
+                .as_deref()
+                .filter(|b| !b.is_empty())
+                .map_or_else(|| "undated".to_string(), display_date);
+            if !built.contains(&date) {
+                built.push(date);
+            }
         }
         opened.push(archive);
         aot2.push(is_aot2);
@@ -440,7 +659,7 @@ fn read_tiles(bbox: LLBBox, base_url: &str) -> Result<(OsmData, usize, u64)> {
         );
     }
 
-    Ok((assemble(collected, &bbox), tiles_read, bytes))
+    Ok((assemble(collected, &bbox), tiles_read, bytes, built))
 }
 
 /// Archives set tile_compression=none, so the baker's zstd frame is still around the payload.
@@ -944,11 +1163,110 @@ mod tests {
         ArchiveEntry {
             file: file.to_string(),
             cells: Vec::new(),
+            built: None,
             min_lat: 0.0,
             min_lon: 0.0,
             max_lat: 1.0,
             max_lon: 1.0,
+            name: None,
+            bytes: None,
         }
+    }
+
+    /// A square of `area` km² with its south edge at `lat`, as `area_km2` measures it.
+    fn square(lat: f64, area: f64) -> LLBBox {
+        let side = area.sqrt();
+        let dlat = side / 111.32;
+        let dlon = side / (111.32 * (lat + dlat / 2.0).to_radians().cos());
+        LLBBox::new(lat, 10.0, lat + dlat, 10.0 + dlon).unwrap()
+    }
+
+    #[test]
+    fn the_bake_date_is_read_and_shown_as_a_date() {
+        let index = r#"{"zoom":13,"archives":[{"file":"europe-20261025-1.pmtiles","built":"20261025","min_lat":0,"min_lon":0,"max_lat":1,"max_lon":1},{"file":"old.pmtiles","min_lat":0,"min_lon":0,"max_lat":1,"max_lon":1}]}"#;
+        let manifest: Manifest = serde_json::from_str(index).unwrap();
+        assert_eq!(manifest.archives[0].built.as_deref(), Some("20261025"));
+        assert_eq!(manifest.archives[1].built, None);
+        assert_eq!(display_date("20261025"), "2026-10-25");
+        assert_eq!(display_date("2026-10"), "2026-10");
+    }
+
+    #[test]
+    fn the_area_limit_grows_with_a_smaller_scale_up_to_the_cap() {
+        assert_eq!(max_area_km2(1.0), 25_000.0);
+        assert_eq!(max_area_km2(2.0), 6_250.0);
+        assert_eq!(max_area_km2(0.5), 100_000.0);
+        assert_eq!(max_area_km2(0.05), 100_000.0);
+    }
+
+    #[test]
+    fn the_tile_guard_never_cuts_below_the_area_limit() {
+        for lat in [0.0, 45.0, 60.0, 70.0] {
+            let b = square(lat, 24_900.0);
+            assert!(b.area_km2() <= max_area_km2(1.0), "{lat}: {}", b.area_km2());
+            assert!(tiles_needed(&b) <= MAX_TILES, "{lat}: {}", tiles_needed(&b));
+        }
+        for lat in [0.0, 50.0, 70.0] {
+            let b = square(lat, 99_500.0);
+            assert!(tiles_needed(&b) <= MAX_TILES, "{lat}: {}", tiles_needed(&b));
+        }
+    }
+
+    #[test]
+    fn a_box_past_the_area_limit_is_refused_before_any_request() {
+        let Err(e) = read_tiles(square(50.0, 26_000.0), "http://127.0.0.1:9/v1", 25_000.0) else {
+            panic!("a 26,000 km² box was read at scale 1");
+        };
+        assert!(e.starts_with("that area needs 2"), "{e}");
+    }
+
+    #[test]
+    fn the_size_check_follows_the_world_scale() {
+        let b = square(65.5, 24_900.0);
+        assert!(check_size(&b, 1.0).is_ok());
+        assert!(check_size(&b, 2.0).is_err());
+        assert!(check_size(&square(0.0, 99_000.0), 0.05).is_ok());
+        assert!(check_size(&square(0.0, 101_000.0), 0.05).is_err());
+    }
+
+    /// Needs the network and `ARNIS_LOCAL_ARCHIVE`: a folder `arnis-tiles prepare` baked for the
+    /// parity area (or `ARNIS_LOCAL_ARCHIVE_BBOX=min_lat,min_lon,max_lat,max_lon`) from the
+    /// same OSM data as the public archive.
+    #[test]
+    #[ignore]
+    fn local_archive_equals_public() {
+        let dir = std::env::var("ARNIS_LOCAL_ARCHIVE").expect("set ARNIS_LOCAL_ARCHIVE");
+        let bbox = match std::env::var("ARNIS_LOCAL_ARCHIVE_BBOX") {
+            Ok(s) => LLBBox::from_str(&s).expect("min_lat,min_lon,max_lat,max_lon"),
+            Err(_) => LLBBox::new(44.4450, 26.0950, 44.4480, 26.1030).unwrap(),
+        };
+        let ids = |d: OsmData| {
+            let mut v: Vec<(String, u64)> = d
+                .elements()
+                .iter()
+                .map(|e| (e.r#type.clone(), e.id))
+                .collect();
+            v.sort();
+            v
+        };
+        let local = ids(fetch_data_from_tiles_quietly(bbox, &dir).unwrap());
+        let public = ids(fetch_data_from_tiles_quietly(bbox, DEFAULT_OSM_TILES_URL).unwrap());
+        assert!(!local.is_empty());
+        assert_eq!(local, public);
+    }
+
+    #[test]
+    fn a_local_index_is_read_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("archives.json"),
+            r#"{"zoom":13,"archives":[{"file":"ro.pmtiles","min_lat":43.6,"min_lon":20.2,"max_lat":48.3,"max_lon":29.7}]}"#,
+        )
+        .unwrap();
+        let client = Client::new();
+        let m = manifest(&client, dir.path().to_str().unwrap()).unwrap();
+        assert_eq!((m.zoom, m.archives[0].file.as_str()), (13, "ro.pmtiles"));
+        assert!(manifest(&client, dir.path().join("none").to_str().unwrap()).is_err());
     }
 
     #[test]

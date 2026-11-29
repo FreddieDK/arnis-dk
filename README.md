@@ -2,7 +2,7 @@
 
 Generate real-world locations in Denmark as Minecraft worlds, with buildings
 enriched by official Danish geodata. Arnis-DK builds on
-[Arnis](https://github.com/louis-e/arnis), which provides terrain, roads,
+[Arnis](https://github.com/louis-e/arnis) 3.5.0, which provides terrain, roads,
 vegetation and world generation. Terrain uses Mapterhorn; the Danish data
 integration focuses on buildings and addresses.
 
@@ -25,7 +25,7 @@ integration focuses on buildings and addresses.
 - Reduces generated trees in urban areas while preserving forest density.
 - Grows real garden hedges and scrub where GeoDanmark and the height model show them: never inside buildings or on paving, each hedge in a one-block strip of lawn.
 - Builds wind turbines at their real size from OpenStreetMap (hub height, rotor diameter, tip height; typical Danish size when untagged), shrunk only where they would reach the build height.
-- Renders agricultural fields as grass with sparse short grass, small flower patches and occasional low shrubs, without generated crops, hay bales or irrigation dots; mapped roads, waterways and hedges remain.
+- Renders agricultural fields as grass with sparse short grass, small flower patches and occasional low shrubs, without generated crops, hay bales or tractors; mapped roads, waterways and hedges remain. This is `--fields grass`, the default here; Arnis' own crop fields are still there with `--fields classic`, `smallholding`, `patchwork` or `prairie`.
 - Keeps worlds fair for [survival servers](#survival-servers): no valuable blocks, vanilla ore amounts and the normal build height for Geyser players.
 - Supports Arnis features such as terrain, caves and road signs.
 - Keeps coastal water and mapped bridges when skipping open sea: a 2,000-metre coastal buffer and 2,000 metres on each side of bridges.
@@ -85,6 +85,12 @@ without gaps or overlaps.
   0° in western Jutland to about 3° in Copenhagen and 5° on Bornholm.
 - **Existing worlds.** A One World keeps the frame it was created with and is
   never converted. Plan with `--frame meld` for the earlier Web Mercator grid.
+- **Older builds.** A UTM world is saved with its own manifest version (100), which
+  stock Arnis refuses instead of reading the world as Web Mercator. Worlds from
+  Arnis-DK builds on Arnis 3.3 (version 4) still open and are saved as 100 from then
+  on, so those older builds can no longer extend them.
+- **Not for UTM worlds.** Arnis' live mode and jobs built in pieces (`--unit-regions`)
+  lay their work out in Web Mercator and refuse a UTM world; use Meld for large areas.
 - **CLI.** `--one-world --projection utm32` creates such a world;
   `--block-rect min_x,min_z,max_x,max_z` adds an exact block rectangle to it.
 
@@ -98,7 +104,7 @@ Arnis-DK worlds are meant to be played on, including on servers with an economy.
   an ordinary world. At scale 1 this holds land from about -109 m to 240 m, which
   covers Denmark. Plan with `--world-height earth` for the extended height; a job
   always keeps the height its world was created with.
-- **No valuable blocks.** Iron, gold, netherite, redstone, coal and copper blocks,
+- **No valuable blocks.** Iron, gold, netherite, redstone, coal, lapis and copper blocks,
   anvils, hoppers and sponges are saved as cheap look-alikes such as concrete,
   terracotta, granite and nether wood. Stairs and slabs keep their shape. Players
   therefore cannot mine generated masts, bridges or facades for resources.

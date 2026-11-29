@@ -399,7 +399,7 @@ pub fn apply(
         );
     }
     let raw: osm_parser::OsmData = serde_json::from_value(value).map_err(|e| e.to_string())?;
-    let (incoming, _, _, _) = osm_parser::parse_osm_data(
+    let (incoming, ..) = osm_parser::parse_osm_data(
         raw,
         bbox,
         args.debug,

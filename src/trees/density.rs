@@ -200,6 +200,8 @@ mod tests {
                     cells_per_meter: 1.0,
                     water_distance: vec![vec![0; 2]; 2],
                     water_blend_cache: Default::default(),
+                    beach_tiles: Default::default(),
+                    inland_water: Default::default(),
                 },
                 101,
                 101,

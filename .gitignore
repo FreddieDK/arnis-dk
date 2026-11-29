@@ -86,5 +86,11 @@ gen/
 # Local Danish source data, credentials, environments and worlds
 /.local/
 /data/
-__pycache__/
 .venv/
+
+# Python bytecode
+__pycache__/
+
+# Blockbench views of the vehicle models, written by assets/vehicles/build.py
+assets/vehicles/out/*.bbmodel
+assets/vehicles/review.bbmodel

@@ -1,5 +1,6 @@
 use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
+use crate::element_processing::bridge_towers::CableSpan;
 use crate::element_processing::bridges::BridgeSurfaceMap;
 use crate::element_processing::connected_blocks::{cross_cells, four_connected_line, stair_steps};
 use crate::osm_parser::{ProcessedElement, ProcessedWay};
@@ -23,13 +24,6 @@ impl BridgeStyle {
         match self {
             BridgeStyle::Boardwalk => OAK_PLANKS,
             _ => STONE_BRICKS,
-        }
-    }
-
-    pub fn rail_block(self) -> Block {
-        match self {
-            BridgeStyle::Boardwalk => OAK_FENCE,
-            _ => LIGHT_GRAY_CONCRETE,
         }
     }
 
@@ -60,30 +54,6 @@ impl BridgeStyle {
         end_is_boundary: bool,
     ) -> bool {
         !default_pylons(self, path_len, start_is_boundary, end_is_boundary).is_empty()
-    }
-}
-
-impl BridgeStyle {
-    pub fn has_side_railing(self) -> bool {
-        self != BridgeStyle::Boardwalk
-    }
-
-    pub fn parapet_block(self) -> Option<Block> {
-        match self {
-            BridgeStyle::Boardwalk => None,
-            BridgeStyle::Covered => None,
-            BridgeStyle::Truss | BridgeStyle::Suspension | BridgeStyle::CableStayed => {
-                Some(IRON_BARS)
-            }
-            _ => Some(BRICK_WALL),
-        }
-    }
-
-    pub fn rail_foundation_block(self) -> Block {
-        match self {
-            BridgeStyle::Boardwalk => OAK_PLANKS,
-            _ => STONE_BRICKS,
-        }
     }
 }
 
@@ -273,6 +243,8 @@ const CABLE_FALLBACK_PIER_INTERVAL: usize = 24;
 const BOARDWALK_POST_INTERVAL: usize = 4;
 const ARCH_SPAN: usize = 20;
 const ARCH_RISE_FRACTION: f32 = 0.85;
+/// Least deck height over water that leaves an arch under it room to clear the water.
+const ARCH_WATER_ROOM: i32 = 6;
 const TRUSS_TOP_HEIGHT: i32 = 5;
 const TRUSS_DIAGONAL_PERIOD: usize = 8;
 const TRUSS_POST_INTERVAL: usize = 4;
@@ -333,20 +305,26 @@ pub fn place_arch_below_deck(
     use_absolute_y: bool,
     is_centerline: bool,
 ) {
-    place_arch_spandrel_cell(
-        editor,
-        set_x,
-        cell_y,
-        set_z,
-        centerline_ground_y,
-        tds,
-        total,
-        use_absolute_y,
-    );
-    if is_centerline {
+    // Too low over water for an arch to clear it, the deck spans it from pier to pier.
+    let low_over_water = editor.is_mapped_water(set_x, set_z)
+        && cell_y - editor.get_water_level(set_x, set_z) < ARCH_WATER_ROOM;
+    if !low_over_water {
+        place_arch_spandrel_cell(
+            editor,
+            set_x,
+            cell_y,
+            set_z,
+            centerline_ground_y,
+            tds,
+            total,
+            use_absolute_y,
+        );
+    }
+    // Springers stand on the centerline; low over water a pier wall spans the deck there.
+    if is_centerline || low_over_water {
         let (start, span) = arch_segment(tds, total);
         if tds == start || tds + 1 == start + span {
-            place_pillar(editor, set_x, cell_y, set_z, STONE_BRICKS, true);
+            place_pillar(editor, set_x, cell_y, set_z, STONE_BRICKS, is_centerline);
         }
     }
 }
@@ -579,11 +557,76 @@ pub fn decorate_bridge_above_deck(
     start_is_boundary: bool,
     end_is_boundary: bool,
     pylon_points: Option<&[(i32, i32)]>,
+    cable_span: Option<&CableSpan>,
 ) {
     if path.len() < 4 {
         return;
     }
     let sides = OpenSides::of(surface, path, block_range);
+    if let Some(span) = cable_span {
+        // The towers themselves are mapped buildings; only cables, hangers and girders here.
+        let open_edges = |i: usize| {
+            let (cx, _, cz, perp) = path[i];
+            let (left, right) = side_offsets(cx, cz, perp, block_range);
+            sides.indexed(left, right).collect::<Vec<_>>()
+        };
+        crate::element_processing::bridge_towers::decorate(
+            editor, path, open_edges, span, IRON_BARS,
+        );
+        return;
+    }
+    decorate_with_sides(
+        editor,
+        style,
+        path,
+        block_range,
+        sides,
+        start_is_boundary,
+        end_is_boundary,
+        pylon_points,
+    );
+}
+
+/// Above-deck decoration for a rail deck, whose open sides the caller worked out.
+pub fn decorate_rail_bridge_above_deck(
+    editor: &mut WorldEditor,
+    style: BridgeStyle,
+    path: &[BridgePathSample],
+    block_range: i32,
+    open: [bool; 2],
+    start_is_boundary: bool,
+    end_is_boundary: bool,
+) {
+    if path.len() < 4 {
+        return;
+    }
+    let sides = OpenSides {
+        left: open[0],
+        right: open[1],
+    };
+    decorate_with_sides(
+        editor,
+        style,
+        path,
+        block_range,
+        sides,
+        start_is_boundary,
+        end_is_boundary,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decorate_with_sides(
+    editor: &mut WorldEditor,
+    style: BridgeStyle,
+    path: &[BridgePathSample],
+    block_range: i32,
+    sides: OpenSides,
+    start_is_boundary: bool,
+    end_is_boundary: bool,
+    pylon_points: Option<&[(i32, i32)]>,
+) {
     let pylons = || -> Vec<usize> {
         let mut pylons = match pylon_points {
             Some(points) => points
