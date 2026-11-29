@@ -399,6 +399,9 @@ pub struct WorldEditor<'a> {
     /// The bundled schematic prop families (cars, boats, cranes, ...) to place.
     /// Set from `Args::props`.
     props: crate::structures::PropSet,
+    /// Arnis-DK: whether small models may be display entities. Set from
+    /// `Args::draws_displays`; an editor made without it draws them as upstream does.
+    display_entities: bool,
     /// Map preview accumulator, fed as regions are saved/flushed.
     preview: Option<Arc<crate::map_renderer::PreviewAccumulator>>,
     game_mode: crate::args::GameMode,
@@ -499,6 +502,7 @@ impl<'a> WorldEditor<'a> {
             void_world: false,
             blinear_level: None,
             props: crate::structures::PropSet::ALL,
+            display_entities: true,
             preview: None,
             voxy: None,
             dh: None,
@@ -588,6 +592,7 @@ impl<'a> WorldEditor<'a> {
             void_world: false,
             blinear_level: None,
             props: crate::structures::PropSet::ALL,
+            display_entities: true,
             preview: None,
             voxy: None,
             dh: None,
@@ -677,6 +682,7 @@ impl<'a> WorldEditor<'a> {
             void_world: false,
             blinear_level: None,
             props: crate::structures::PropSet::ALL,
+            display_entities: true,
             preview: None,
             voxy: None,
             dh: None,
@@ -1923,6 +1929,17 @@ impl<'a> WorldEditor<'a> {
     /// True if this family of bundled schematic props should be placed.
     pub fn place_prop(&self, prop: crate::structures::Prop) -> bool {
         self.props.has(prop)
+    }
+
+    /// Arnis-DK: choose whether small models may be display entities.
+    pub fn set_display_entities(&mut self, on: bool) {
+        self.display_entities = on;
+    }
+
+    /// True where a statue, hydrant or beam is drawn with display entities: a Java
+    /// world that allows them. Otherwise it is built of blocks, which a player can break.
+    pub fn draws_displays(&self) -> bool {
+        self.format == WorldFormat::JavaAnvil && self.display_entities
     }
 
     /// Returns the current world format

@@ -3,7 +3,7 @@
 
 use crate::block_definitions::*;
 use crate::colors::color_text_to_rgb_tuple;
-use crate::world_editor::{WorldEditor, WorldFormat};
+use crate::world_editor::WorldEditor;
 use fastnbt::Value;
 use std::collections::HashMap;
 
@@ -211,7 +211,7 @@ pub fn beam(
     block: Block,
     vertical: Block,
 ) {
-    if editor.format() == WorldFormat::JavaAnvil {
+    if editor.draws_displays() {
         display_beam(editor, p, q, thickness, display_block, seed);
     } else {
         block_beam(editor, p, q, block, vertical);
@@ -354,6 +354,43 @@ fn beam_block(axis: u8, block: Block, vertical: Block) -> Block {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Arnis-DK: without display entities a beam is a run of blocks.
+    #[test]
+    fn without_display_entities_a_beam_is_blocks() {
+        use crate::coordinate_system::cartesian::XZBBox;
+        use crate::element_processing::building_test_support::test_editor;
+        let xz = XZBBox::rect_from_xz_lengths(30.0, 30.0).unwrap();
+        let (p, q) = ([5.5, 10.5, 5.5], [12.5, 10.5, 5.5]);
+        let mut shown = test_editor(&xz);
+        beam(
+            &mut shown,
+            p,
+            q,
+            0.2,
+            "minecraft:iron_bars",
+            1,
+            IRON_BARS,
+            IRON_BARS,
+        );
+        assert_eq!(shown.entities_of("minecraft:block_display").len(), 1);
+        assert!(shown.get_block_absolute(8, 10, 5).is_none());
+
+        let mut built = test_editor(&xz);
+        built.set_display_entities(false);
+        beam(
+            &mut built,
+            p,
+            q,
+            0.2,
+            "minecraft:iron_bars",
+            1,
+            IRON_BARS,
+            IRON_BARS,
+        );
+        assert!(built.entities_of("minecraft:block_display").is_empty());
+        assert_eq!(built.get_block_absolute(8, 10, 5), Some(IRON_BARS));
+    }
 
     #[test]
     fn frame_round_trips_points() {

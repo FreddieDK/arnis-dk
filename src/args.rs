@@ -698,6 +698,14 @@ pub struct Args {
     #[arg(long = "no-buildings", default_value_t = true, action = ArgAction::SetFalse)]
     pub buildings: bool,
 
+    /// Draw statues, traffic signals, fire hydrants, level crossings and thin beams with
+    /// display entities, as Arnis does on Java. Off in Arnis-DK, which builds them of
+    /// blocks: a display entity has no hitbox, so a player cannot break one that stands
+    /// where they want to build. The extras that animate displays (--traffic-lights,
+    /// --moving-vehicles and the others run from the data pack) turn it on by themselves.
+    #[arg(long = "display-entities", default_value_t = false, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub display_entities: bool,
+
     /// Which 3D props to place: all, none, or a list of boat, car, crane, excavator,
     /// fountain, helicopter, jetbridge, landmark, lighthouse, plane, playground, starship,
     /// tombstone, tractor and windturbine. Given, it decides the props whatever --no-3d
@@ -1371,6 +1379,13 @@ fn parse_scale(arg: &str) -> Result<f64, String> {
 }
 
 impl Args {
+    /// Whether a Java world draws its small models with display entities: asked for, or
+    /// needed by an extra whose data pack moves them.
+    pub fn draws_displays(&self) -> bool {
+        let extras = crate::datapack::Extras::from_args(self);
+        self.display_entities || extras.traffic_lights || extras.cars || extras.pedestrians
+    }
+
     /// Whether this run uses real elevation terrain rather than flat ground.
     pub fn terrain(&self) -> bool {
         self.mode.terrain()
@@ -3613,6 +3628,23 @@ mod tests {
         };
         assert_eq!(fetched(&[]), (true, true));
         assert_eq!(fetched(&["--no-buildings"]), (false, false));
+    }
+
+    /// Arnis-DK builds small models of blocks unless displays are asked for or an extra
+    /// that moves them is on.
+    #[test]
+    fn display_entities_are_off_unless_asked_for_or_needed() {
+        let parse =
+            |extra: &[&str]| Args::parse_from(["arnis", "--bbox", "1,2,3,4"].iter().chain(extra));
+        assert!(!parse(&[]).draws_displays());
+        assert!(parse(&["--display-entities"]).draws_displays());
+        assert!(!parse(&["--display-entities=false"]).draws_displays());
+        assert!(parse(&["--traffic-lights"]).draws_displays());
+        assert!(parse(&["--moving-vehicles"]).draws_displays());
+        assert!(parse(&["--pedestrians"]).draws_displays());
+        assert!(!parse(&["--discoveries"]).draws_displays());
+        // A One World runs no extras, so only the flag itself turns them on.
+        assert!(!parse(&["--one-world", "--traffic-lights"]).draws_displays());
     }
 
     #[test]

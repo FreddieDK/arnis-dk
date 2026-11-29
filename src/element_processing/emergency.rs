@@ -7,7 +7,7 @@ use crate::block_definitions::*;
 use crate::element_processing::structure_kit::concrete_for_colour;
 use crate::floodfill_cache::CoordinateBitmap;
 use crate::osm_parser::ProcessedNode;
-use crate::world_editor::{WorldEditor, WorldFormat};
+use crate::world_editor::WorldEditor;
 use fastnbt::Value;
 use std::collections::HashMap;
 
@@ -68,7 +68,7 @@ fn generate_fire_hydrant(
         return;
     }
 
-    if editor.format() == WorldFormat::JavaAnvil && editor.scale() >= MIN_SCALE {
+    if editor.draws_displays() && editor.scale() >= MIN_SCALE {
         let carriageway = editor.carriageway().filter(|c| !c.is_empty());
         // Mapped on the kerb line, a hydrant can fall on the carriageway: it stands beside it.
         let (x, z) = match carriageway {
@@ -268,6 +268,19 @@ mod tests {
     use super::*;
     use crate::coordinate_system::cartesian::XZBBox;
     use crate::element_processing::building_test_support::{bitmap_with_rect, test_editor};
+
+    /// Arnis-DK: without display entities a hydrant is the plain red block with banners.
+    #[test]
+    fn without_display_entities_a_hydrant_is_a_block() {
+        let xz = XZBBox::rect_from_xz_lengths(30.0, 30.0).unwrap();
+        let road = CoordinateBitmap::new(&xz);
+        let mut editor = test_editor(&xz);
+        editor.set_display_entities(false);
+        generate_emergency(&mut editor, &hydrant(6, &[]), &road);
+        assert!(editor.entities_of("minecraft:block_display").is_empty());
+        assert!(editor.check_for_block(10, 1, 10, Some(&[REDSTONE_BLOCK])));
+        assert!(!editor.check_for_block(10, 1, 10, Some(&[BARRIER])));
+    }
 
     fn hydrant(id: u64, tags: &[(&str, &str)]) -> ProcessedNode {
         let mut all: HashMap<String, String> = tags

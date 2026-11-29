@@ -1118,6 +1118,7 @@ pub fn generate_world_with_options(
         crate::world_utils::remove_untouched_template_region(&output_path);
     }
     editor.set_props(args.props());
+    editor.set_display_entities(args.draws_displays());
     editor.set_game_settings(args.gamemode, args.world_time, args.mob_spawning);
     editor.set_start_with_map(args.map_item);
     editor.set_size_options(crate::world_utils::WorldSizeOptions::of(args));
@@ -1627,8 +1628,10 @@ pub fn generate_world_with_options(
     editor.set_fuel_index(Arc::clone(&fuel_index));
 
     // Without the data pack Java still gets the same poles and heads, built from vanilla
-    // blocks and standing still; other formats keep their banner heads.
-    let traffic_signals = (extras.traffic_lights || java).then(|| {
+    // blocks and standing still; other formats keep their banner heads. So does a Java
+    // world without display entities (Arnis-DK's default).
+    let displays = editor.draws_displays();
+    let traffic_signals = (extras.traffic_lights || displays).then(|| {
         Arc::new(
             crate::element_processing::traffic_lights::SignalIndex::build_beside(
                 &elements,
@@ -1811,7 +1814,11 @@ pub fn generate_world_with_options(
                 &road_mask,
             )),
             None => (!args.skip_objects()).then(|| {
-                let draw = if java { Draw::Displays } else { Draw::Blocks };
+                let draw = if displays {
+                    Draw::Displays
+                } else {
+                    Draw::Blocks
+                };
                 CrossingPlan::standing(&elements, args.scale, drives_on_left, &road_mask, draw)
             }),
         }
@@ -2299,6 +2306,7 @@ pub fn generate_world_with_options(
             // Ground generation runs on tile editors, so they need the real scale.
             tile_editor.set_projection_info(&args.projection.to_string(), args.scale);
             tile_editor.set_props(args.props());
+            tile_editor.set_display_entities(args.draws_displays());
             tile_editor.set_map_decals(world_format == WorldFormat::JavaAnvil);
             if let Some(ref tp) = tree_pack {
                 tile_editor.set_tree_pack(Arc::clone(tp));

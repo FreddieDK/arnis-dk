@@ -11,7 +11,7 @@ use crate::block_definitions::*;
 use crate::deterministic_rng::element_rng;
 use crate::element_processing::structure_kit::rotate;
 use crate::osm_parser::{ProcessedNode, ProcessedWay};
-use crate::world_editor::{WorldEditor, WorldFormat};
+use crate::world_editor::WorldEditor;
 use fastnbt::Value;
 use rand::Rng;
 use std::collections::HashMap;
@@ -277,7 +277,7 @@ pub fn place(editor: &mut WorldEditor, node: &ProcessedNode, form: Form) {
     let mut rng = element_rng(node.id);
     let roll: u32 = rng.random();
     let material = Material::of(&node.tags, roll);
-    let java = editor.format() == WorldFormat::JavaAnvil;
+    let java = editor.draws_displays();
     let mut figure = Figure {
         seed: (node.id as i64).wrapping_mul(64),
         block: material.block_id(),
@@ -592,7 +592,7 @@ pub fn column(editor: &mut WorldEditor, node: &ProcessedNode, height: f64, figur
     );
     // A figure about three blocks tall takes the top of the column's height, down to a
     // capital right on the base.
-    let crowned = figure && editor.format() == WorldFormat::JavaAnvil;
+    let crowned = figure && editor.draws_displays();
     let capital = ground + if crowned { (height - 3).max(5) } else { height };
     for y in ground + 5..capital {
         put(editor, QUARTZ_PILLAR, x, y, z);
@@ -1146,6 +1146,33 @@ mod tests {
             panic!("no position")
         };
         assert_eq!(pos[1], Value::Double(f64::from(low + 3) + 0.5));
+    }
+
+    /// Arnis-DK: without display entities the figure is three blocks of the statue's
+    /// material on the plinth, which a player can break.
+    #[test]
+    fn without_display_entities_a_statue_is_built_of_blocks() {
+        let mut editor = sloped_editor();
+        editor.set_display_entities(false);
+        let low = lowest_ground(&editor, 32, 32, 1);
+        let statue = node(7, &[("historic", "memorial"), ("memorial", "statue")]);
+        place(&mut editor, &statue, Form::Statue);
+        assert!(editor.entities_of("minecraft:block_display").is_empty());
+        let figure = (low + 1..low + 12)
+            .filter(|&y| editor.get_block_absolute(32, y, 32).is_some())
+            .count();
+        assert!(figure >= 4, "a plinth and a figure, {figure} blocks tall");
+
+        // A figure on a column too: the column keeps its full height and plain capital.
+        let mut editor = sloped_editor();
+        editor.set_display_entities(false);
+        column(
+            &mut editor,
+            &node(12, &[("historic", "monument")]),
+            10.0,
+            true,
+        );
+        assert!(editor.entities_of("minecraft:block_display").is_empty());
     }
 
     #[test]

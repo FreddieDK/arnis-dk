@@ -27,6 +27,7 @@ integration focuses on buildings and addresses.
 - Builds wind turbines at their real size from OpenStreetMap (hub height, rotor diameter, tip height; typical Danish size when untagged), shrunk only where they would reach the build height.
 - Renders agricultural fields as grass with sparse short grass, small flower patches and occasional low shrubs, without generated crops, hay bales or tractors; mapped roads, waterways and hedges remain. This is `--fields grass`, the default here; Arnis' own crop fields are still there with `--fields classic`, `smallholding`, `patchwork` or `prairie`.
 - Keeps worlds fair for [survival servers](#survival-servers): no valuable blocks, vanilla ore amounts and the normal build height for Geyser players.
+- Builds statues, traffic signals, fire hydrants and level crossings of blocks, where Arnis on Java draws them with display entities. A display entity has no hitbox, so a player could not break one standing where they want to build; `--display-entities` brings them back.
 - Supports Arnis features such as terrain, caves and road signs.
 - Keeps coastal water and mapped bridges when skipping open sea: a 2,000-metre coastal buffer and 2,000 metres on each side of bridges.
 - Seals the finished Meld world’s underground void edge with two layers of bedrock, without walls between generated cells.
