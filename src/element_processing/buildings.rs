@@ -3313,8 +3313,22 @@ impl BuildingStyle {
         // turned the other 205 into blank single colour walls where a normal
         // Arnis building has windows and doors.
         if crate::mapillary::facades::has_building(element.id) {
+            // Arnis-DK: the colour says what a wall looks like, not what it is made of. A
+            // brick wall stays brick, and a colour no wall has leaves the wall as it was.
+            use crate::danish_buildings::FacadeWall;
+            let brick_built = element
+                .tags
+                .get("building:material")
+                .is_some_and(|m| matches!(m.as_str(), "brick" | "bricks" | "redbrick" | "clinker"));
             let base = crate::mapillary::facades::building_colour(element.id)
-                .map(|rgb| crate::block_palette::wall_block_for_color(rgb, rng))
+                .map(
+                    |rgb| match crate::danish_buildings::facade_wall(rgb, brick_built) {
+                        FacadeWall::RedBrick => BRICK,
+                        FacadeWall::YellowBrick => END_STONE_BRICKS,
+                        FacadeWall::Unreadable => style.wall_block,
+                        FacadeWall::Paint => crate::block_palette::wall_block_for_color(rgb, rng),
+                    },
+                )
                 .unwrap_or(style.wall_block);
             return style.with_wall_block(base);
         }

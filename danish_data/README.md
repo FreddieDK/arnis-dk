@@ -278,6 +278,13 @@ arnis --bbox 55.677,12.585,55.681,12.595 --danish-buildings buildings.json \
   - Shaded walls are lifted by a shade-to-sun ratio measured over the whole run.
   - At a block a metre Arnis builds a building in one wall colour, that of the whole
     building. A colour for every wall and storey made patches of one small house.
+  - The colour says what a wall looks like, not what it is made of. A strong red to
+    orange-brown is built as brick on any building. A building the registers or OSM
+    call brick keeps its brick unless the photo plainly shows paint: a warm tone is
+    red brick, a muted yellow is yellow brick (end stone bricks), and white, light
+    grey or a strong yellow is paint or render.
+  - Green, blue, violet and near black are glass, trees or shadow: the building then
+    keeps the wall it would have had without a measured colour.
   - Roofs take the median colour of their footprint in the straight-down photo.
 - **Matching:**
   - Arnis matches walls by node id. Each wall also carries the ids a tile-archive

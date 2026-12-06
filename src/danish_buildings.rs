@@ -234,6 +234,68 @@ pub fn calm_front(tags: &HashMap<String, String>, footprint_blocks: usize, scale
         && footprint_blocks as f64 <= CALM_MAX_FOOTPRINT_M2 * scale * scale
 }
 
+/// What a facade colour measured in the oblique photos says about a wall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FacadeWall {
+    /// Bare red brick.
+    RedBrick,
+    /// Bare yellow brick.
+    YellowBrick,
+    /// Paint or render in the measured colour.
+    Paint,
+    /// Glass, trees in front or deep shadow: no colour to go by.
+    Unreadable,
+}
+
+/// Hue in degrees, saturation and value of an sRGB colour.
+fn hsv((r, g, b): (u8, u8, u8)) -> (f32, f32, f32) {
+    let (r, g, b) = (f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0);
+    let max = r.max(g).max(b);
+    let delta = max - r.min(g).min(b);
+    let hue = if delta == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / delta).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    (hue, if max == 0.0 { 0.0 } else { delta / max }, max)
+}
+
+/// Reads a measured facade colour. A photo cannot tell brick from paint, so the colour
+/// alone would turn every brick wall into a flat block of its tone: Slagelse's five
+/// churches, all bare brick, came out in terracotta and yellow concrete.
+///
+/// - A strong red to orange-brown is bare brick on any building.
+/// - A building the registers or OSM call brick (`brick_built`) keeps its brick unless
+///   the photo plainly shows paint: any warm tone is red brick, a muted yellow is yellow
+///   brick, and only white, light grey or a strong yellow is paint or render.
+/// - Green, blue, violet and near black are glass, trees or shadow, never a wall; so is
+///   a mid or dark grey on a brick building, which is its wall in the shade.
+pub fn facade_wall(rgb: (u8, u8, u8), brick_built: bool) -> FacadeWall {
+    let (hue, saturation, value) = hsv(rgb);
+    if value < 0.30
+        || (saturation >= 0.12 && (80.0..330.0).contains(&hue))
+        || (brick_built && saturation < 0.12 && value < 0.62)
+    {
+        return FacadeWall::Unreadable;
+    }
+    if saturation >= 0.35 && !(32.0..350.0).contains(&hue) {
+        return FacadeWall::RedBrick;
+    }
+    if brick_built && saturation >= 0.12 {
+        if !(32.0..340.0).contains(&hue) {
+            return FacadeWall::RedBrick;
+        }
+        if saturation < 0.45 {
+            return FacadeWall::YellowBrick;
+        }
+    }
+    FacadeWall::Paint
+}
+
 fn mark_block_house(house: &mut ProcessedElement, block: u64) {
     let tags = match house {
         ProcessedElement::Way(w) => &mut w.tags,
@@ -661,6 +723,34 @@ mod tests {
         assert_eq!(hint(2).as_deref(), Some("gabled"));
         assert_eq!(hint(3), None, "felt covers flat roofs too");
         assert_eq!(hint(4), None, "a mapped shape stands");
+    }
+
+    #[test]
+    fn a_measured_facade_colour_keeps_brick_where_the_wall_is_brick() {
+        use FacadeWall::*;
+        // Slagelse's churches as the photos measured them: brick, with no material tag.
+        for church in [(214, 144, 90), (171, 125, 94), (196, 119, 64), (228, 162, 124), (242, 164, 96)] {
+            assert_eq!(facade_wall(church, false), RedBrick, "{church:?}");
+        }
+        // Sunlit brick reads pale: brick only where the building is known to be brick.
+        assert_eq!(facade_wall((233, 204, 178), true), RedBrick);
+        assert_eq!(facade_wall((233, 204, 178), false), Paint);
+        for yellow in [(220, 212, 190), (192, 166, 130), (229, 193, 136)] {
+            assert_eq!(facade_wall(yellow, true), YellowBrick, "{yellow:?}");
+            assert_eq!(facade_wall(yellow, false), Paint, "{yellow:?}");
+        }
+        // A grey reading of a brick house is its wall in the shade; elsewhere it is render.
+        assert_eq!(facade_wall((124, 131, 132), true), Unreadable);
+        assert_eq!(facade_wall((124, 131, 132), false), Paint);
+        // Plain paint and render stay, on a brick house too.
+        for painted in [(255, 255, 255), (242, 247, 244), (208, 202, 189), (228, 173, 82)] {
+            assert_eq!(facade_wall(painted, true), Paint, "{painted:?}");
+        }
+        // Sky in glass, a tree in front, a wall in deep shadow.
+        for odd in [(68, 102, 137), (108, 150, 90), (90, 74, 110), (33, 27, 64)] {
+            assert_eq!(facade_wall(odd, true), Unreadable, "{odd:?}");
+            assert_eq!(facade_wall(odd, false), Unreadable, "{odd:?}");
+        }
     }
 
     #[test]

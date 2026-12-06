@@ -20,7 +20,7 @@ integration focuses on buildings and addresses.
 - Splits a city block drawn as one OpenStreetMap outline into the GeoDanmark houses inside it, so an old-town street gets its separate houses instead of one flat building.
 - Gives those houses, and other register houses of up to 200 m², a calm front: material, windows, doors and roof, without the shutters, bays, bands and cornices Arnis hangs on every house, which a narrow front has no room for. The houses of one block are built alike, and a tiled one gets a pitched roof.
 - Keeps a pitched roof clear of its wall. The registers name a roof's covering and not its colour, so over a brick wall a tiled roof takes a tile shade that is not laid in brick; a measured roof colour yields the same way, and a colour mapped in OpenStreetMap stands.
-- Colours facades and roofs from the [Danish oblique aerial photos](danish_data/README.md#facade-colours-from-oblique-photos): each building in the one wall colour the photos see, shaded walls lifted to sunlit, roofs from the straight-down photo.
+- Colours facades and roofs from the [Danish oblique aerial photos](danish_data/README.md#facade-colours-from-oblique-photos): each building in the one wall colour the photos see, shaded walls lifted to sunlit, roofs from the straight-down photo. A brick wall stays brick: the colour only tells red brick from yellow brick and from paint.
 - Adds full addresses on ordinary Minecraft signs. Doors are placed and built as Arnis itself does it.
 - Draws a sign whose image is the same everywhere (street names, speed limits, stop signs) once for a whole One World, not once for every area generated.
 - Keeps downloaded Danish data in a [local store](danish_data/README.md#local-store) of 3 × 3 km tiles that later worlds reuse.
