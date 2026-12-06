@@ -54,9 +54,11 @@ import shapely
 from pyproj import Transformer
 from shapely.geometry import Polygon
 
+from fetch import load_key
 from hedges import HeightModel, load_token
 
-STAC = 'https://api.dataforsyningen.dk/rest/skraafoto_api/v1.0'
+# /v1.0 closed when Dataforsyningen moved to a new platform on 30 November 2026.
+STAC = 'https://api.dataforsyningen.dk/rest/skraafoto_api/v2'
 OVERPASS = 'https://overpass-api.de/api/interpreter'
 DIRECTIONS = ('north', 'south', 'east', 'west')
 HEIGHT_RES_M = 0.4
@@ -340,8 +342,8 @@ class Heights(HeightModel):
     """Terrain and surface heights in DVR90 at 0.4 m, fetched in tiles as needed. Only the
     download and its retries come from the hedge model."""
 
-    def __init__(self, token):
-        super().__init__(token)
+    def __init__(self, token, key=None):
+        super().__init__(token, key=key)
         self.size = HEIGHT_TILE_PX * HEIGHT_RES_M
 
     def _tile(self, tx, ty):
@@ -1068,6 +1070,10 @@ def main(argv=None):
     token = load_token(args.credentials_file)
     if not token:
         sys.exit('A Dataforsyningen token is needed: DATAFORSYNINGEN_TOKEN or --credentials-file')
+    try:
+        api_key = load_key(args.credentials_file)   # the height model comes from Datafordeler
+    except ValueError as error:
+        sys.exit(str(error))
     # GDAL reads these as it opens the photos: their COGs are read window by window
     # over HTTP, and its block cache serves neighbouring buildings the same tiles.
     for key, value in (('GDAL_DISABLE_READDIR_ON_OPEN', 'EMPTY_DIR'), ('CPL_VSIL_CURL_ALLOWED_EXTENSIONS', '.tif'),
@@ -1095,7 +1101,7 @@ def main(argv=None):
 
     index = PhotoIndex(args.collection, (s, w, n, e), token)
     print(f'{len(index)} photos', flush=True)
-    heights = Heights(token)
+    heights = Heights(token, api_key)
 
     # The shade-to-sun gain is measured over an even spread of the area's buildings, kept
     # in memory; everything else is written as it is sampled.

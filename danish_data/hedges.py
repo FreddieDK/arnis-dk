@@ -42,7 +42,11 @@ HEDGE_SHARE = 0.5
 BUILDING_CLEARANCE_M = 1.0
 MIN_PIECE_M = 2.0
 TILE_PX = 1000
-WCS = 'https://api.dataforsyningen.dk/dhm_wcs_DAF'
+# Dataforsyningen closed dhm_wcs_DAF when it moved to a new platform on 30 November 2026.
+# Datafordeler's own WCS serves the same coverages, pixel for pixel, with
+# DATAFORDELER_API_KEY. The MCDK cache still keeps them under the old address.
+WCS = 'https://wcs.datafordeler.dk/DHMNedboer/dhm_wcs/1.0.0/WCS'
+WCS_IN_CACHE = 'https://api.dataforsyningen.dk/dhm_wcs_DAF'
 # Seconds between tries of one tile; the service drops the odd request under load.
 RETRY_DELAYS = (2, 4, 8)
 # Tiles downloaded at the same time. One tile is a few seconds of waiting on the WCS;
@@ -52,7 +56,9 @@ TAG = 'geodanmark'
 
 
 def load_token(path=None):
-    """Dataforsyningen token for the height model, from DATAFORSYNINGEN_TOKEN or a .env file."""
+    """Dataforsyningen token, from DATAFORSYNINGEN_TOKEN or a .env file. The skråfoto search
+    needs it, and it switches the height model on for hedges, as it did while the model
+    came from Dataforsyningen."""
     token = os.environ.get('DATAFORSYNINGEN_TOKEN', '').strip()
     if path is not None:
         values = dict(line.strip().split('=', 1) for line in Path(path).read_text(encoding='utf-8-sig').splitlines()
@@ -116,17 +122,22 @@ def read_float_tiff(raw):
     return np.frombuffer(data, dtype='<f4').reshape(height, width)
 
 
-def height_model(token, opener=None):
-    """The height model when it can be fetched, with a token or through the MCDK cache
-    (MCDK_CACHE_URL); None otherwise, and then only typed hedges are kept."""
-    return HeightModel(token, opener) if token or mcdk_cache.enabled() else None
+def height_model(token, opener=None, key=None):
+    """The height model when it is asked for, with a token or through the MCDK cache
+    (MCDK_CACHE_URL); None otherwise, and then only typed hedges are kept. `key` is the
+    Datafordeler API key the model is fetched with when no cache is set."""
+    return HeightModel(token, opener, key=key) if token or mcdk_cache.enabled() else None
 
 
 class HeightModel:
     """Growth above the terrain (surface minus terrain), fetched in tiles as needed."""
 
-    def __init__(self, token, opener=None, sleep=time.sleep):
+    def __init__(self, token, opener=None, sleep=time.sleep, key=None):
+        if opener is None and not key and not mcdk_cache.enabled():
+            raise ValueError('Height model: DATAFORDELER_API_KEY is needed; '
+                             'the model is fetched from Datafordeler')
         self.token = token
+        self.key = key
         self.opener = opener or self._open
         self.sleep = sleep
         self.tiles = {}
@@ -134,16 +145,16 @@ class HeightModel:
 
     def _open(self, params):
         if mcdk_cache.enabled():
-            url = mcdk_cache.url(WCS + '?' + urlencode(params))  # the cache adds its own token
+            url = mcdk_cache.url(WCS_IN_CACHE + '?' + urlencode(params))  # the cache adds its own key
         else:
-            url = WCS + '?' + urlencode({**params, 'token': self.token})
+            url = WCS + '?' + urlencode({**params, 'apikey': self.key})
         with urlopen(Request(url, headers={'User-Agent': 'Arnis-DK'}), timeout=120) as response:
             return response.read(64 * 1024 * 1024)
 
     def _download(self, params):
         """One coverage tile, tried again on a dropped request. The final error names the
-        HTTP status or a timeout, which the cloud runner then waits out; a refused token
-        fails at once. Never includes the URL, which carries the token."""
+        HTTP status or a timeout, which the cloud runner then waits out; a refused key
+        fails at once. Never includes the URL, which carries the key."""
         for attempt in range(len(RETRY_DELAYS) + 1):
             last = attempt == len(RETRY_DELAYS)
             try:
@@ -363,7 +374,7 @@ def add(supplement, bbox, building_rows, key, at, token=None, transport=request_
         rows[entity] += download(entity, entity_fields, wkt, at, key, transport)
     hedge_rows = unique(rows['GEODKV_Hegn'], 'GEODKV_Hegn')
     scrub_rows = unique(rows['GEODKV_KratBevoksning'], 'GEODKV_KratBevoksning')
-    heights = height_model(token, opener)
+    heights = height_model(token, opener, key)
     hedges, scrub, counts = select(hedge_rows, scrub_rows, building_rows, at, heights, progress)
     append_elements(supplement, hedges, scrub)
     meta = supplement['arnis_dk']

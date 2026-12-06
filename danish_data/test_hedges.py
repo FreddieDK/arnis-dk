@@ -259,12 +259,16 @@ class HedgeTests(unittest.TestCase):
         params = {'service': 'WCS', 'coverage': 'dhm_terraen', 'bbox': '1,2,3,4'}
         with patch.dict(os.environ), patch('hedges.urlopen', side_effect=lambda r, timeout: opened.append(r.full_url) or Body()):
             os.environ.pop('MCDK_CACHE_URL', None)
-            self.assertIsNone(hedges.height_model(None))
-            hedges.height_model('t0ken')._open(params)
+            self.assertIsNone(hedges.height_model(None, key='k3y'))
+            # Straight from Datafordeler, with its key; the token only switches the model on.
+            hedges.height_model('t0ken', key='k3y')._open(params)
+            with self.assertRaisesRegex(ValueError, 'DATAFORDELER_API_KEY'):
+                hedges.height_model('t0ken')
             os.environ['MCDK_CACHE_URL'] = 'http://10.0.40.40'
             self.assertEqual(hedges.height_model(None)._open(params), b'tile')
         self.assertEqual(opened, [
-            'https://api.dataforsyningen.dk/dhm_wcs_DAF?service=WCS&coverage=dhm_terraen&bbox=1%2C2%2C3%2C4&token=t0ken',
+            'https://wcs.datafordeler.dk/DHMNedboer/dhm_wcs/1.0.0/WCS'
+            '?service=WCS&coverage=dhm_terraen&bbox=1%2C2%2C3%2C4&apikey=k3y',
             'http://10.0.40.40/api.dataforsyningen.dk/dhm_wcs_DAF?service=WCS&coverage=dhm_terraen&bbox=1%2C2%2C3%2C4'])
 
 

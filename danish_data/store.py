@@ -94,7 +94,7 @@ def fetch_tile(key, api_key, token=None, transport=request_page, opener=None):
     outlines, bbr, dar, at = fetch([south, west, north, east], api_key, None, transport, areas=[wkt])
     hedge_rows = hedges.download('GEODKV_Hegn', FIELDS + ' hegnstype', wkt, at, api_key, transport)
     scrub_rows = hedges.download('GEODKV_KratBevoksning', FIELDS, wkt, at, api_key, transport)
-    heights = hedges.height_model(token, opener)
+    heights = hedges.height_model(token, opener, api_key)
     return {'schema': SCHEMA, 'tile': key, 'snapshot': at.isoformat(), 'height_model': heights is not None,
             'geodanmark': outlines, 'bbr': bbr, 'dar': dar, 'hedges': hedge_rows, 'scrub': scrub_rows,
             'shares': hedges.measure(hedge_rows, outlines, at, heights)}

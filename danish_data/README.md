@@ -301,7 +301,8 @@ arnis --bbox 55.677,12.585,55.681,12.595 --danish-buildings buildings.json \
 - **OSM input:** `--osm-index` reads the OSM buildings from a local index of a
   Geofabrik extract (made with `--build-osm-index`) instead of Overpass. Multipolygon
   buildings are not in the index.
-- **Token:** it needs `DATAFORSYNINGEN_TOKEN`.
+- **Keys:** it needs `DATAFORSYNINGEN_TOKEN` for the photo search and
+  `DATAFORDELER_API_KEY` for the height model.
 - **Cache:** `--levels-cache` keeps each photo's colour levels between runs.
 
 ## API and implementation details
@@ -311,8 +312,13 @@ arnis --bbox 55.677,12.585,55.681,12.595 --danish-buildings buildings.json \
 | GeoDanmark | `https://graphql.datafordeler.dk/GEODKV/v2` | Footprints, IDs, BBR links, status and geometry metadata |
 | BBR | `https://graphql.datafordeler.dk/BBR/v2` | Building use, floor counts, materials, construction year and house-number links |
 | DAR | `https://graphql.datafordeler.dk/DAR/v2` | House numbers, full access addresses, building links and access points |
-| Danish height model | `https://api.dataforsyningen.dk/dhm_wcs_DAF` (WCS, token) | Surface and terrain heights, for hedges and facade sampling |
-| Skråfoto | `https://api.dataforsyningen.dk/rest/skraafoto_api/v1.0` (STAC, token) | Oblique and straight-down photos with their cameras, for facade and roof colours |
+| Danish height model | `https://wcs.datafordeler.dk/DHMNedboer/dhm_wcs/1.0.0/WCS` (WCS, API key) | Surface and terrain heights, for hedges and facade sampling |
+| Skråfoto | `https://api.dataforsyningen.dk/rest/skraafoto_api/v2` (STAC, token) | Oblique and straight-down photos with their cameras, for facade and roof colours |
+
+Dataforsyningen moved to a new platform on 30 November 2026. Its `dhm_wcs_DAF` closed, so
+the height model now comes from Datafordeler's own WCS, and the skråfoto API went from
+`/v1.0` to `/v2`. The Dataforsyningen token is still what switches the height model on
+for hedges, so set-ups from before the move behave as they did.
 
 The importer does not request owners, residents or BBR units. It uses the same
 UTC snapshot for `registreringstid` and `virkningstid` across all queries.
