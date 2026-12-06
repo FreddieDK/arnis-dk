@@ -10745,6 +10745,12 @@ fn determine_wall_block_at_position(
 /// The block a photographed facade puts in a wall cell, else `chosen`. A wall
 /// is otherwise one flat field of its block: patches of a sibling tone read
 /// as stains, not weathering.
+/// Arnis-DK: whether a wall takes the colour of the lab's floor band at each height. Off:
+/// a building keeps one wall colour, the lab's colour for the whole building. The bands
+/// are measured wall by wall, and at a block a metre the sunlit and the shaded walls of
+/// one small house, and each of their storeys, came out as patches of different houses.
+const FACADE_FLOOR_BANDS: bool = false;
+
 fn facade_texture_block(chosen: Block, bx: i32, h: i32, bz: i32, config: &BuildingConfig) -> Block {
     // From two blocks per metre up a facade texture cell wins over every
     // procedural choice for this position.
@@ -10770,7 +10776,7 @@ fn facade_texture_block(chosen: Block, bx: i32, h: i32, bz: i32, config: &Buildi
     // block takes the colour of the lab's floor band at this height, flat,
     // and keeps its procedural block above the textured rows. Scaffolding on
     // a construction site is not a wall colour.
-    if config.condition != BuildingCondition::Construction {
+    if FACADE_FLOOR_BANDS && config.condition != BuildingCondition::Construction {
         if let Some(block) = crate::mapillary::facades::band_block_at(
             bx,
             h,

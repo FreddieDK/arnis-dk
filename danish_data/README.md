@@ -292,6 +292,8 @@ arnis --bbox 55.677,12.585,55.681,12.595 --danish-buildings buildings.json \
 - **Colours:**
   - Walls are sampled per metre along the wall and per metre up it.
   - Shaded walls are lifted by a shade-to-sun ratio measured over the whole run.
+  - At a block a metre Arnis builds a building in one wall colour, that of the whole
+    building. A colour for every wall and storey made patches of one small house.
   - Roofs take the median colour of their footprint in the straight-down photo.
 - **Matching:**
   - Arnis matches walls by node id. Each wall also carries the ids a tile-archive
