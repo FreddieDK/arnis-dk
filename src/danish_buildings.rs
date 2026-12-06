@@ -1,7 +1,7 @@
 //! Optional Danish building supplement. Terrain always stays with upstream Arnis.
 use crate::args::Args;
 use crate::coordinate_system::geographic::LLBBox;
-use crate::osm_parser::{self, ProcessedElement, ProcessedMemberRole, ProcessedWay};
+use crate::osm_parser::{self, ProcessedElement, ProcessedMemberRole, ProcessedNode, ProcessedWay};
 use geo::{Area, BooleanOps, BoundingRect, Contains, LineString, MultiPolygon, Polygon};
 use std::collections::{HashMap, HashSet};
 
@@ -232,6 +232,232 @@ pub fn calm_front(tags: &HashMap<String, String>, footprint_blocks: usize, scale
         && !sight
         && !tags.contains_key("building:part")
         && footprint_blocks as f64 <= CALM_MAX_FOOTPRINT_M2 * scale * scale
+}
+
+/// On a church tower the supplement adds as a building part: the church's GeoDanmark id,
+/// and once the tower has found the building it stands in, that building's element id.
+pub const TOWER_TAG: &str = "arnis:tower";
+/// A tower stands in the building that holds at least this share of its footprint.
+const TOWER_INSIDE: f64 = 0.5;
+/// How far a church's outline may lie outside the corners its tower was surveyed at and
+/// still be the tower's own wall, in metres: the two were drawn by different hands.
+const TOWER_SLACK_M: f64 = 1.5;
+/// How far out from a side of the tower the church is looked for, in metres, and the share
+/// of that ground it fills where the church goes on from that side, as the nave does.
+const TOWER_PROBE_M: f64 = 4.0;
+const TOWER_JOINED: f64 = 0.5;
+/// What a church hands its tower: what it is, and what its walls are made of.
+const TOWER_INHERITS: [&str; 6] = [
+    "building:material",
+    "building:colour",
+    "building:facade:material",
+    "roof:material",
+    "roof:colour",
+    "start_date",
+];
+
+/// The element whose measured wall and roof colours `element_id` wears: a church tower wears
+/// its church's, any other building its own.
+pub fn colour_owner(element_id: u64, tags: &HashMap<String, String>) -> u64 {
+    tags.get(TOWER_TAG)
+        .and_then(|host| host.parse().ok())
+        .unwrap_or(element_id)
+}
+
+/// The outward normal of each side of `ring`, which has no closing corner: side `i` runs
+/// from corner `i` to the next.
+fn outward(ring: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let n = ring.len();
+    let doubled: f64 = (0..n)
+        .map(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    let turn = if doubled >= 0.0 { 1.0 } else { -1.0 };
+    (0..n)
+        .map(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+            let length = dx.hypot(dz).max(1e-9);
+            (turn * dz / length, -turn * dx / length)
+        })
+        .collect()
+}
+
+/// `ring`, without a closing corner, with side `i` moved `by[i]` outwards and its corners
+/// kept sharp.
+fn grown(ring: &[(f64, f64)], by: &[f64]) -> Vec<(f64, f64)> {
+    let n = ring.len();
+    let normals = outward(ring);
+    (0..n)
+        .map(|i| {
+            let before = (i + n - 1) % n;
+            let (n1, n2, d1, d2) = (normals[before], normals[i], by[before], by[i]);
+            // The corner is where the two moved sides meet.
+            let c = n1.0 * n2.0 + n1.1 * n2.1;
+            let (a, b) = if 1.0 - c * c < 0.05 {
+                ((d1 + d2) / 4.0, (d1 + d2) / 4.0)
+            } else {
+                ((d1 - c * d2) / (1.0 - c * c), (d2 - c * d1) / (1.0 - c * c))
+            };
+            (ring[i].0 + a * n1.0 + b * n2.0, ring[i].1 + a * n1.1 + b * n2.1)
+        })
+        .collect()
+}
+
+/// The nodes of `outline` on the block grid, closed: a node of `old` where one stood on the
+/// corner, so an entrance mapped on the outline stays, and a new one elsewhere.
+fn outline_nodes(outline: &LineString<f64>, old: &[ProcessedNode], seed: u64) -> Option<Vec<ProcessedNode>> {
+    let mut corners: Vec<(i32, i32)> = Vec::new();
+    for c in outline.coords() {
+        let corner = (c.x.round() as i32, c.y.round() as i32);
+        if corners.last() != Some(&corner) {
+            corners.push(corner);
+        }
+    }
+    if corners.len() > 1 && corners.first() == corners.last() {
+        corners.pop();
+    }
+    if corners.len() < 3 {
+        return None;
+    }
+    let mut nodes: Vec<ProcessedNode> = corners
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, z))| {
+            old.iter().find(|n| n.x == x && n.z == z).cloned().unwrap_or_else(|| ProcessedNode {
+                id: (1 << 59)
+                    | (seed
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(i as u64)
+                        .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                        & ((1 << 59) - 1)),
+                tags: HashMap::new(),
+                x,
+                z,
+            })
+        })
+        .collect();
+    nodes.push(nodes[0].clone());
+    Some(nodes)
+}
+
+/// The one polygon `shape` is, once slivers smaller than `sliver` are left out; None where
+/// it is several pieces, or has a courtyard.
+fn one_piece(shape: MultiPolygon<f64>, sliver: f64) -> Option<Polygon<f64>> {
+    let mut pieces: Vec<Polygon<f64>> = shape.0.into_iter().filter(|p| p.unsigned_area() >= sliver).collect();
+    if pieces.len() != 1 || !pieces[0].interiors().is_empty() {
+        return None;
+    }
+    pieces.pop()
+}
+
+/// Stands each church tower in its church. The tower takes the church's walls, and where the
+/// church is one outline, that outline steps aside: the tower gets the ground the outline
+/// draws for it, and the church keeps the rest, so the nave's roof ends at the tower's wall
+/// and does not run through it. Each tower is drawn right after its church. Returns how many
+/// churches stepped aside.
+fn attach_towers(elements: &mut Vec<ProcessedElement>, towers: Vec<ProcessedElement>, scale: f64) -> usize {
+    let mut stepped_aside = 0;
+    let mut placed: Vec<(usize, ProcessedElement)> = Vec::new();
+    for tower in towers {
+        let ProcessedElement::Way(mut tower) = tower else {
+            continue;
+        };
+        let surveyed = Polygon::new(ring(&tower), vec![]);
+        let area = surveyed.unsigned_area();
+        let Some(bounds) = surveyed.bounding_rect() else {
+            continue;
+        };
+        // The building that holds most of the tower.
+        let mut host: Option<(usize, f64)> = None;
+        for (i, element) in elements.iter().enumerate() {
+            if !element.tags().contains_key("building") {
+                continue;
+            }
+            let near = match element {
+                ProcessedElement::Way(w) => &w.nodes,
+                ProcessedElement::Relation(r) => match r.members.first() {
+                    Some(m) => &m.way.nodes,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            // A cheap look first: most buildings are nowhere near.
+            if !near.iter().any(|n| {
+                (n.x as f64 - bounds.center().x).abs() < 200.0 && (n.z as f64 - bounds.center().y).abs() < 200.0
+            }) {
+                continue;
+            }
+            let Some(shape) = footprint(element) else {
+                continue;
+            };
+            let inside = shape.intersection(&MultiPolygon(vec![surveyed.clone()])).unsigned_area();
+            if inside >= TOWER_INSIDE * area && host.is_none_or(|(_, best)| inside > best) {
+                host = Some((i, inside));
+            }
+        }
+        let Some((at, _)) = host else {
+            // A tower with no church under it stands as it was surveyed.
+            placed.push((elements.len().saturating_sub(1), ProcessedElement::Way(tower)));
+            continue;
+        };
+        let church = elements[at].tags();
+        tower.tags.insert(TOWER_TAG.into(), elements[at].id().to_string());
+        for key in ["building", "amenity", "historic", "heritage"] {
+            if let Some(value) = church.get(key) {
+                tower.tags.insert(format!("{}{key}", osm_parser::OUTLINE_PREFIX), value.clone());
+            }
+        }
+        for key in TOWER_INHERITS {
+            if let (Some(value), false) = (church.get(key), tower.tags.contains_key(key)) {
+                tower.tags.insert(key.into(), value.clone());
+            }
+        }
+        if let ProcessedElement::Way(way) = &mut elements[at] {
+            let whole = Polygon::new(ring(way), vec![]);
+            let mut corners: Vec<(f64, f64)> = surveyed.exterior().coords().map(|c| (c.x, c.y)).collect();
+            corners.pop();
+            // Where the church ends at a side of the tower, its outline within reach of that
+            // side is the tower's own wall, so no strip of church is left standing round the
+            // tower. Where the church goes on, the side stays where it was surveyed.
+            let normals = outward(&corners);
+            let slack: Vec<f64> = (0..corners.len())
+                .map(|i| {
+                    let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
+                    let out = (normals[i].0 * TOWER_PROBE_M * scale, normals[i].1 * TOWER_PROBE_M * scale);
+                    let beyond = Polygon::new(
+                        LineString::from(vec![a, b, (b.0 + out.0, b.1 + out.1), (a.0 + out.0, a.1 + out.1)]),
+                        vec![],
+                    );
+                    let joined = whole.intersection(&beyond).unsigned_area() >= TOWER_JOINED * beyond.unsigned_area();
+                    if joined { 0.0 } else { TOWER_SLACK_M * scale }
+                })
+                .collect();
+            let reach = Polygon::new(LineString::from(grown(&corners, &slack)), vec![]);
+            let ground = one_piece(whole.intersection(&reach).union(&MultiPolygon(vec![surveyed.clone()])), 0.1 * area);
+            let rest = ground.as_ref().and_then(|ground| one_piece(whole.difference(ground), 0.25 * area));
+            if let (Some(ground), Some(rest)) = (ground, rest) {
+                let nodes = (
+                    outline_nodes(ground.exterior(), &[], tower.id),
+                    outline_nodes(rest.exterior(), &way.nodes, way.id),
+                );
+                if let (Some(of_tower), Some(of_church)) = nodes {
+                    tower.nodes = of_tower;
+                    way.nodes = of_church;
+                    stepped_aside += 1;
+                }
+            }
+        }
+        placed.push((at, ProcessedElement::Way(tower)));
+    }
+    // From the back, so the places found above still hold.
+    placed.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    for (at, tower) in placed {
+        elements.insert((at + 1).min(elements.len()), tower);
+    }
+    stepped_aside
 }
 
 /// What a facade colour measured in the oblique photos says about a wall.
@@ -557,11 +783,21 @@ pub fn apply(
     let (greenery, incoming): (Vec<_>, Vec<_>) = incoming
         .into_iter()
         .partition(|e| e.tags().contains_key("arnis:hedge"));
+    // So do church towers: a tower is a part of the church it stands in, and the merge
+    // would leave it out as one more outline over that church.
+    let (towers, incoming): (Vec<_>, Vec<_>) = incoming
+        .into_iter()
+        .partition(|e| e.tags().contains_key(TOWER_TAG));
     let (added, filled, skipped) = merge(elements, incoming, true);
     println!("Danish buildings: {added} added, {filled} enriched, {skipped} overlapping footprints omitted");
     if !greenery.is_empty() {
         println!("Danish hedges and scrub: {}", greenery.len());
         elements.extend(greenery);
+    }
+    if !towers.is_empty() {
+        let count = towers.len();
+        let stepped_aside = attach_towers(elements, towers, args.scale);
+        println!("Danish church towers: {count}, {stepped_aside} with the church's outline stepping aside");
     }
     Ok(())
 }
@@ -596,6 +832,83 @@ mod tests {
             })
             .collect(),
         })
+    }
+
+    /// A church of one outline: a nave of 30 by 12 with a tower of 10 by 10 at its west end.
+    fn church(id: u64) -> ProcessedElement {
+        let corners = [(10, 0), (40, 0), (40, 12), (10, 12), (10, 11), (0, 11), (0, 1), (10, 1), (10, 0)];
+        ProcessedElement::Way(ProcessedWay {
+            id,
+            tags: HashMap::from([
+                ("building".into(), "church".into()),
+                ("building:material".into(), "brick".into()),
+            ]),
+            nodes: corners
+                .into_iter()
+                .enumerate()
+                .map(|(i, (x, z))| ProcessedNode {
+                    id: 100 + (i as u64 % 8),
+                    x,
+                    z,
+                    tags: HashMap::new(),
+                })
+                .collect(),
+        })
+    }
+
+    fn tower(id: u64, x: i32, z: i32, size: i32) -> ProcessedElement {
+        let mut tower = rect(id, x, z, size, size);
+        if let ProcessedElement::Way(w) = &mut tower {
+            w.tags = HashMap::from([
+                ("building:part".into(), "bell_tower".into()),
+                (TOWER_TAG.into(), "a-geodanmark-id".into()),
+            ]);
+        }
+        tower
+    }
+
+    fn bounds(element: &ProcessedElement) -> (i32, i32, i32, i32) {
+        let ProcessedElement::Way(w) = element else {
+            panic!("a way")
+        };
+        let (xs, zs) = (w.nodes.iter().map(|n| n.x), w.nodes.iter().map(|n| n.z));
+        (xs.clone().min().unwrap(), zs.clone().min().unwrap(), xs.max().unwrap(), zs.max().unwrap())
+    }
+
+    #[test]
+    fn a_church_steps_aside_for_its_tower() {
+        // The tower was surveyed a block inside the outline the church is mapped with.
+        let mut elements = vec![building(5, 100, 100, 10), church(1), building(6, 200, 200, 10)];
+        assert_eq!(attach_towers(&mut elements, vec![tower(9, 1, 2, 8)], 1.0), 1);
+        assert_eq!(elements.iter().map(|e| e.id()).collect::<Vec<_>>(), [5, 1, 9, 6], "drawn right after its church");
+        // The tower takes the ground the outline draws for it, and stops where the nave begins.
+        assert_eq!(bounds(&elements[2]), (0, 1, 9, 11));
+        assert_eq!(bounds(&elements[1]), (9, 0, 40, 12));
+        let (ProcessedElement::Way(nave), ProcessedElement::Way(part)) = (&elements[1], &elements[2]) else {
+            panic!("ways")
+        };
+        assert_eq!(nave.nodes.first().map(|n| (n.x, n.z)), nave.nodes.last().map(|n| (n.x, n.z)));
+        assert!(nave.nodes.iter().any(|n| n.id == 101 && (n.x, n.z) == (40, 0)), "old corners keep their nodes");
+        assert_eq!(part.tags[TOWER_TAG], "1");
+        assert_eq!(part.tags["arnis:outline:building"], "church");
+        assert_eq!(part.tags["building:material"], "brick");
+        assert_eq!(colour_owner(part.id, &part.tags), 1);
+        assert_eq!(colour_owner(nave.id, &nave.tags), 1);
+    }
+
+    #[test]
+    fn a_tower_in_the_middle_of_its_church_leaves_the_outline_whole() {
+        let mut elements = vec![church(1)];
+        let before = bounds(&elements[0]);
+        assert_eq!(attach_towers(&mut elements, vec![tower(9, 20, 3, 6)], 1.0), 0);
+        assert_eq!(bounds(&elements[0]), before);
+        assert_eq!(bounds(&elements[1]), (20, 3, 26, 9));
+        assert_eq!(elements[1].tags()[TOWER_TAG], "1");
+        // And one with no building under it stands as it was surveyed.
+        let mut elements = vec![building(5, 100, 100, 10)];
+        assert_eq!(attach_towers(&mut elements, vec![tower(9, 0, 0, 8)], 1.0), 0);
+        assert_eq!(elements[1].tags()[TOWER_TAG], "a-geodanmark-id");
+        assert_eq!(colour_owner(9, elements[1].tags()), 9);
     }
 
     #[test]

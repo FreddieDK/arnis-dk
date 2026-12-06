@@ -141,6 +141,8 @@ class HeightModel:
         self.opener = opener or self._open
         self.sleep = sleep
         self.tiles = {}
+        # The terrain of each tile whose growth is in `tiles`, for sample_terrain().
+        self.terrain = {}
         self.size = TILE_PX * RESOLUTION_M
 
     def _open(self, params):
@@ -183,6 +185,9 @@ class HeightModel:
         growth = layers[0] - layers[1]
         # Unset cells are large negative values in either model.
         growth[(layers[0] < -100) | (layers[1] < -100)] = np.nan
+        terrain = layers[1].astype(np.float32)
+        terrain[layers[1] < -100] = np.nan
+        self.terrain[(tx, ty)] = terrain
         return growth
 
     def _tile(self, tx, ty):
@@ -204,12 +209,19 @@ class HeightModel:
             for key, growth in zip(missing, tiles):
                 self.tiles[key] = growth
 
-    def sample(self, xs, ys):
+    def sample_terrain(self, xs, ys):
+        """The height of the ground (DVR90) at each point."""
+        return self.sample(xs, ys, terrain=True)
+
+    def sample(self, xs, ys, terrain=False):
+        xs, ys = np.asarray(xs, dtype=np.float64).ravel(), np.asarray(ys, dtype=np.float64).ravel()
         out = np.full(len(xs), np.nan, dtype=np.float32)
         tx = np.floor(xs / self.size).astype(np.int64)
         ty = np.floor(ys / self.size).astype(np.int64)
         for key in set(zip(tx.tolist(), ty.tolist())):
             tile = self._tile(*key)
+            if terrain:
+                tile = self.terrain[key]
             m = (tx == key[0]) & (ty == key[1])
             col = ((xs[m] - key[0] * self.size) / RESOLUTION_M).astype(np.int64)
             row = TILE_PX - 1 - ((ys[m] - key[1] * self.size) / RESOLUTION_M).astype(np.int64)
@@ -363,9 +375,10 @@ def append_elements(supplement, hedges, scrub):
 
 
 def add(supplement, bbox, building_rows, key, at, token=None, transport=request_page, opener=None,
-        progress=None):
+        progress=None, heights=None):
     """Adds GeoDanmark's real hedges and scrub inside `bbox` to a prepared supplement.
-    `progress` hears each query (phase hedges), then the phases of select()."""
+    `progress` hears each query (phase hedges), then the phases of select(). `heights` is
+    a height model the caller already has, such as the one it measures church towers with."""
     fields = 'id_lokalId status geometristatus geometri { wkt crs }'
     tiles = envelopes(bbox)
     queries = [('GEODKV_Hegn', fields + ' hegnstype', wkt) for wkt in tiles] +               [('GEODKV_KratBevoksning', fields, wkt) for wkt in tiles]
@@ -374,7 +387,8 @@ def add(supplement, bbox, building_rows, key, at, token=None, transport=request_
         rows[entity] += download(entity, entity_fields, wkt, at, key, transport)
     hedge_rows = unique(rows['GEODKV_Hegn'], 'GEODKV_Hegn')
     scrub_rows = unique(rows['GEODKV_KratBevoksning'], 'GEODKV_KratBevoksning')
-    heights = height_model(token, opener, key)
+    if heights is None:
+        heights = height_model(token, opener, key)
     hedges, scrub, counts = select(hedge_rows, scrub_rows, building_rows, at, heights, progress)
     append_elements(supplement, hedges, scrub)
     meta = supplement['arnis_dk']

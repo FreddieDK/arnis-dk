@@ -256,6 +256,42 @@ model is downloaded only around untyped lines, in 800 m tiles at 0.8 m
 resolution. Dropped requests are retried, and a lasting failure names its HTTP
 status or timeout.
 
+## Church towers
+
+`towers.py` finds a church's tower in the heights GeoDanmark surveys at each corner of
+a roof, and adds it to the supplement as a `building:part` of its own, a bell tower.
+OpenStreetMap has neither towers nor heights for most Danish churches, so without this a
+church is a low hall.
+
+- **Which buildings:** BBR use 414, a church or another building of worship.
+- **The tower's footprint:** neighbouring corners of the outline that stand at least 4 m
+  above the outline's middle corner and level with each other. They must enclose at least
+  12 m², be at least 3 m across, fill most of their bounding rectangle and be less than
+  half of the church. A gable, whose corners rise along one wall, encloses a sliver and
+  is left out.
+- **Heights:** the walls reach the surveyed corners; the ground under them and the top of
+  the roof come from the Danish height model. A roof at least 0.8 times as tall as the
+  tower is wide is a spire (`roof:shape=pyramidal`), a lower one the saddle roof most
+  Danish towers have (`gabled`).
+- **Needs the height model,** like untyped hedges: without it no tower is added. The
+  tile store measures towers when it fetches a tile; a tile kept from before has none
+  until it is fetched again.
+- **In the generator** (`danish_buildings::attach_towers`) the part, tagged `arnis:tower`,
+  finds the building that holds most of it and is drawn right after it:
+  - **Its look** is its church's: `building:part=bell_tower` gives plain walls with slits
+    and the belfry's openings at the top, and the tower takes the church's wall material
+    and the wall and roof colours measured on the church.
+  - **The church's outline steps aside** where the church is one outline and the tower
+    stands at its edge: the tower gets the ground the outline draws for it, and the church
+    keeps the rest, so the nave's roof ends at the tower's wall. Where the church ends at
+    a side of the tower, the outline within 1.5 m of that side counts as the tower's own
+    wall; where the church goes on, as the nave does, the side stays where it was surveyed.
+  - **A tower in the middle of its church,** or in a church mapped as a relation, is drawn
+    over the church as it was surveyed, and the outline stays whole.
+
+In Slagelse this gives Sankt Mikkels Kirke a tower of 10 by 10 m and 45.7 m to the top
+of its spire, and Sankt Peders Kirke one 6.9 m wide and 28.6 m tall.
+
 ## Facade colours from oblique photos
 
 `skraafoto_facades.py` measures facade and roof colours in the Danish oblique
@@ -335,7 +371,7 @@ SHA-256 hashes, snapshot time, counts and attribution. Preserve this metadata
 when distributing a world and follow the source datasets' terms. Raw register
 extracts and credentials are not included in the repository.
 
-Implementation entry points: `fetch.py`, `prepare.py`, `hedges.py`,
+Implementation entry points: `fetch.py`, `prepare.py`, `hedges.py`, `towers.py`,
 `skraafoto_facades.py`, [`src/danish_buildings.rs`](../src/danish_buildings.rs),
 [`src/mapillary/facades.rs`](../src/mapillary/facades.rs),
 [`src/element_processing/barriers.rs`](../src/element_processing/barriers.rs) and

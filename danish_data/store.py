@@ -36,6 +36,7 @@ from fetch import AREA_KM2, atomic_json, bounds, fetch, load_key, progress_print
 from prepare import identity, prepare
 import hedges
 import mcdk_cache
+import towers
 
 SCHEMA = 'arnis-dk.store/1'
 # 9 km², under fetch.REQUEST_KM2, so one tile is one geometry query.
@@ -95,9 +96,12 @@ def fetch_tile(key, api_key, token=None, transport=request_page, opener=None):
     hedge_rows = hedges.download('GEODKV_Hegn', FIELDS + ' hegnstype', wkt, at, api_key, transport)
     scrub_rows = hedges.download('GEODKV_KratBevoksning', FIELDS, wkt, at, api_key, transport)
     heights = hedges.height_model(token, opener, api_key)
+    shares = hedges.measure(hedge_rows, outlines, at, heights)
+    # Church towers are measured while the height model is at hand, as the hedges are.
+    measured = towers.measure(towers.find(outlines, bbr, at), heights) if heights is not None else {}
     return {'schema': SCHEMA, 'tile': key, 'snapshot': at.isoformat(), 'height_model': heights is not None,
             'geodanmark': outlines, 'bbr': bbr, 'dar': dar, 'hedges': hedge_rows, 'scrub': scrub_rows,
-            'shares': hedges.measure(hedge_rows, outlines, at, heights)}
+            'shares': shares, 'towers': measured}
 
 
 def build(store, keys, api_key, token=None, workers=2, older_than=None, progress=None,
@@ -196,11 +200,13 @@ def supplement(store, bbox, output, fetch_missing=None, workers=4, progress=None
         progress('assembling', 0, 1)
     docs = sorted((load(store, key) for key in keys), key=lambda doc: doc['snapshot'])
     # A record on a tile border is in both tiles; oldest first, so the newest version wins.
-    merged, shares = {name: {} for name in REGISTERS}, {}
+    merged, shares, measured = {name: {} for name in REGISTERS}, {}, {}
     for doc in docs:
         for name in REGISTERS:
             merged[name].update((identity(row.get('id_lokalId')), row) for row in doc[name])
         shares.update(doc['shares'])
+        # A tile kept from before towers were measured has none.
+        measured.update(doc.get('towers', {}))
     at = datetime.fromisoformat(docs[-1]['snapshot'])
     output = Path(output)
     sources = output.parent / (output.stem + '-sources-store')
@@ -219,6 +225,8 @@ def supplement(store, bbox, output, fetch_missing=None, workers=4, progress=None
                                           near(merged['geodanmark'], key=lambda row: row['geometri']),
                                           at, shares=shares)
     hedges.append_elements(result, pieces, scrub)
+    towers.append_elements(result, towers.find(near(merged['geodanmark'], key=lambda row: row['geometri']),
+                                               merged['bbr'].values(), at), measured)
     meta = result['arnis_dk']
     meta['hedges'] = {'height_model': all(doc['height_model'] for doc in docs), 'counts': counts}
     if any(doc['height_model'] for doc in docs):

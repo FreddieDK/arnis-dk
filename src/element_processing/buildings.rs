@@ -3312,7 +3312,9 @@ impl BuildingStyle {
         // with a facade carry a photograph, so flattening the whole shell
         // turned the other 205 into blank single colour walls where a normal
         // Arnis building has windows and doors.
-        if crate::mapillary::facades::has_building(element.id) {
+        // Arnis-DK: a church tower wears the wall colour measured on its church.
+        let colour_owner = crate::danish_buildings::colour_owner(element.id, &element.tags);
+        if crate::mapillary::facades::has_building(colour_owner) {
             // Arnis-DK: the colour says what a wall looks like, not what it is made of. A
             // brick wall stays brick, and a colour no wall has leaves the wall as it was.
             use crate::danish_buildings::FacadeWall;
@@ -3320,7 +3322,7 @@ impl BuildingStyle {
                 .tags
                 .get("building:material")
                 .is_some_and(|m| matches!(m.as_str(), "brick" | "bricks" | "redbrick" | "clinker"));
-            let base = crate::mapillary::facades::building_colour(element.id)
+            let base = crate::mapillary::facades::building_colour(colour_owner)
                 .map(
                     |rgb| match crate::danish_buildings::facade_wall(rgb, brick_built) {
                         FacadeWall::RedBrick => BRICK,
@@ -24093,7 +24095,11 @@ fn generate_roof(
             &element.tags,
             roof_type != RoofType::Flat,
             roof_block_override,
-            crate::mapillary::facades::roof_colour(element.id),
+            // Arnis-DK: and its church's roof colour.
+            crate::mapillary::facades::roof_colour(crate::danish_buildings::colour_owner(
+                element.id,
+                &element.tags,
+            )),
             Some((wall_block, materials)),
             &mut roof_rng,
         )
