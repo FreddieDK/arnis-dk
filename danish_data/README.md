@@ -143,8 +143,7 @@ python danish_data/prepare.py --geodanmark .local/data/Bygning.zip --bbr .local/
 
 Use the output with `--danish-buildings` as above. `--at` accepts a timestamp
 with a timezone to select records valid at that time; a Current extract may
-not contain historical versions. Extracts without embedded access-point data
-can supply addresses but cannot improve door placement.
+not contain historical versions.
 
 ## How records are joined
 
@@ -175,29 +174,19 @@ can supply addresses but cannot improve door placement.
   Z coordinates are not treated as building heights; heights derived from
   floor counts remain estimates.
 
-## Entrances and address signs
+## Doors and address signs
 
-DAR access points with technical standard **TD** indicate an entrance door;
-**TK** indicates a facade facing the road. TN, UF and TA are not used for doors.
-The point must belong to the exact GeoDanmark building, match the house number's
-access-point ID and lie inside its polygon. TK is a facade hint, and even TD
-does not guarantee an exact door position in Minecraft.
+Doors are placed and built as Arnis itself does it. Until December 2026 Arnis-DK put a
+door at each DAR access point, gave doors stairs along the facade and closed their
+jambs on diagonal walls; that was taken out again, as the result was not better than
+Arnis' own doors.
 
-Qualified points are stored in the supplement's `arnis:entrances` list, with
-`address`, `lat`, `lon` and `standard`. The normalized DAR snapshot embeds the
-linked point as `_arnis_adgangspunkt`; this is an internal field, not an official
-Husnummer field. Legacy single-point tags remain readable.
-
-The generator preserves existing OSM entrance annotations. It selects a nearby
-wall within six metres plus one block for rounding, rejecting ambiguous walls,
-corners, clipped map edges and entrances facing into another building.
-
-When several GeoDanmark buildings lie inside one OSM outline, qualified address
-points can be transferred separately if at least 95% of the source building
-lies inside exactly one outline. `building:part` is excluded. This transfers
-address hints, not materials or floor counts. Doors must stay within two metres
-(at least two blocks) of the original GeoDanmark wall. Candidates less than
-three blocks apart are rejected as ambiguous.
+- **Still downloaded:** `fetch.py` fetches the DAR access points and the secondary
+  house numbers of a building, and `prepare.py` writes them into the supplement
+  (`arnis:entrances`, `arnis:entrance:*`). The generator drops those tags unread.
+- **One address to a building:** a building gets the address of its primary house
+  number. A row or a stairwell with several addresses no longer gets a sign at each
+  door.
 
 With `--signage full`, complete DAR addresses use ordinary spruce wall signs
 with glowing white text. Text wraps at up to 15 characters per line, four lines
@@ -205,11 +194,6 @@ per sign and at most two signs; it is not truncated. Signs need a solid backing
 and free space beside the entrance. If there is insufficient room, the existing
 house-number fallback is used. Missing or ambiguous addresses are never invented.
 `basic` and `none` do not add these full-address signs.
-
-Doorway finishing fills empty side gaps beside intact door pairs after facade
-decoration, using adjacent wall materials. It preserves the doorway, existing
-facade and lintel, and both leaves of double doors. Sheds and garages use the
-same entrance rendering and finishing path.
 
 Image signs use item frames with `Fixed=0`, `Invisible=1` and `ItemDropChance=0`:
 they can be broken in survival and follow normal support-block physics without
@@ -341,11 +325,8 @@ extracts and credentials are not included in the repository.
 Implementation entry points: `fetch.py`, `prepare.py`, `hedges.py`,
 `skraafoto_facades.py`, [`src/danish_buildings.rs`](../src/danish_buildings.rs),
 [`src/mapillary/facades.rs`](../src/mapillary/facades.rs),
-[`src/danish_addresses.rs`](../src/danish_addresses.rs),
-[`src/danish_entrances.rs`](../src/danish_entrances.rs),
 [`src/element_processing/barriers.rs`](../src/element_processing/barriers.rs) and
-[`src/trees/density.rs`](../src/trees/density.rs). Use `--debug` for entrance
-placement diagnostics.
+[`src/trees/density.rs`](../src/trees/density.rs).
 
 ## Tests and sources
 
@@ -357,7 +338,7 @@ cargo test --locked --no-default-features
 The Python tests run without network access or real credentials. They cover
 record linking, coordinates, pagination, hedge classification, failures,
 credential handling, and the facade sampler's camera model, colours and block
-houses. Rust tests cover import, the block rule, entrance placement, signs,
+houses. Rust tests cover import, the block rule, signs,
 hedges and tree rules. Automated
 checks do not replace visual inspection of buildings and cell boundaries.
 

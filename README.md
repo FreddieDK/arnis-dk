@@ -12,7 +12,7 @@ integration focuses on buildings and addresses.
 | --- | --- |
 | **GeoDanmark** | Building footprints, including courtyards and complex outlines; hedges and scrub |
 | **BBR** | Building use, floor counts, wall and roof materials |
-| **DAR** | Addresses and qualified entrance or facade positions |
+| **DAR** | Addresses |
 | **Danish height model** | Telling living hedges apart from fences; which walls an oblique photo sees |
 | **Skråfoto** (oblique aerial photos) | Facade and roof colours |
 
@@ -21,7 +21,7 @@ integration focuses on buildings and addresses.
 - Gives those houses, and other register houses of up to 200 m², a calm front: material, windows, doors and roof, without the shutters, bays, bands and cornices Arnis hangs on every house, which a narrow front has no room for. The houses of one block are built alike, and a tiled one gets a pitched roof.
 - Keeps a pitched roof clear of its wall. The registers name a roof's covering and not its colour, so over a brick wall a tiled roof takes a tile shade that is not laid in brick; a measured roof colour yields the same way, and a colour mapped in OpenStreetMap stands.
 - Colours facades and roofs from the [Danish oblique aerial photos](danish_data/README.md#facade-colours-from-oblique-photos): each building in the one wall colour the photos see, shaded walls lifted to sunlit, roofs from the straight-down photo.
-- Improves entrance placement and adds full addresses on ordinary Minecraft signs.
+- Adds full addresses on ordinary Minecraft signs. Doors are placed and built as Arnis itself does it.
 - Draws a sign whose image is the same everywhere (street names, speed limits, stop signs) once for a whole One World, not once for every area generated.
 - Keeps downloaded Danish data in a [local store](danish_data/README.md#local-store) of 3 × 3 km tiles that later worlds reuse.
 - Reduces generated trees in urban areas while preserving forest density.
@@ -35,8 +35,8 @@ integration focuses on buildings and addresses.
 - Seals the finished Meld world’s underground void edge with two layers of bedrock, without walls between generated cells.
 - Places new Meld worlds in a fixed [UTM coordinate frame](#coordinates), so every place in Denmark has the same block coordinates in every world.
 
-Entrance positions depend on the source data. Facade points are placement hints,
-not surveyed door locations; exact doors and building heights are not guaranteed.
+Doors are placed by Arnis' own rules, not from Danish data; exact doors and building
+heights are not guaranteed.
 
 Landscape changes apply to newly generated areas; existing worlds need regeneration
 to adopt them.

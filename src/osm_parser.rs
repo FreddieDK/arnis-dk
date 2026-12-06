@@ -68,13 +68,8 @@ const IGNORED_PREFIXES: &[&str] = &[
 /// `hedges.py`), which share Arnis' own namespace and are kept all the same.
 const DANISH_SUPPLEMENT_TAGS: &[&str] = &[
     "arnis:address",
-    "arnis:address_hints",
     "arnis:bbr_id",
     "arnis:dar_id",
-    "arnis:entrance:lat",
-    "arnis:entrance:lon",
-    "arnis:entrance:standard",
-    "arnis:entrances",
     "arnis:geodanmark_id",
     "arnis:hedge",
 ];
