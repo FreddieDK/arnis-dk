@@ -285,7 +285,13 @@ arnis --bbox 55.677,12.585,55.681,12.595 --danish-buildings buildings.json \
     grey or a strong yellow is paint or render.
   - Green, blue, violet and near black are glass, trees or shadow: the building then
     keeps the wall it would have had without a measured colour.
-  - Roofs take the median colour of their footprint in the straight-down photo.
+  - Roofs are measured in the straight-down photo. A roof whose sunlit slope is red or
+    orange takes that slope's colour, as the shaded slope hides it; any other roof takes
+    the median of its whole footprint.
+  - Arnis ignores a roof colour no roof has: the green of a tree over it, a violet
+    shadow, and a dark colour with a tint, which is a roof in deep shade. Clay tile that
+    measures grey or blue lies in the shade too and stays tile, in a red shade more
+    often than a dark one.
 - **Matching:**
   - Arnis matches walls by node id. Each wall also carries the ids a tile-archive
     world gives its corners.

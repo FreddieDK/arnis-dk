@@ -11288,6 +11288,9 @@ fn tagged_roof_block(
     let mapped_colour = tags
         .get("roof:colour")
         .and_then(|c| color_text_to_rgb_tuple(c));
+    // Arnis-DK: a measured colour that no roof has says nothing about this one.
+    let measured_colour =
+        measured_colour.filter(|&rgb| crate::danish_buildings::roof_colour_reads(rgb));
     let colour = mapped_colour.or(measured_colour);
     if !pitched {
         return material
@@ -11301,11 +11304,17 @@ fn tagged_roof_block(
         _ => shade,
     };
     if let Some(family) = material.and_then(|m| roof_material_family(m)) {
+        // Arnis-DK: clay tile that measures grey or blue lies in the shade, and its
+        // colour is then not known.
+        let clay = family == TILE_FAMILIES.as_slice();
+        let colour = colour.filter(|&rgb| {
+            mapped_colour.is_some() || !clay || crate::danish_buildings::clay_tile_tone(rgb)
+        });
         let shade = match colour {
             Some(rgb) => nearest_roof_shade(family, rgb).0,
             None => chosen
                 .filter(|b| family.contains(b))
-                .unwrap_or_else(|| family[rng.random_range(0..family.len())]),
+                .unwrap_or_else(|| family_shade(family, rng)),
         };
         return Some(clear_of_wall(shade, family));
     }
@@ -11322,6 +11331,26 @@ fn tagged_roof_block(
         tile if TILE_FAMILIES.contains(&tile) => clear_of_wall(tile, &TILE_FAMILIES),
         other => other,
     })
+}
+
+/// Arnis-DK: how often each clay tile is the one a tiled roof takes when nothing says
+/// which. Danish tile is red before it is dark; an even draw made two roofs in five dark
+/// red or near black.
+const TILE_SHARES: [(Block, u32); 5] = [
+    (TILE_BRICK, 40),
+    (TILE_ORANGE, 25),
+    (TILE_RED, 20),
+    (TILE_DARK, 10),
+    (TILE_BROWN, 5),
+];
+
+/// Arnis-DK: a shade of `family` for a roof whose colour is not known.
+fn family_shade(family: &[Block], rng: &mut impl Rng) -> Block {
+    if family == TILE_FAMILIES.as_slice() {
+        TILE_SHARES[weighted_index(TILE_SHARES.iter().map(|&(_, share)| share), rng)].0
+    } else {
+        family[rng.random_range(0..family.len())]
+    }
 }
 
 /// Arnis-DK: `shade`, or the shade of `family` next to it that does not merge with the
@@ -29952,6 +29981,41 @@ mod style_tests {
             COPPER_ROOF,
             "a family of one keeps its shade"
         );
+        // Arnis-DK: a tiled roof measured grey-blue lies in the shade and stays tile, and a
+        // roof measured green is under a tree and keeps the style's own covering.
+        let shaded_tile = tagged_roof_block(
+            &tags(&[("roof:material", "roof_tiles")]),
+            true,
+            None,
+            Some((114, 129, 143)),
+            None,
+            &mut element_rng(1),
+        )
+        .unwrap();
+        assert!(
+            TILE_FAMILIES.contains(&shaded_tile),
+            "{}",
+            shaded_tile.name()
+        );
+        assert_eq!(
+            tagged_roof_block(
+                &tags(&[]),
+                true,
+                None,
+                Some((106, 134, 100)),
+                None,
+                &mut element_rng(1)
+            ),
+            None
+        );
+        // Nothing says which tile: red shades far more often than dark ones.
+        let dark = (0..400u64)
+            .filter(|&seed| {
+                let b = roof(&[("roof:material", "roof_tiles")], None, seed).unwrap();
+                b == TILE_DARK || b == TILE_BROWN
+            })
+            .count();
+        assert!((30..=95).contains(&dark), "{dark} dark tile roofs of 400");
         // A measured colour lands near a shade and yields to the wall like a chosen one,
         // with the covering tagged or not.
         let wall = Some((BRICK, MaterialRegion::BrickNorth));

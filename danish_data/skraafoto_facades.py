@@ -865,10 +865,18 @@ def finish_wall(w, gain):
 
 
 def roof_colour(ring, utm, heights, photo):
-    """The roof's colour from the straight-down photo: the median of the pixels over the
-    footprint, both slopes, with the saturation restored. Without it the roof took the
-    facade's block, so a white house got a white roof. The sunlit slope alone, tried
-    first, is washed out in the photo and turned Nyhavn's red tiles pale pink."""
+    """The roof's colour from the straight-down photo, with the saturation restored.
+    Without it the roof took the facade's block, so a white house got a white roof.
+
+    A roof whose sunlit slope is red or orange takes that slope's colour: the median of
+    the brighter half of its pixels, without the brightest tenth. The median of both
+    slopes, used alone before, fell into the shaded one wherever the shade is deep: in
+    Slagelse only three tiled roofs in ten then measured orange or red, and one in three
+    came out black, blue or grey. The brightest pixels are left out as they are washed out
+    in the photo; taken alone they turned Nyhavn's red tiles pale pink.
+
+    Any other roof keeps the median of all its pixels. A grey roof is grey on both slopes,
+    and its sunlit slope alone would make dark slate read as light zinc."""
     poly = Polygon([utm[nid] for nid in ring]).buffer(-0.8)
     if poly.is_empty:
         return None
@@ -887,7 +895,12 @@ def roof_colour(ring, utm, heights, photo):
     rgb = rgb[~np.isnan(rgb).any(axis=1)]
     if len(rgb) < 8:
         return None
-    return restore_chroma(np.median(rgb, axis=0)[None])[0]
+    brightness = rgb @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    low, high = np.percentile(brightness, [50, 90])
+    sunlit = np.median(rgb[(brightness >= low) & (brightness <= high)], axis=0)
+    red, green, blue = (float(v) for v in sunlit)
+    warm = red > green > blue and red - blue >= 0.2 * red
+    return restore_chroma((sunlit if warm else np.median(rgb, axis=0))[None])[0]
 
 
 # --------------------------------------------------------------------------- output

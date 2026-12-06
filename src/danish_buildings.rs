@@ -296,6 +296,37 @@ pub fn facade_wall(rgb: (u8, u8, u8), brick_built: bool) -> FacadeWall {
     FacadeWall::Paint
 }
 
+/// A dark colour with a tint: a roof in deep shade, lit by the sky alone. A black roof is
+/// dark without a tint, and the very darkest pixels have no tint to speak of.
+fn deep_shade(saturation: f32, value: f32) -> bool {
+    (0.16..0.30).contains(&value) && saturation >= 0.25
+}
+
+/// Whether a roof colour measured from above can be a roof's own: not the green of a
+/// tree that hangs over it, the violet a shadow turns into, nor the dark blue or brown
+/// of a roof in deep shade.
+pub fn roof_colour_reads(rgb: (u8, u8, u8)) -> bool {
+    let (hue, saturation, value) = hsv(rgb);
+    if value < 0.16 {
+        return true;
+    }
+    // A dark roof with a faint tint is a dark roof; only a clear green or violet is not one.
+    !deep_shade(saturation, value)
+        && !(value >= 0.30
+            && saturation >= 0.15
+            && ((80.0..170.0).contains(&hue) || (260.0..330.0).contains(&hue)))
+}
+
+/// Whether a measured colour can be that of clay tile: a warm tone, or a dark one without
+/// a tint, which is black tile. A tiled roof that measures grey or blue lies in the shade.
+pub fn clay_tile_tone(rgb: (u8, u8, u8)) -> bool {
+    let (hue, saturation, value) = hsv(rgb);
+    if value < 0.30 {
+        return saturation < 0.25;
+    }
+    saturation >= 0.15 && !(50.0..345.0).contains(&hue)
+}
+
 fn mark_block_house(house: &mut ProcessedElement, block: u64) {
     let tags = match house {
         ProcessedElement::Way(w) => &mut w.tags,
@@ -750,6 +781,26 @@ mod tests {
         for odd in [(68, 102, 137), (108, 150, 90), (90, 74, 110), (33, 27, 64)] {
             assert_eq!(facade_wall(odd, true), Unreadable, "{odd:?}");
             assert_eq!(facade_wall(odd, false), Unreadable, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn a_measured_roof_colour_must_be_one_a_roof_can_have() {
+        // Orange and dark red tile, grey slate and blue-grey zinc are roofs.
+        for roof in [(189, 97, 28), (110, 49, 44), (139, 130, 130), (114, 129, 143), (43, 37, 44)] {
+            assert!(roof_colour_reads(roof), "{roof:?}");
+        }
+        // A tree over the roof, a violet shadow, and roofs in deep shade in Slagelse's centre.
+        for odd in [(106, 134, 100), (91, 115, 72), (87, 42, 77), (135, 78, 115), (24, 39, 56), (57, 30, 13)] {
+            assert!(!roof_colour_reads(odd), "{odd:?}");
+        }
+        // Clay tile is warm, or black without a tint; grey, blue and tinted dark readings
+        // of it are shade.
+        for tile in [(189, 97, 28), (164, 105, 61), (98, 49, 22), (182, 169, 121), (43, 37, 44)] {
+            assert!(clay_tile_tone(tile), "{tile:?}");
+        }
+        for shade in [(81, 98, 102), (114, 129, 143), (139, 130, 130), (101, 108, 106), (42, 27, 20), (39, 53, 62)] {
+            assert!(!clay_tile_tone(shade), "{shade:?}");
         }
     }
 
