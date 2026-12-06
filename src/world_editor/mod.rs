@@ -300,6 +300,20 @@ pub struct WorldEditor<'a> {
     /// The vehicular part of the roads, where trees keep their trunks out and leave
     /// more headroom than over a footway. Shared via Arc with the tile editors.
     carriageway: Option<Arc<crate::floodfill_cache::CoordinateBitmap>>,
+    /// The streets run a block below their sidewalks, if any. Shared with the tile editors.
+    sunk_streets: Option<Arc<crate::floodfill_cache::CoordinateBitmap>>,
+    /// Whether a street narrows to its core where its sidewalks are mapped inside it; off in
+    /// One World pieces, which would each decide from their own part of the way.
+    narrow_to_paths: bool,
+    /// Road tops the ground pass laid a slab on, by the height they had, still read as road.
+    slabbed_road_tops: FnvHashMap<(i32, i32), i32>,
+    /// While a building draws: what it sets out in front of its walls keeps the street clear.
+    relief_guard: bool,
+    /// The cells of squares and pedestrian areas. Shared with the tile editors.
+    squares: Option<Arc<fnv::FnvHashSet<(i32, i32)>>>,
+    /// Walkway cells, then driveway and alley cells, beside sunk streets, packed and sorted.
+    /// Shared with the tile editors.
+    walks_by_sunk: Option<Arc<(Vec<u64>, Vec<u64>)>>,
     /// The sidewalks and paths mapped as their own ways, which a road's parking rows and
     /// second lane stop at. Shared via Arc with the tile editors.
     mapped_paths: Option<Arc<crate::floodfill_cache::CoordinateBitmap>>,
@@ -309,6 +323,8 @@ pub struct WorldEditor<'a> {
     kerb_strips: Option<Arc<crate::element_processing::kerb_strips::KerbStrips>>,
     /// The buildings whose walls come down to the ground, which a road's strip stops at.
     wall_footprints: Option<Arc<crate::floodfill_cache::CoordinateBitmap>>,
+    /// Columns of crossings, driveways and alleys, where a kerb drops.
+    walk_crossings: FnvHashSet<(i32, i32)>,
     /// The water OSM maps as areas, block for block.
     water_areas: Option<Arc<crate::floodfill_cache::CoordinateBitmap>>,
     /// Mapped tree trunks, shared via Arc with the tile editors.
@@ -372,6 +388,10 @@ pub struct WorldEditor<'a> {
     /// even though each tile has its own (haloed) xzbbox.
     ground_origin_x: i32,
     ground_origin_z: i32,
+    /// The whole area's block extent, where a tile editor's own bbox is only its tile.
+    geo_extent: Option<[i32; 4]>,
+    /// The map projection when it is Web Mercator, for turning blocks back into lat/lon.
+    mercator: Option<crate::projection::WebMercatorProjection>,
     /// Projection mode used for this generation ("local" or "web_mercator").
     projection: String,
     /// World scale in blocks per meter.
@@ -436,6 +456,10 @@ pub struct WorldEditor<'a> {
     /// Door nodes on an outline whose walls stepped in under the eave: the
     /// building set their door on the stepped wall, so none stands in the strip.
     stepped_doors: FnvHashSet<(i32, i32)>,
+    /// Door nodes on buildings a landmark replaces, which set no door.
+    replaced_doors: Option<Arc<FnvHashSet<u64>>>,
+    /// Set while a building a landmark replaces leaves its ground marks and builds nothing.
+    ground_marks_only: bool,
     /// Set for a One World run: merge into the world's existing regions.
     merge_into_existing: Option<crate::world_utils::WorldLayout>,
     /// A piece of a job builds past its own area and writes only inside these block bounds.
@@ -459,10 +483,17 @@ impl<'a> WorldEditor<'a> {
             tree_density: None,
             sealed_surface: None,
             carriageway: None,
+            sunk_streets: None,
+            narrow_to_paths: true,
+            slabbed_road_tops: FnvHashMap::default(),
+            relief_guard: false,
+            squares: None,
+            walks_by_sunk: None,
             mapped_paths: None,
             junctions: None,
             kerb_strips: None,
             wall_footprints: None,
+            walk_crossings: FnvHashSet::default(),
             water_areas: None,
             mapped_trunks: None,
             standing_trunks: None,
@@ -489,6 +520,8 @@ impl<'a> WorldEditor<'a> {
             flushed_regions: FnvHashSet::default(),
             ground_origin_x: xzbbox.min_x(),
             ground_origin_z: xzbbox.min_z(),
+            geo_extent: None,
+            mercator: None,
             projection: "local".to_string(),
             scale: 1.0,
             bedrock_level_name: None,
@@ -522,6 +555,8 @@ impl<'a> WorldEditor<'a> {
             frame_cells: FnvHashSet::default(),
             tree_slots: FnvHashSet::default(),
             stepped_doors: FnvHashSet::default(),
+            replaced_doors: None,
+            ground_marks_only: false,
             merge_into_existing: None,
             write_bounds: None,
             metadata_extent: None,
@@ -549,10 +584,17 @@ impl<'a> WorldEditor<'a> {
             tree_density: None,
             sealed_surface: None,
             carriageway: None,
+            sunk_streets: None,
+            narrow_to_paths: true,
+            slabbed_road_tops: FnvHashMap::default(),
+            relief_guard: false,
+            squares: None,
+            walks_by_sunk: None,
             mapped_paths: None,
             junctions: None,
             kerb_strips: None,
             wall_footprints: None,
+            walk_crossings: FnvHashSet::default(),
             water_areas: None,
             mapped_trunks: None,
             standing_trunks: None,
@@ -579,6 +621,8 @@ impl<'a> WorldEditor<'a> {
             flushed_regions: FnvHashSet::default(),
             ground_origin_x: xzbbox.min_x(),
             ground_origin_z: xzbbox.min_z(),
+            geo_extent: None,
+            mercator: None,
             projection: "local".to_string(),
             scale: 1.0,
             bedrock_level_name,
@@ -612,6 +656,8 @@ impl<'a> WorldEditor<'a> {
             frame_cells: FnvHashSet::default(),
             tree_slots: FnvHashSet::default(),
             stepped_doors: FnvHashSet::default(),
+            replaced_doors: None,
+            ground_marks_only: false,
             merge_into_existing: None,
             write_bounds: None,
             metadata_extent: None,
@@ -639,10 +685,17 @@ impl<'a> WorldEditor<'a> {
             tree_density: None,
             sealed_surface: None,
             carriageway: None,
+            sunk_streets: None,
+            narrow_to_paths: true,
+            slabbed_road_tops: FnvHashMap::default(),
+            relief_guard: false,
+            squares: None,
+            walks_by_sunk: None,
             mapped_paths: None,
             junctions: None,
             kerb_strips: None,
             wall_footprints: None,
+            walk_crossings: FnvHashSet::default(),
             water_areas: None,
             mapped_trunks: None,
             standing_trunks: None,
@@ -669,6 +722,8 @@ impl<'a> WorldEditor<'a> {
             flushed_regions: FnvHashSet::default(),
             ground_origin_x: xzbbox.min_x(),
             ground_origin_z: xzbbox.min_z(),
+            geo_extent: None,
+            mercator: None,
             projection: "local".to_string(),
             scale: 1.0,
             bedrock_level_name: None,
@@ -702,6 +757,8 @@ impl<'a> WorldEditor<'a> {
             frame_cells: FnvHashSet::default(),
             tree_slots: FnvHashSet::default(),
             stepped_doors: FnvHashSet::default(),
+            replaced_doors: None,
+            ground_marks_only: false,
             merge_into_existing: None,
             write_bounds: None,
             metadata_extent: None,
@@ -812,6 +869,87 @@ impl<'a> WorldEditor<'a> {
         self.carriageway = Some(mask);
     }
 
+    /// Sets the mask of streets run a block below their sidewalks.
+    pub fn set_sunk_streets(&mut self, mask: Arc<crate::floodfill_cache::CoordinateBitmap>) {
+        self.sunk_streets = Some(mask);
+    }
+
+    pub fn set_narrow_to_paths(&mut self, narrow: bool) {
+        self.narrow_to_paths = narrow;
+    }
+
+    pub fn narrows_to_paths(&self) -> bool {
+        self.narrow_to_paths
+    }
+
+    pub fn mark_slabbed_road_top(&mut self, x: i32, y: i32, z: i32) {
+        self.slabbed_road_tops.insert((x, z), y);
+    }
+
+    pub fn was_road_top(&self, x: i32, y: i32, z: i32) -> bool {
+        self.slabbed_road_tops.get(&(x, z)) == Some(&y)
+    }
+
+    /// True on a street run a block below its sidewalks.
+    #[inline]
+    pub fn on_sunk_street(&self, x: i32, z: i32) -> bool {
+        self.sunk_streets.as_ref().is_some_and(|m| m.contains(x, z))
+    }
+
+    pub fn set_squares(&mut self, squares: Arc<fnv::FnvHashSet<(i32, i32)>>) {
+        self.squares = (!squares.is_empty()).then_some(squares);
+    }
+
+    /// Whether (x, z) lies in a square or pedestrian area.
+    pub fn in_square(&self, x: i32, z: i32) -> bool {
+        self.squares.as_ref().is_some_and(|s| s.contains(&(x, z)))
+    }
+
+    pub fn set_walks_by_sunk(&mut self, cells: Arc<(Vec<u64>, Vec<u64>)>) {
+        self.walks_by_sunk = (!cells.0.is_empty() || !cells.1.is_empty()).then_some(cells);
+    }
+
+    /// Whether a footway, path or cycleway runs at (x, z) beside a sunk street.
+    pub fn walks_by_sunk(&self, x: i32, z: i32) -> bool {
+        let key = crate::element_processing::highways::pack_xz(x, z);
+        self.walks_by_sunk
+            .as_ref()
+            .is_some_and(|c| c.0.binary_search(&key).is_ok())
+    }
+
+    /// Whether a service way runs at (x, z) within a cell of a sunk street, diagonals too.
+    pub fn drives_by_sunk(&self, x: i32, z: i32) -> bool {
+        let key = crate::element_processing::highways::pack_xz(x, z);
+        self.walks_by_sunk
+            .as_ref()
+            .is_some_and(|c| c.1.binary_search(&key).is_ok())
+    }
+
+    pub fn set_relief_guard(&mut self, on: bool) {
+        self.relief_guard = on;
+    }
+
+    /// Whether a building's relief at (x, y, z) would stand in a street: on the lanes up to a
+    /// ground floor's height, or at body height on the only row of sidewalk beside them.
+    fn in_street_clearance(&self, x: i32, y: i32, z: i32) -> bool {
+        if self.carriageway.is_none() || self.on_wall_footprint(x, z) {
+            return false;
+        }
+        let h = y - self.get_ground_level(x, z);
+        if self.on_carriageway(x, z) {
+            return (1..=4).contains(&h);
+        }
+        (1..=2).contains(&h)
+            && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .iter()
+                .any(|&(dx, dz)| self.on_carriageway(x + dx, z + dz))
+    }
+
+    /// Whether town streets are lowered in this world.
+    pub fn lowers_streets(&self) -> bool {
+        self.sunk_streets.is_some()
+    }
+
     /// Sets the mapped sidewalk and path mask (shared across the main and tile editors).
     pub fn set_mapped_paths(&mut self, mask: Arc<crate::floodfill_cache::CoordinateBitmap>) {
         self.mapped_paths = Some(mask);
@@ -836,6 +974,25 @@ impl<'a> WorldEditor<'a> {
     /// The buildings whose walls reach the ground, where they are known.
     pub fn wall_footprints(&self) -> Option<Arc<crate::floodfill_cache::CoordinateBitmap>> {
         self.wall_footprints.clone()
+    }
+
+    /// Records a column where the kerb drops: a crossing, driveway or alley.
+    pub fn mark_crossing(&mut self, x: i32, z: i32) {
+        self.walk_crossings.insert((x, z));
+    }
+
+    /// True if a kerb drop is recorded within two columns of (x, z).
+    pub fn near_crossing(&self, x: i32, z: i32) -> bool {
+        !self.walk_crossings.is_empty()
+            && (-2..=2).any(|dx| (-2..=2).any(|dz| self.walk_crossings.contains(&(x + dx, z + dz))))
+    }
+
+    /// True if a building whose walls reach the ground stands on this column.
+    #[inline]
+    pub fn on_wall_footprint(&self, x: i32, z: i32) -> bool {
+        self.wall_footprints
+            .as_ref()
+            .is_some_and(|w| w.contains(x, z))
     }
 
     /// Sets the strips paved between sidewalks and roads (shared with the tile editors).
@@ -1474,6 +1631,25 @@ impl<'a> WorldEditor<'a> {
         self.stepped_doors.contains(&(x, z))
     }
 
+    pub fn set_replaced_doors(&mut self, doors: Arc<FnvHashSet<u64>>) {
+        self.replaced_doors = Some(doors);
+    }
+
+    /// Whether door node `id` lies on a building a landmark replaces.
+    pub fn door_replaced(&self, id: u64) -> bool {
+        self.replaced_doors
+            .as_ref()
+            .is_some_and(|d| d.contains(&id))
+    }
+
+    pub fn set_ground_marks_only(&mut self, on: bool) {
+        self.ground_marks_only = on;
+    }
+
+    pub fn ground_marks_only(&self) -> bool {
+        self.ground_marks_only
+    }
+
     /// Strict bounds of a tile editor (inclusive), used by placements that must run in
     /// exactly one tile even though the element is processed by every tile it overlaps.
     pub fn set_strict_bounds(&mut self, min_x: i32, min_z: i32, max_x: i32, max_z: i32) {
@@ -2025,6 +2201,7 @@ impl<'a> WorldEditor<'a> {
         match worker.send(rx, rz, region) {
             Ok(()) => {
                 self.flushed_regions.insert((rx, rz));
+                self.world.cleared.remove(&(rx, rz));
                 Ok(true)
             }
             Err((region, err)) => {
@@ -2047,6 +2224,42 @@ impl<'a> WorldEditor<'a> {
     ) {
         self.world
             .merge(other, auth_min_x, auth_min_z, auth_max_x, auth_max_z);
+    }
+
+    pub fn set_geo_extent(&mut self, area: &XZBBox) {
+        self.geo_extent = Some([area.min_x(), area.min_z(), area.max_x(), area.max_z()]);
+    }
+
+    pub fn set_mercator(&mut self, mercator: Option<crate::projection::WebMercatorProjection>) {
+        self.mercator = mercator;
+    }
+
+    /// Latitude/longitude under a block: turned back onto the map in a turned world, then
+    /// through the Mercator inverse, or laid on the area's bbox in the local projection.
+    pub fn geo_at(&self, x: i32, z: i32) -> (f64, f64) {
+        let ((fx, fz), [x0, z0, x1, z1]) = self
+            .ground
+            .as_ref()
+            .and_then(|g| g.unturned(x, z))
+            .unwrap_or_else(|| {
+                let b = self.xzbbox;
+                (
+                    (f64::from(x), f64::from(z)),
+                    self.geo_extent
+                        .unwrap_or([b.min_x(), b.min_z(), b.max_x(), b.max_z()]),
+                )
+            });
+        if let Some(p) = self.mercator {
+            return (p.lat_for_z(fz + 0.5), p.lon_for_x(fx + 0.5));
+        }
+        let share = |v: f64, lo: i32, hi: i32| {
+            ((v - f64::from(lo) + 0.5) / f64::from(hi - lo + 1)).clamp(0.0, 1.0)
+        };
+        let (lo, hi) = (self.llbbox.min(), self.llbbox.max());
+        (
+            hi.lat() - share(fz, z0, z1) * (hi.lat() - lo.lat()),
+            lo.lng() + share(fx, x0, x1) * (hi.lng() - lo.lng()),
+        )
     }
 
     /// Calculate the absolute Y position from a ground-relative offset
@@ -2082,6 +2295,12 @@ impl<'a> WorldEditor<'a> {
         crate::climate::Climate::classify(self.anchor_bbox())
     }
 
+    /// Blocks per real metre of terrain height, `None` without elevation or with a bent top.
+    pub fn elevation_blocks_per_meter(&self) -> Option<f64> {
+        let affine = self.ground.as_ref()?.elevation_affine()?;
+        affine.soft_top.is_none().then_some(affine.blocks_per_meter)
+    }
+
     /// Get the effective ground level at a world coordinate.
     ///
     /// Checks the road-surface override map first so that a later
@@ -2100,14 +2319,16 @@ impl<'a> WorldEditor<'a> {
                 return y;
             }
         }
-        if let Some(ground) = &self.ground {
+        let terrain = if let Some(ground) = &self.ground {
             ground.level(XZPoint::new(
                 x - self.ground_origin_x,
                 z - self.ground_origin_z,
             ))
         } else {
             0 // Default ground level if no terrain data
-        }
+        };
+        // A sunk street without a recorded level lies a block below the terrain.
+        terrain - i32::from(self.on_sunk_street(x, z))
     }
 
     /// True if no orthogonal neighbour sits lower, so a surface water source here stays boxed in and can't flow downhill.
@@ -2454,7 +2675,6 @@ impl<'a> WorldEditor<'a> {
     }
 
     /// Stored properties of the block at an absolute position, if any.
-    #[cfg(test)]
     pub fn block_properties_absolute(&self, x: i32, absolute_y: i32, z: i32) -> Option<Value> {
         self.world
             .get_properties(x, absolute_y, z)
@@ -3215,6 +3435,17 @@ impl<'a> WorldEditor<'a> {
         );
     }
 
+    /// Empties a cell on purpose. Unlike a plain AIR write, a neighbouring tile's halo does not
+    /// fill it again when the tiles are merged.
+    pub fn clear_block_absolute(&mut self, x: i32, y: i32, z: i32) {
+        self.set_block_absolute(AIR, x, y, z, None, Some(&[]));
+        self.world
+            .cleared
+            .entry((x >> 9, z >> 9))
+            .or_default()
+            .push((x, y, z));
+    }
+
     /// Sets a block of the specified type at the given coordinates with absolute Y value.
     #[inline]
     pub fn set_block_absolute(
@@ -3264,6 +3495,13 @@ impl<'a> WorldEditor<'a> {
         }
         // Drop writes to regions already flushed to disk (stream-to-disk eviction).
         if self.is_region_flushed(x, z) {
+            return;
+        }
+        // A building's relief goes only into empty cells, and never into the street.
+        if self.relief_guard
+            && override_whitelist.is_some_and(|w| w.contains(&AIR))
+            && self.in_street_clearance(x, absolute_y, z)
+        {
             return;
         }
         // A tile's halo repeats what the owning tile draws there, and the merge lets
@@ -3430,6 +3668,7 @@ impl<'a> WorldEditor<'a> {
     #[cfg(test)]
     pub(crate) fn evict_region(&mut self, rx: i32, rz: i32) {
         self.world.regions.remove(&(rx, rz));
+        self.world.cleared.remove(&(rx, rz));
         self.flushed_regions.insert((rx, rz));
     }
 
@@ -4356,6 +4595,23 @@ mod eviction_guard_tests {
             assert!(!editor.place_wall_sign(10, 5, 10, facing, &["x"]));
         }
         assert!(editor.place_wall_sign(10, 5, 10, 2, &["x"]));
+    }
+
+    #[test]
+    fn geo_at_inverts_the_mercator_map() {
+        use crate::coordinate_system::transformation::CoordTransformer;
+        use crate::projection::WebMercatorProjection;
+        // A tall area, where Mercator latitude is far from linear.
+        let llbbox = LLBBox::new(50.0, 9.9, 60.0, 10.0).unwrap();
+        let proj = WebMercatorProjection::new(55.0, 9.95, 0.01);
+        let (_, xzbbox) = CoordTransformer::with_projection(&llbbox, 0.01, proj).unwrap();
+        let mut editor = WorldEditor::new(std::env::temp_dir(), &xzbbox, llbbox);
+        editor.set_mercator(Some(proj));
+        for lat in [50.5, 53.0, 57.0, 59.5] {
+            let z = proj.z_for_lat(lat).floor() as i32;
+            let (got, _) = editor.geo_at(0, z);
+            assert!((got - lat).abs() < 0.01, "{lat}: {got}");
+        }
     }
 }
 

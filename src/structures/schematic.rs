@@ -292,12 +292,12 @@ fn map_structure_block(name: &str) -> Option<BlockWithProperties> {
         "polished_blackstone_brick_wall" => BLACKSTONE_WALL,
         "black_wool" => BLACK_WOOL,
         "blue_carpet" => LIGHT_BLUE_CARPET,
-        "nether_brick_slab" => RED_NETHER_BRICK_SLAB,
+        "nether_brick_slab" => NETHER_BRICK_SLAB,
         "mossy_cobblestone_wall" => MOSSY_STONE_BRICK_WALL,
         // Bridge segment blocks. Wall signs are block entities and stay dropped.
         "sandstone_stairs" => SMOOTH_SANDSTONE_STAIRS,
         "sandstone_slab" => CUT_SANDSTONE_SLAB,
-        "cut_sandstone" => SMOOTH_SANDSTONE,
+        "cut_sandstone" => CUT_SANDSTONE,
         "chiseled_sandstone" => CHISELED_SANDSTONE,
         "sea_lantern" | "beacon" => SEA_LANTERN,
         "stripped_warped_stem" => STRIPPED_WARPED_STEM,
@@ -329,6 +329,29 @@ fn map_structure_block(name: &str) -> Option<BlockWithProperties> {
         "nether_bricks" => NETHER_BRICK,
         "black_terracotta" => BLACK_TERRACOTTA,
         "tinted_glass" => TINTED_GLASS,
+        // Eiffel Tower iron, Olympic roof joints.
+        "brown_mushroom_block" => BROWN_MUSHROOM_BLOCK,
+        "light_gray_stained_glass" => LIGHT_GRAY_STAINED_GLASS,
+        // Taj Mahal finials, red sandstone and garden turf.
+        "gold_block" => GOLD_BLOCK,
+        "granite" => GRANITE,
+        "polished_granite" => POLISHED_GRANITE,
+        "polished_granite_slab" => POLISHED_GRANITE_SLAB,
+        "grass_block" => GRASS_BLOCK,
+        // Olympiastadion seats, pitch stripes, jump pits, signs and booth glazing.
+        "lime_concrete" => LIME_CONCRETE,
+        "lime_wool" => LIME_WOOL,
+        // Invisible light source; its `level` carries through.
+        "light" => LIGHT,
+        "lime_concrete_powder" => LIME_CONCRETE_POWDER,
+        "moss_block" => MOSS_BLOCK,
+        "sand" => SAND,
+        "light_blue_concrete" => LIGHT_BLUE_CONCRETE,
+        "gray_stained_glass" => GRAY_STAINED_GLASS,
+        // Parthenon and Arc de Triomphe marble, the Unknown Soldier's flame.
+        "calcite" => CALCITE,
+        "netherrack" => NETHERRACK,
+        "fire" => FIRE,
         // Aeroplane liveries differ only in the accent material, so no substitutions here.
         "purpur_block" => PURPUR_BLOCK,
         "purpur_slab" => PURPUR_SLAB,
@@ -370,6 +393,27 @@ fn map_structure_block(name: &str) -> Option<BlockWithProperties> {
         "mangrove_wood" => MANGROVE_LOG,
         "oak_wood" => OAK_LOG,
         "spruce_wood" => SPRUCE_LOG,
+        // New York landmark blocks; a door's half comes with its state.
+        "bricks" => BRICK,
+        "dark_oak_door" => DARK_OAK_DOOR_LOWER,
+        "deepslate_tile_stairs" => DEEPSLATE_TILE_STAIRS,
+        "dripstone_block" => DRIPSTONE_BLOCK,
+        "fern" => FERN,
+        "oak_planks" => OAK_PLANKS,
+        "oxeye_daisy" => OXEYE_DAISY,
+        "pale_oak_fence" => PALE_OAK_FENCE,
+        "polished_granite_stairs" => POLISHED_GRANITE_STAIRS,
+        "blue_wool" => BLUE_WOOL,
+        "red_wool" => RED_WOOL,
+        "white_wool" => WHITE_WOOL,
+        "white_terracotta" => WHITE_TERRACOTTA,
+        "smooth_sandstone_slab" => SMOOTH_SANDSTONE_SLAB,
+        "waxed_exposed_copper" => WAXED_EXPOSED_COPPER,
+        "waxed_exposed_copper_door" => WAXED_EXPOSED_COPPER_DOOR,
+        "waxed_exposed_copper_grate" => WAXED_EXPOSED_COPPER_GRATE,
+        "waxed_oxidized_copper" => WAXED_OXIDIZED_COPPER,
+        "waxed_oxidized_cut_copper_stairs" => WAXED_OXIDIZED_CUT_COPPER_STAIRS,
+        "waxed_weathered_cut_copper_slab" => WAXED_WEATHERED_CUT_COPPER_SLAB,
         _ => return None,
     };
     Some(BlockWithProperties::new(block, parse_state(name)))
@@ -472,13 +516,26 @@ pub struct PalettizedSchematic {
     pub length: i32,
     /// One entry per accepted palette id; index with a voxel's `.3`.
     pub palette: Vec<BlockWithProperties>,
-    /// (x, y, z, palette index), y floored so the lowest layer is 0.
+    /// (x, y, z, palette index); `load_palettized` floors y so the lowest layer is 0.
     pub voxels: Vec<(i16, i16, i16, u8)>,
 }
 
 /// Load a gzipped Sponge `.schem` keeping palette indices. Unmapped entries are
 /// dropped, so the palette is dense and fits a `u8`.
 pub fn load_palettized(gz_bytes: &[u8]) -> Result<PalettizedSchematic, String> {
+    let (mut schematic, _) = load_palettized_in_box(gz_bytes)?;
+    // Drop empty layers below so the model's lowest block sits at y=0.
+    if let Some(min_y) = schematic.voxels.iter().map(|v| v.1).min() {
+        for v in &mut schematic.voxels {
+            v.1 -= min_y;
+        }
+    }
+    Ok(schematic)
+}
+
+/// As `load_palettized`, keeping the empty layers below so files drawn in one box stay aligned;
+/// also the box's height.
+pub fn load_palettized_in_box(gz_bytes: &[u8]) -> Result<(PalettizedSchematic, i32), String> {
     // Scoped so the decompressed NBT is freed before the voxel list grows.
     let root: Value = {
         let mut raw = Vec::new();
@@ -540,7 +597,6 @@ pub fn load_palettized(gz_bytes: &[u8]) -> Result<PalettizedSchematic, String> {
 
     let wl = width * length;
     let mut voxels: Vec<(i16, i16, i16, u8)> = Vec::new();
-    let mut min_y = i32::MAX;
     let mut seen = 0usize;
     for (i, idx) in varint_indices(data.iter().as_slice()).enumerate() {
         if i >= volume {
@@ -550,7 +606,6 @@ pub fn load_palettized(gz_bytes: &[u8]) -> Result<PalettizedSchematic, String> {
         if let Some(&slot) = idx_to_slot.get(&idx) {
             let i = i as i32;
             let y = i / wl;
-            min_y = min_y.min(y);
             voxels.push((
                 (i % width) as i16,
                 y as i16,
@@ -565,21 +620,17 @@ pub fn load_palettized(gz_bytes: &[u8]) -> Result<PalettizedSchematic, String> {
         ));
     }
 
-    // Drop empty layers below so the model's lowest block sits at y=0.
-    if min_y != i32::MAX && min_y != 0 {
-        let min_y = min_y as i16;
-        for v in &mut voxels {
-            v.1 -= min_y;
-        }
-    }
     voxels.shrink_to_fit();
 
-    Ok(PalettizedSchematic {
-        width,
-        length,
-        palette,
-        voxels,
-    })
+    Ok((
+        PalettizedSchematic {
+            width,
+            length,
+            palette,
+            voxels,
+        },
+        height,
+    ))
 }
 
 /// Load a gzipped Sponge `.schem` (v2 or v3) keeping all mapped blocks + states.

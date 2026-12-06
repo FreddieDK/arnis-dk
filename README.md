@@ -2,8 +2,8 @@
 
 Generate real-world locations in Denmark as Minecraft worlds, with buildings
 enriched by official Danish geodata. Arnis-DK builds on
-[Arnis](https://github.com/louis-e/arnis) 3.5.0, which provides terrain, roads,
-vegetation and world generation. Terrain uses Mapterhorn; the Danish data
+[Arnis](https://github.com/louis-e/arnis) 3.5.0 and its development branch up to
+5 December 2026, which provides terrain, roads, vegetation and world generation. Terrain uses Mapterhorn; the Danish data
 integration focuses on buildings and addresses.
 
 ## What it adds
@@ -107,7 +107,7 @@ Arnis-DK worlds are meant to be played on, including on servers with an economy.
   always keeps the height its world was created with.
 - **No valuable blocks.** Iron, gold, netherite, redstone, coal, lapis and copper blocks,
   anvils, hoppers and sponges are saved as cheap look-alikes such as concrete,
-  terracotta, granite and nether wood. Stairs and slabs keep their shape. Players
+  terracotta, granite and nether wood. Stairs, slabs and doors keep their shape. Players
   therefore cannot mine generated masts, bridges or facades for resources.
 - **Vanilla ore amounts.** Cave ores match an ordinary world, about 18 diamond ore
   blocks per chunk instead of about 50 before.

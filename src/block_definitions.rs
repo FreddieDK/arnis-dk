@@ -34,6 +34,15 @@ impl StairFacing {
             StairFacing::West => "west",
         }
     }
+
+    pub fn opposite(self) -> Self {
+        match self {
+            StairFacing::North => StairFacing::South,
+            StairFacing::East => StairFacing::West,
+            StairFacing::South => StairFacing::North,
+            StairFacing::West => StairFacing::East,
+        }
+    }
 }
 
 impl StairShape {
@@ -614,6 +623,15 @@ impl Block {
             525 => "stripped_warped_stem",
             526 => "stripped_warped_hyphae",
             527 => "barrier",
+            528 => "lime_wool",
+            529 => "lime_concrete_powder",
+            // New York landmark models.
+            530 => "pale_oak_fence",
+            531 => "smooth_sandstone_slab",
+            532 => "waxed_exposed_copper_door",
+            533 => "waxed_exposed_copper_grate",
+            534 => "waxed_weathered_cut_copper_slab",
+            535 => "crimson_door",
             _ => return None,
         })
         // Block ids are u16 handles; keep the name and property tables in sync
@@ -1594,6 +1612,14 @@ pub const STRIPPED_WARPED_STEM: Block = Block::new(525);
 pub const STRIPPED_WARPED_HYPHAE: Block = Block::new(526);
 /// Invisible and solid: the cell of a thing built of displays, which has no body of its own.
 pub const BARRIER: Block = Block::new(527);
+pub const LIME_WOOL: Block = Block::new(528);
+pub const LIME_CONCRETE_POWDER: Block = Block::new(529);
+pub const PALE_OAK_FENCE: Block = Block::new(530);
+pub const SMOOTH_SANDSTONE_SLAB: Block = Block::new(531);
+pub const WAXED_EXPOSED_COPPER_DOOR: Block = Block::new(532);
+pub const WAXED_EXPOSED_COPPER_GRATE: Block = Block::new(533);
+pub const WAXED_WEATHERED_CUT_COPPER_SLAB: Block = Block::new(534);
+pub const CRIMSON_DOOR: Block = Block::new(535);
 pub const ORANGE_CONCRETE: Block = Block::new(145);
 pub const REDSTONE_LAMP: Block = Block::new(218);
 // Reuses the retired open-trapdoor slot.
@@ -1896,7 +1922,7 @@ pub fn get_stair_block_for_material(material: Block) -> Block {
 /// (a survival server's sell prices), each with the look-alike written in its place.
 /// Look-alikes are cheap blocks: concrete, terracotta, stone and non-flammable nether
 /// wood. Generation keeps using the originals internally; only the saved world changes.
-pub const LOOK_ALIKES: [(Block, Block); 21] = [
+pub const LOOK_ALIKES: [(Block, Block); 24] = [
     (IRON_BLOCK, WHITE_CONCRETE),
     (GOLD_BLOCK, YELLOW_CONCRETE),
     (NETHERITE_BLOCK, GRAY_CONCRETE),
@@ -1918,6 +1944,9 @@ pub const LOOK_ALIKES: [(Block, Block); 21] = [
     (WAXED_OXIDIZED_CUT_COPPER_SLAB, WARPED_SLAB),
     (RAW_GOLD_BLOCK, YELLOW_TERRACOTTA),
     (LAPIS_BLOCK, BLUE_CONCRETE),
+    (WAXED_WEATHERED_CUT_COPPER_SLAB, WARPED_SLAB),
+    (WAXED_EXPOSED_COPPER_GRATE, LIGHT_GRAY_TERRACOTTA),
+    (WAXED_EXPOSED_COPPER_DOOR, BIRCH_DOOR),
 ];
 
 pub fn survival_safe(block: Block) -> Block {
@@ -1928,9 +1957,10 @@ pub fn survival_safe(block: Block) -> Block {
 }
 
 /// Whether a look-alike takes over the replaced block's properties: stairs from
-/// stairs and slabs from slabs. Every other look-alike is a plain full block.
+/// stairs, slabs from slabs and a door from a door, which a player can still open.
+/// Every other look-alike is a plain full block.
 pub fn keeps_properties(valuable: Block, look_alike: Block) -> bool {
-    ["_stairs", "_slab"]
+    ["_stairs", "_slab", "_door"]
         .iter()
         .any(|shape| valuable.name().ends_with(shape) && look_alike.name().ends_with(shape))
 }
@@ -2255,6 +2285,8 @@ pub fn get_roof_block_for_material(material: &str, rng: &mut impl rand::Rng) -> 
         | "corrugated"
         | "cgi"
         | "tin"
+        | "ironsheet"
+        | "ironsheets"
         | "sheetmetal"
         | "metalsheet"
         | "metalplates" => &[
