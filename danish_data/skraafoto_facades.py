@@ -819,7 +819,11 @@ def shadow_gain(samples):
     if len(sun) < 5000 or len(shade) < 5000:
         return np.ones(3, dtype=np.float32), len(sun), len(shade)
     gain = np.median(to_linear(sun), axis=0) / np.maximum(np.median(to_linear(shade), axis=0), 1e-4)
-    return np.clip(gain, 1.0, 6.0).astype(np.float32), len(sun), len(shade)
+    # Deep shade can measure above the cap in every channel. Capping each channel alone
+    # would then lift all three alike and leave the blue of the sky in the wall, so the
+    # channels are scaled together and keep their ratio.
+    gain = gain * (6.0 / max(float(gain.max()), 6.0))
+    return np.maximum(gain, 1.0).astype(np.float32), len(sun), len(shade)
 
 
 def finish_wall(w, gain):

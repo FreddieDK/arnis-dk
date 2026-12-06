@@ -167,6 +167,14 @@ class Colour(unittest.TestCase):
         np.testing.assert_allclose(gain, [expected] * 3, rtol=1e-5)
         self.assertEqual((n_sun, n_shade), (6000, 6000))
 
+    def test_a_shadow_gain_above_the_cap_keeps_the_ratio_of_its_channels(self):
+        # Deep shade, bluer than the sun: red measures 9 times darker, blue 6 times.
+        sun = sf.to_srgb(np.full((18000, 3), 0.72, dtype=np.float32))
+        shade = sf.to_srgb(np.tile(np.array([0.08, 0.09, 0.12], dtype=np.float32), (18000, 1)))
+        lit = np.r_[np.ones(18000, bool), np.zeros(18000, bool)]
+        gain, _, _ = sf.shadow_gain([{'tex': np.concatenate([sun, shade]), 'lit': lit}])
+        np.testing.assert_allclose(gain, [6.0, 6.0 * 8 / 9, 6.0 * 6 / 9], rtol=1e-3)
+
     def test_too_few_pixels_on_either_side_leave_the_colours_alone(self):
         tex = np.full((300, 3), 120.0, dtype=np.float32)
         gain, _, _ = sf.shadow_gain([{'tex': tex, 'lit': np.r_[np.ones(150, bool), np.zeros(150, bool)]}])
