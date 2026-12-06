@@ -11305,32 +11305,45 @@ fn pitched_roof_block(
 /// tile the style chose, so tagged and untagged roofs of a street match, and
 /// a bare colour is matched among the roof families before anything else.
 /// Flat roofs keep the plain material and colour maps.
+///
+/// Arnis-DK: `wall` is the wall under a pitched roof. A mapped `roof:colour` stands. A
+/// material without one, which is all a register records, leaves the shade to us, and a
+/// measured colour only lands near a shade: either way the roof takes one clear of that
+/// wall.
 fn tagged_roof_block(
     tags: &HashMap<String, String>,
     pitched: bool,
     chosen: Option<Block>,
     measured_colour: Option<crate::colors::RGBTuple>,
+    wall: Option<(Block, MaterialRegion)>,
     rng: &mut impl Rng,
 ) -> Option<Block> {
     let material = tags.get("roof:material");
     // A colour measured with the facades stands in for a missing tag: without it the
     // roof derives from the wall block, which is then the photographed facade's colour.
-    let colour = tags
+    let mapped_colour = tags
         .get("roof:colour")
-        .and_then(|c| color_text_to_rgb_tuple(c))
-        .or(measured_colour);
+        .and_then(|c| color_text_to_rgb_tuple(c));
+    let colour = mapped_colour.or(measured_colour);
     if !pitched {
         return material
             .and_then(|m| get_roof_block_for_material(m, rng))
             .or_else(|| colour.map(|rgb| crate::block_palette::roof_block_for_color(rgb, rng)));
     }
+    let clear_of_wall = |shade: Block, family: &[Block]| match wall {
+        Some((wall, region)) if mapped_colour.is_none() => {
+            shade_clear_of_wall(shade, family, wall, region)
+        }
+        _ => shade,
+    };
     if let Some(family) = material.and_then(|m| roof_material_family(m)) {
-        return Some(match colour {
+        let shade = match colour {
             Some(rgb) => nearest_roof_shade(family, rgb).0,
             None => chosen
                 .filter(|b| family.contains(b))
                 .unwrap_or_else(|| family[rng.random_range(0..family.len())]),
-        });
+        };
+        return Some(clear_of_wall(shade, family));
     }
     // Painted or patinated sheet: the colour tells zinc from copper or a red
     // metal roof.
@@ -11340,7 +11353,31 @@ fn tagged_roof_block(
     if let Some(block) = material.and_then(|m| get_roof_block_for_material(m, rng)) {
         return Some(block);
     }
-    colour.map(|rgb| roof_family_for_colour(rgb, rng))
+    // A bare colour that lands among the clay tiles is tile all the same.
+    colour.map(|rgb| match roof_family_for_colour(rgb, rng) {
+        tile if TILE_FAMILIES.contains(&tile) => clear_of_wall(tile, &TILE_FAMILIES),
+        other => other,
+    })
+}
+
+/// Arnis-DK: `shade`, or the shade of `family` next to it that does not merge with the
+/// wall. Tile laid in brick over a brick wall makes house and roof one lump, so it moves
+/// to the shade an untagged roof would get; a family with no clear shade keeps its own.
+fn shade_clear_of_wall(
+    shade: Block,
+    family: &[Block],
+    wall: Block,
+    region: MaterialRegion,
+) -> Block {
+    let moved = roof_distinct_from_wall(shade, wall, region);
+    if family.contains(&moved) {
+        return moved;
+    }
+    family
+        .iter()
+        .copied()
+        .find(|&b| roof_distinct_from_wall(b, wall, region) == b)
+        .unwrap_or(shade)
 }
 
 /// A dome or onion mapped in gold is gilded, as the Dome of the Rock and the Kremlin's are.
@@ -18962,6 +18999,7 @@ fn generate_building_roof(
         config.building_height,
         &kit.cover,
         config.wall_block,
+        kit.materials,
         curtain_glass,
         config.roof_block,
         style.roof_type,
@@ -20987,7 +21025,7 @@ fn generate_flat_roof(
 /// Roof block a mapped roof:material, else roof:colour, asks for.
 fn mapped_roof_block(tags: &HashMap<String, String>, style_seed: u64) -> Option<Block> {
     let mut roof_rng = element_rng(style_seed ^ 0xF00F_C010_BA5E_F00D);
-    tagged_roof_block(tags, false, None, None, &mut roof_rng)
+    tagged_roof_block(tags, false, None, None, None, &mut roof_rng)
 }
 
 /// Generates a gabled roof
@@ -24134,6 +24172,7 @@ fn generate_roof(
     building_height: i32,
     flat_cover: &RoofMembrane,
     wall_block: Block,
+    materials: MaterialRegion,
     curtain_glass: Option<Block>,
     roof_block_override: Option<Block>,
     roof_type: RoofType,
@@ -24173,6 +24212,7 @@ fn generate_roof(
             roof_type != RoofType::Flat,
             roof_block_override,
             crate::mapillary::facades::roof_colour(element.id),
+            Some((wall_block, materials)),
             &mut roof_rng,
         )
     };
@@ -30047,8 +30087,87 @@ mod style_tests {
                 .collect()
         };
         let roof = |pairs: &[(&str, &str)], chosen: Option<Block>, seed: u64| {
-            tagged_roof_block(&tags(pairs), true, chosen, None, &mut element_rng(seed))
+            tagged_roof_block(
+                &tags(pairs),
+                true,
+                chosen,
+                None,
+                None,
+                &mut element_rng(seed),
+            )
         };
+        // Arnis-DK: over a brick wall a bare tile tag never lays the roof in brick, and
+        // a mapped colour stands.
+        let over_brick = |pairs: &[(&str, &str)], chosen: Option<Block>, seed: u64| {
+            let wall = Some((BRICK, MaterialRegion::BrickNorth));
+            tagged_roof_block(
+                &tags(pairs),
+                true,
+                chosen,
+                None,
+                wall,
+                &mut element_rng(seed),
+            )
+            .unwrap()
+        };
+        for seed in 0..50u64 {
+            for chosen in [None, Some(TILE_BRICK), Some(TILE_RED), Some(SLATE)] {
+                let b = over_brick(&[("roof:material", "roof_tiles")], chosen, seed);
+                assert!(TILE_FAMILIES.contains(&b), "{}", b.name());
+                assert_ne!(
+                    get_stair_block_for_material(b),
+                    BRICK_STAIRS,
+                    "{}",
+                    b.name()
+                );
+            }
+            assert_eq!(
+                over_brick(&[("roof:material", "roof_tiles")], Some(TILE_DARK), seed),
+                TILE_DARK
+            );
+        }
+        assert_eq!(
+            over_brick(
+                &[("roof:material", "tiles"), ("roof:colour", "#a3331e")],
+                None,
+                1
+            ),
+            TILE_RED
+        );
+        assert_eq!(
+            shade_clear_of_wall(
+                COPPER_ROOF,
+                &[COPPER_ROOF],
+                COPPER_ROOF,
+                MaterialRegion::BrickNorth
+            ),
+            COPPER_ROOF,
+            "a family of one keeps its shade"
+        );
+        // A measured colour lands near a shade and yields to the wall like a chosen one,
+        // with the covering tagged or not.
+        let wall = Some((BRICK, MaterialRegion::BrickNorth));
+        for pairs in [&[("roof:material", "roof_tiles")][..], &[]] {
+            let measured = Some((150, 97, 83));
+            let free = tagged_roof_block(
+                &tags(pairs),
+                true,
+                None,
+                measured,
+                None,
+                &mut element_rng(1),
+            );
+            assert_eq!(free, Some(TILE_BRICK));
+            let b = tagged_roof_block(
+                &tags(pairs),
+                true,
+                None,
+                measured,
+                wall,
+                &mut element_rng(1),
+            );
+            assert_eq!(b, Some(TILE_ORANGE));
+        }
         for seed in 0..50u64 {
             let b = roof(&[("roof:material", "roof_tiles")], None, seed).unwrap();
             assert!(TILE_FAMILIES.contains(&b), "{}", b.name());
