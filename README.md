@@ -18,6 +18,7 @@ integration focuses on buildings and addresses.
 
 - Adds missing building footprints and fills gaps in existing building data.
 - Splits a city block drawn as one OpenStreetMap outline into the GeoDanmark houses inside it, so an old-town street gets its separate houses instead of one flat building.
+- Gives those houses, and other register houses of up to 200 m², a calm front: material, windows, doors and roof, without the shutters, bays, bands and cornices Arnis hangs on every house, which a narrow front has no room for. The houses of one block are built alike, and a tiled one gets a pitched roof.
 - Colours facades and roofs from the [Danish oblique aerial photos](danish_data/README.md#facade-colours-from-oblique-photos): walls in the colours the photos see, shaded walls lifted to sunlit, roofs from the straight-down photo.
 - Improves entrance placement and adds full addresses on ordinary Minecraft signs.
 - Draws a sign whose image is the same everywhere (street names, speed limits, stop signs) once for a whole One World, not once for every area generated.

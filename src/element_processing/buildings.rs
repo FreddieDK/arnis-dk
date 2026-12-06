@@ -3466,6 +3466,9 @@ struct BuildingConfig {
     passage_height: i32,
     /// The kit of an old row house, see `row_houses`.
     row: Option<RowKit>,
+    /// Arnis-DK: a house cut out of a block keeps a calm front, with its material,
+    /// windows, door and roof and none of the dressing a narrow front has no room for.
+    calm: bool,
     /// Track runs into it at ground level: one hall over the tracks, with no storeys
     /// and no passage walls inside.
     rail_hall: bool,
@@ -3710,6 +3713,32 @@ fn pick_window_frame(
 }
 
 impl BuildingConfig {
+    /// Arnis-DK: the same building without facade dressing (see `calm`).
+    fn calm_front(mut self) -> Self {
+        self.calm = true;
+        self.detail = DetailTier::Minimal;
+        self.top_treatment = false;
+        self.attic_style = false;
+        self.piano_nobile = false;
+        self.french_windows = false;
+        self.rustication = false;
+        self.use_accent_lines = false;
+        self.use_accent_roof_line = false;
+        self.shutters = None;
+        self.sunshade = None;
+        self.hot_window_units = false;
+        self.split_units = false;
+        self.window_panel = None;
+        self.floor_band = None;
+        self.pilasters = None;
+        self.coursed = false;
+        self.fire_escape = false;
+        self.surrounds = false;
+        self.top_band = None;
+        self.window_frame = None;
+        self
+    }
+
     /// The wall main builds, under any row-house paint.
     fn own_wall(&self) -> Block {
         self.row.map_or(self.wall_block, |k| k.main_wall)
@@ -13111,6 +13140,9 @@ fn generate_balconies(
     footprints: Option<&CoordinateBitmap>,
     stepped: Option<&SteppedOutline>,
 ) {
+    if config.calm {
+        return;
+    }
     // A tower only takes a band of them up its street front.
     let banded = matches!(
         config.balcony_band,
@@ -13469,6 +13501,9 @@ fn generate_corner_quoins(
     building_passages: &CoordinateBitmap,
     facade: &FacadePlan,
 ) {
+    if config.calm {
+        return;
+    }
     // Dressed fabric has stone quoins; a plain house corner boards in the
     // tone of its trim.
     let house = config.category == BuildingCategory::House;
@@ -13599,6 +13634,9 @@ fn generate_wall_depth_features(
     facade: &FacadePlan,
     part_probe: Option<(&CoordinateBitmap, &FnvHashSet<(i32, i32)>)>,
 ) {
+    if config.calm {
+        return;
+    }
     if config.pilasters.is_some() && config.condition == BuildingCondition::Normal {
         place_pilasters(
             editor,
@@ -13735,6 +13773,9 @@ fn generate_window_frames(
     facade: &FacadePlan,
     part_probe: Option<(&CoordinateBitmap, &FnvHashSet<(i32, i32)>)>,
 ) {
+    if config.calm {
+        return;
+    }
     let house = config.category == BuildingCategory::House;
     if !config.punched_windows()
         || config.condition != BuildingCondition::Normal
@@ -14091,6 +14132,9 @@ fn generate_window_reveals(
     facade: &FacadePlan,
     part_probe: Option<(&CoordinateBitmap, &FnvHashSet<(i32, i32)>)>,
 ) {
+    if config.calm {
+        return;
+    }
     // On a stepped wall, where shutters cannot hang, their wood frames the opening.
     if config.window_reveal.is_none() && config.shutters.is_none() {
         return;
@@ -14390,6 +14434,9 @@ fn generate_sunshades(
     facade: &FacadePlan,
     part_probe: Option<(&CoordinateBitmap, &FnvHashSet<(i32, i32)>)>,
 ) {
+    if config.calm {
+        return;
+    }
     let Some(slab) = config.sunshade else {
         return;
     };
@@ -14437,6 +14484,9 @@ fn generate_condensers(
     facade: &FacadePlan,
     part_probe: Option<(&CoordinateBitmap, &FnvHashSet<(i32, i32)>)>,
 ) {
+    if config.calm {
+        return;
+    }
     let storeys = (config.building_height - config.grammar_anchor()) / config.floor_cycle.max(1);
     if !config.split_units
         || !config.punched_windows()
@@ -14515,6 +14565,9 @@ fn generate_window_life(
     floor_cells: Option<&FnvHashSet<(i32, i32)>>,
     footprints: Option<&CoordinateBitmap>,
 ) {
+    if config.calm {
+        return;
+    }
     // A tall block of flats in the hot cities keeps its window units, and only those.
     let tall = config.is_tall_building;
     if config.condition != BuildingCondition::Normal
@@ -14680,6 +14733,9 @@ fn generate_facade_cornices(
     facade: &FacadePlan,
     part_probe: Option<(&CoordinateBitmap, &FnvHashSet<(i32, i32)>)>,
 ) {
+    if config.calm {
+        return;
+    }
     if config.condition != BuildingCondition::Normal
         || !config.punched_windows()
         || config.building_height < 2 * config.floor_cycle
@@ -14982,6 +15038,9 @@ fn generate_storefront_awnings(
     building_passages: &CoordinateBitmap,
     facade: &FacadePlan,
 ) {
+    if config.calm {
+        return;
+    }
     if config.ground != GroundFloor::Shopfront || config.condition != BuildingCondition::Normal {
         return;
     }
@@ -15072,6 +15131,9 @@ fn generate_corner_downpipes(
     facade: &FacadePlan,
     stepped: Option<&SteppedOutline>,
 ) {
+    if config.calm {
+        return;
+    }
     if config.building_height < 10
         || config.condition != BuildingCondition::Normal
         || !config.has_windows
@@ -15924,6 +15986,9 @@ pub fn generate_buildings(
     let housing_group = element.tags.contains_key("building:part")
         && crate::osm_parser::residential_group_from_seed(group_seed);
     let group_seed = crate::osm_parser::seed_without_residential_mark(group_seed);
+    // Arnis-DK: the houses of one block roll alike, so the row reads as one street.
+    let block_house = crate::danish_buildings::block_of(&element.tags);
+    let group_seed = block_house.map_or(group_seed, |block| block ^ 0xDA00_B10C_4005_E5ED);
     let floor_cycle = floor_cycle_for(
         building_type,
         &element.tags,
@@ -16030,6 +16095,10 @@ pub fn generate_buildings(
     if cached_footprint_size == 0 {
         return None;
     }
+    // Arnis-DK: a house cut out of a block, or a small house the registers know, keeps
+    // a calm front.
+    let calm_house =
+        crate::danish_buildings::calm_front(&element.tags, cached_footprint_size, args.scale);
     // Where track runs through at ground level, the passage is as tall as a train.
     let rail = ctx.rail_passages.through(&cached_floor_area);
     let passage_height = if rail == RailThrough::None {
@@ -16752,7 +16821,7 @@ pub fn generate_buildings(
             .any(|&(x, z)| land.residential.contains(x, z))
     });
     // A detached house with a porch steps that side in two blocks.
-    let porch = (may_inset && ctx.inset_plan.get(&element.id).is_none())
+    let porch = (may_inset && !calm_house && ctx.inset_plan.get(&element.id).is_none())
         .then(|| {
             porches::pick(&porches::PorchInputs {
                 element,
@@ -17115,6 +17184,7 @@ pub fn generate_buildings(
         shop: ground == GroundFloor::Shopfront,
         dressed_piers: shutters.is_some() || pilasters.is_some(),
     });
+    let row = row.filter(|_| !calm_house);
     // A painted row house is the dressed house main builds, in a colour of its row, unless
     // its wall was mapped or photographed.
     let paint = row.filter(|_| style.wall_from_defaults).and_then(|k| {
@@ -17350,8 +17420,14 @@ pub fn generate_buildings(
             && (rail_hall_type(building_type)
                 || effective_building_height <= 2 * floor_cycle + GROUND_FLOOR_BONUS),
         row,
+        calm: false,
         axis: None,
         kit: facade_kit::FacadeKit::default(),
+    };
+    let config = if calm_house {
+        config.calm_front()
+    } else {
+        config
     };
     let start_y_offset = config.start_y_offset;
     // Over water a building stands on its plinth down to the bed, a houseboat on its hull;
@@ -17552,7 +17628,8 @@ pub fn generate_buildings(
     // A front composed about its middle bay, on a share of the fabric that has one; its
     // middle a block proud where there is free ground before it.
     let axis_front = facade.front_segment.filter(|&seg| {
-        config.punched_windows()
+        !config.calm
+            && config.punched_windows()
             && config.is_ground_level
             && !config.is_tall_building
             && config.condition == BuildingCondition::Normal
@@ -27764,6 +27841,7 @@ mod style_tests {
             passage_height: BUILDING_PASSAGE_HEIGHT,
             rail_hall: false,
             row: None,
+            calm: false,
             axis: None,
             kit: Default::default(),
         }
@@ -31943,6 +32021,89 @@ mod facade_integration_tests {
             "no door left in the strip"
         );
         assert!(!editor.check_for_block(30, 0, 32, Some(&[GRAY_CONCRETE])));
+    }
+
+    /// Arnis-DK: a house cut out of a block keeps its windows and doors and loses the
+    /// dressing a narrow front has no room for.
+    #[test]
+    fn a_block_house_keeps_a_calm_front() {
+        let xz = XZBBox::rect_from_xz_lengths(70.0, 70.0).unwrap();
+        let road = bitmap_with_rect(&xz, 0, 8, 69, 12);
+        let footprints = CoordinateBitmap::new(&xz);
+        // Blocks of the front and its surroundings: dressing, doors and glass.
+        let survey = |id: u64, marked: bool| {
+            let mut tags = vec![
+                ("building", "apartments"),
+                ("building:levels", "3"),
+                ("building:material", "brick"),
+                ("start_date", "1900"),
+            ];
+            if marked {
+                tags.push((crate::danish_buildings::BLOCK_HOUSE_TAG, "77"));
+            }
+            let way = rect_way(id, 22, 16, 30, 28, &tags);
+            let mut editor = test_editor(&xz);
+            run_building(&mut editor, &way, &road, &footprints);
+            let (mut dressing, mut doors, mut glass) = (0, 0, 0);
+            for x in 16..37 {
+                for z in 10..35 {
+                    for y in 0..40 {
+                        let Some(block) = editor.get_block_absolute(x, y, z) else {
+                            continue;
+                        };
+                        let name = block.name();
+                        if ["_trapdoor", "_wall", "_fence"]
+                            .iter()
+                            .any(|s| name.ends_with(s))
+                        {
+                            dressing += 1;
+                        }
+                        doors += usize::from(name.ends_with("_door"));
+                        glass += usize::from(name.contains("glass"));
+                    }
+                }
+            }
+            (dressing, doors, glass)
+        };
+        let (mut dressed, mut calm) = (0, 0);
+        for id in 1..=10u64 {
+            let (d, _, _) = survey(id, false);
+            let (c, doors, glass) = survey(id, true);
+            assert!(doors >= 2, "house {id} keeps a door");
+            assert!(glass > 0, "house {id} keeps its windows");
+            dressed += d;
+            calm += c;
+        }
+        assert!(dressed > 0, "the fixture has dressing to lose");
+        assert!(
+            calm * 2 < dressed,
+            "calm fronts carry {calm} dressing blocks against {dressed}"
+        );
+    }
+
+    #[test]
+    fn a_calm_front_drops_every_dressing_choice() {
+        let mut config = super::style_tests::test_config(12, true, true);
+        config.shutters = Some(SPRUCE_TRAPDOOR);
+        config.pilasters = Some((2, STONE_BRICKS));
+        config.top_band = Some((STONE_BRICKS, 1));
+        config.floor_band = Some(STONE_BRICKS);
+        config.rustication = true;
+        config.surrounds = true;
+        config.coursed = true;
+        config.french_windows = true;
+        config.use_accent_lines = true;
+        config.detail = DetailTier::Landmark;
+        let calm = config.calm_front();
+        assert!(calm.calm && calm.detail == DetailTier::Minimal);
+        assert!(calm.shutters.is_none() && calm.pilasters.is_none());
+        assert!(calm.top_band.is_none() && calm.floor_band.is_none());
+        assert!(!calm.rustication && !calm.surrounds && !calm.coursed);
+        assert!(!calm.french_windows && !calm.use_accent_lines);
+        assert!(!calm.attic_style && !calm.top_treatment);
+        // What makes it a house stays.
+        assert_eq!(calm.building_height, 12);
+        assert!(calm.has_windows);
     }
 
     #[test]

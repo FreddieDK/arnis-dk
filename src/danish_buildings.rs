@@ -198,6 +198,64 @@ fn blocks(
 }
 
 /// A house that replaces a block keeps the block's look where the register says nothing.
+/// On a house cut out of a block that OSM draws as one outline: the block's id. The
+/// building code gives these houses a calm front and builds one block's houses alike.
+pub const BLOCK_HOUSE_TAG: &str = "arnis:block_house";
+
+/// The block a house was cut out of, if it was.
+pub fn block_of(tags: &HashMap<String, String>) -> Option<u64> {
+    tags.get(BLOCK_HOUSE_TAG)?.parse().ok()
+}
+
+/// The largest footprint, in square metres, of a register house that keeps a calm front.
+/// Three in four houses of a Danish town centre are this size or smaller; above it a
+/// front is long enough to carry upstream's dressing.
+pub const CALM_MAX_FOOTPRINT_M2: f64 = 200.0;
+
+/// Roof coverings the register only records on a pitched roof: clay and concrete tiles,
+/// fibre cement and thatch. Felt is left out, as it covers flat roofs too.
+const PITCHED_ROOF_MATERIALS: [&str; 4] = ["roof_tiles", "concrete", "fibercement", "thatch"];
+
+/// Whether a building keeps a calm front: its material, windows, doors and roof, and none
+/// of the dressing a narrow front has no room for. A house cut out of a block always
+/// does; so does a small house the registers know, unless OSM marks it as a sight.
+pub fn calm_front(tags: &HashMap<String, String>, footprint_blocks: usize, scale: f64) -> bool {
+    if tags.contains_key(BLOCK_HOUSE_TAG) {
+        return true;
+    }
+    let from_register =
+        tags.contains_key("arnis:bbr_id") || tags.contains_key("arnis:geodanmark_id");
+    let sight = ["historic", "heritage", "wikidata", "tourism"]
+        .iter()
+        .any(|key| tags.contains_key(*key))
+        || matches!(
+            tags.get("building").map(String::as_str),
+            Some("church" | "chapel" | "cathedral")
+        );
+    from_register
+        && !sight
+        && !tags.contains_key("building:part")
+        && footprint_blocks as f64 <= CALM_MAX_FOOTPRINT_M2 * scale * scale
+}
+
+fn mark_block_house(house: &mut ProcessedElement, block: u64) {
+    let tags = match house {
+        ProcessedElement::Way(w) => &mut w.tags,
+        ProcessedElement::Relation(r) => &mut r.tags,
+        _ => return,
+    };
+    tags.insert(BLOCK_HOUSE_TAG.to_string(), block.to_string());
+    // The houses of a block roll their roof alike, and a tiled one must not come out
+    // flat: the register's covering says it is pitched, as a laser scan would.
+    let hint = crate::survey::roofs::SHAPE_HINT;
+    let pitched = tags
+        .get("roof:material")
+        .is_some_and(|m| PITCHED_ROOF_MATERIALS.contains(&m.as_str()));
+    if pitched && !tags.contains_key("roof:shape") && !tags.contains_key(hint) {
+        tags.insert(hint.to_string(), "gabled".to_string());
+    }
+}
+
 fn inherit(house: &mut ProcessedElement, block: &ProcessedElement) {
     let tags = match house {
         ProcessedElement::Way(w) => &mut w.tags,
@@ -282,6 +340,7 @@ fn merge(
                     continue;
                 }
                 inherit(&mut element, &existing[block]);
+                mark_block_house(&mut element, existing[block].id());
                 houses.insert(existing.len(), shape.clone());
                 index.insert(existing.len(), shape);
                 existing.push(element);
@@ -595,6 +654,63 @@ mod tests {
         assert_eq!(by_id(2)["building:levels"], "3");
         assert_eq!(by_id(3)["building"], "apartments");
         assert_eq!(by_id(4)["building"], "house", "the register's own type wins");
+        // Each house says which block it was cut out of, and keeps a calm front.
+        assert!(elements.iter().all(|e| block_of(e.tags()) == Some(1)));
+        assert!(calm_front(by_id(2), 100_000, 1.0));
+    }
+
+    #[test]
+    fn a_tiled_house_of_a_block_is_hinted_a_pitched_roof() {
+        let block = tag(rect(1, 0, 0, 30, 10), "building", "apartments");
+        let houses = vec![
+            tag(rect(2, 0, 0, 10, 10), "roof:material", "roof_tiles"),
+            tag(rect(3, 10, 0, 10, 10), "roof:material", "tar_paper"),
+            tag(
+                tag(rect(4, 20, 0, 10, 10), "roof:material", "roof_tiles"),
+                "roof:shape",
+                "flat",
+            ),
+        ];
+        let mut elements = vec![block];
+        merge(&mut elements, houses, true);
+        let hint = |id| {
+            elements
+                .iter()
+                .find(|e| e.id() == id)
+                .unwrap()
+                .tags()
+                .get(crate::survey::roofs::SHAPE_HINT)
+                .cloned()
+        };
+        assert_eq!(hint(2).as_deref(), Some("gabled"));
+        assert_eq!(hint(3), None, "felt covers flat roofs too");
+        assert_eq!(hint(4), None, "a mapped shape stands");
+    }
+
+    #[test]
+    fn small_register_houses_keep_a_calm_front_and_sights_do_not() {
+        let tags = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let house = tags(&[("building", "detached"), ("arnis:bbr_id", "b")]);
+        assert!(calm_front(&house, 120, 1.0));
+        assert!(calm_front(&house, 200, 1.0));
+        assert!(!calm_front(&house, 201, 1.0), "a long front carries its dressing");
+        // Half scale: the same house covers a quarter of the blocks.
+        assert!(calm_front(&house, 50, 0.5) && !calm_front(&house, 51, 0.5));
+        // OSM alone, a sight, a church and a building part are left to upstream.
+        assert!(!calm_front(&tags(&[("building", "house")]), 120, 1.0));
+        for extra in [("historic", "yes"), ("heritage", "2"), ("tourism", "museum")] {
+            let sight = tags(&[("building", "yes"), ("arnis:geodanmark_id", "g"), extra]);
+            assert!(!calm_front(&sight, 120, 1.0), "{extra:?}");
+        }
+        let church = tags(&[("building", "church"), ("arnis:bbr_id", "b")]);
+        assert!(!calm_front(&church, 120, 1.0));
+        let part = tags(&[("building:part", "yes"), ("arnis:bbr_id", "b")]);
+        assert!(!calm_front(&part, 120, 1.0));
     }
 
     #[test]
