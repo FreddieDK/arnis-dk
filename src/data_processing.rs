@@ -1292,6 +1292,16 @@ pub fn generate_world_with_options(
         Some(dir) => crate::mapillary::facades::install(dir, &elements, args, &xzbbox),
         None => crate::mapillary::facades::clear(),
     }
+    // Arnis-DK: the houses of one build agree on the wall the photos measured.
+    if folder.is_some() && args.danish_buildings.is_some() {
+        let agreed = crate::danish_buildings::agree_on_walls(
+            &elements,
+            crate::mapillary::facades::building_colour,
+        );
+        println!("Danish walls: {agreed} houses took the wall of the row they were built with");
+    } else {
+        crate::danish_buildings::forget_walls();
+    }
     // Panel candidates collect in a process-wide registry while the buildings
     // are built, are hung before the world is saved and become a pack after
     // it; a run without them must not inherit the previous world's.

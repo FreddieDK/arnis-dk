@@ -318,9 +318,13 @@ In the generator (`danish_buildings`):
 - **Walls** are as many blocks as the eaves stand metres, three at least. A flat roof's
   deck lies on the walls, so they stop a block short where the storeys still fit.
 - **Storeys** the register counts are laid into the measured walls (`storeys`): three to
-  five blocks each, and the ground floor keeps up to two more only where there is room.
-  A storey the walls cannot hold is left to the roof, as in a house of a storey and a
-  half.
+  five blocks each.
+  - A home's ground floor keeps Arnis' two extra blocks only where there is room, and a
+    storey the walls cannot hold is left to the roof, as in a house of a storey and a
+    half.
+  - Anything else keeps the tall ground floor and gives up a storey where the walls do
+    not hold them all: a shop's floor is the tall one in the street too, and its
+    windows, door and sign are drawn for it.
 - **The roof** tops out where it was measured, and one measured to rise is never built
   flat. Its shape stays the generator's choice.
 - **An OpenStreetMap building** takes the measurement of the register building covering
@@ -377,12 +381,19 @@ arnis --bbox 55.677,12.585,55.681,12.595 --danish-buildings buildings.json \
   - Green, blue, violet and near black are glass, trees or shadow, and a dull grey on a
     brick building is its wall in the shade or brick the sun washed out: the building
     then keeps the wall it would have had without a measured colour.
-  - An OSM building knows what it is made of from the register building covering most
-    of it, as it knows its height.
+  - An OSM building knows what it is made of, when it was built and how many storeys it
+    has from the register buildings covering most of it, as it knows its height.
+  - Houses built as one agree on their wall (`danish_buildings::agree_on_walls`). A
+    block of flats is mapped and registered a stairwell at a time, and each was read on
+    its own: one in the sun came out brick, the next grey, and the block stood striped.
+    Neighbours that share a wall, a year, a material, a storey count and their eaves
+    wear the reading most of them have, counted by their ground; a stairwell no photo
+    saw takes it too. Houses of different years keep their own, so an old street keeps
+    its colours. In the test squares 242 houses in Aarhus, 42 in Odense and 37 in
+    Slagelse took the wall of their row.
   - Set beside Street View this turned Aarhus' red brick streets from white to brick
     (58 per cent more brick in the test square) and Slagelse's pale rendered fronts from
-    yellow brick to render (yellow brick more than halved). A block of flats built as
-    one can still come out striped: each stairwell is read on its own.
+    yellow brick to render (yellow brick more than halved).
   - Roofs are measured in the straight-down photo. A roof whose sunlit slope is red or
     orange takes that slope's colour, as the shaded slope hides it; any other roof takes
     the median of its whole footprint.

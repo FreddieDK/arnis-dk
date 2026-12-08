@@ -252,22 +252,33 @@ const COVERS_MOST: f64 = 0.5;
 type Lent = (f64, [Option<String>; 3]);
 
 /// What the walls and roof of an OSM building without a register building of its own are
-/// made of: what the register says of most of the ground under it. Without it the
-/// generator does not know a brick house for one, and reads its sunlit wall as paint.
-const LENT_MATERIALS: [&str; 2] = ["building:material", "roof:material"];
+/// made of, when it was built and how many storeys it has: what the register says of most
+/// of the ground under it. Without the material the generator does not know a brick house
+/// for one, and reads its sunlit wall as paint; without the year it cannot tell which of
+/// its neighbours it was built with (`agree_on_walls`).
+const LENT_MATERIALS: [&str; 4] = [
+    "building:material",
+    "roof:material",
+    "start_date",
+    "building:levels",
+];
 
 /// The value most of an outline's ground has, counted by the share each register building
-/// covers, if that is at least `COVERS_MOST` of it.
+/// covers: at least `COVERS_MOST` of the outline, and more than half of what the register
+/// has on it at all. Two register buildings on the same ground, one saying a thing and
+/// the other not, settle nothing.
 fn most_of(shares: &[(f64, Option<String>)]) -> Option<String> {
     let mut by_value: HashMap<&str, f64> = HashMap::new();
+    let mut all = 0.0;
     for (share, value) in shares {
+        all += share;
         if let Some(value) = value {
             *by_value.entry(value.as_str()).or_default() += share;
         }
     }
     by_value
         .into_iter()
-        .filter(|(_, share)| *share >= COVERS_MOST)
+        .filter(|(_, share)| *share >= COVERS_MOST && *share > all / 2.0)
         .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0)))
         .map(|(value, _)| value.to_string())
 }
@@ -411,14 +422,27 @@ pub fn measured_roof_rows(tags: &HashMap<String, String>) -> Option<i32> {
 /// How the storeys the register counts lie in walls `walls` blocks tall: the rows of one
 /// storey and the extra rows of the ground floor. Arnis lays a storey in three to five
 /// rows and gives the ground floor two more; measured walls seldom hold that, since a
-/// Danish storey is under three metres. So the storeys are laid as low as they must be,
-/// the ground floor keeps what is left over, up to its two rows, and a storey the walls
-/// cannot hold at all is left to the roof, as the upper floor of a house of a storey and
-/// a half is.
-pub fn storeys(walls: i32, levels: Option<f64>) -> (i32, i32) {
+/// Danish storey is under three metres.
+///
+/// - A home's storeys are laid as low as they must be, the ground floor keeps what is
+///   left over, up to its two rows, and a storey the walls cannot hold at all is left to
+///   the roof, as the upper floor of a house of a storey and a half is.
+/// - Anything else keeps the tall ground floor (`tall_ground`) and gives up a storey
+///   where the walls do not hold them all: a shop's floor is the tall one in the street
+///   too, and its windows, door and sign are drawn for it. At two rows a shop on Nytorv
+///   stood with its ceiling at the top of its door.
+pub fn storeys(walls: i32, levels: Option<f64>, tall_ground: bool) -> (i32, i32) {
     let mut count = levels
         .filter(|l| l.is_finite() && *l >= 1.0)
         .map_or((walls / 3).max(1), |l| l.floor() as i32);
+    if tall_ground {
+        // As many storeys as fit over the tall ground floor, each as tall as fits.
+        for held in (1..=count).rev() {
+            if let Some(cycle) = (3..=5).rev().find(|cycle| held * cycle + 2 <= walls) {
+                return (cycle, 2);
+            }
+        }
+    }
     loop {
         // The layout that fills the walls best; of two that fill them alike, the one with
         // the taller ground floor, which is Arnis' own.
@@ -436,7 +460,10 @@ pub fn storeys(walls: i32, levels: Option<f64>) -> (i32, i32) {
 
 /// The storey layout of a building with measured walls: see [`storeys`].
 pub fn measured_storeys(tags: &HashMap<String, String>) -> Option<(i32, i32)> {
-    Some(storeys(measured_walls(tags)?, counted_levels(tags)))
+    let home = tags
+        .get("building")
+        .is_some_and(|kind| HOMES.contains(&kind.as_str()));
+    Some(storeys(measured_walls(tags)?, counted_levels(tags), !home))
 }
 
 /// On a church tower the supplement adds as a building part: the church's GeoDanmark id,
@@ -467,6 +494,192 @@ pub fn colour_owner(element_id: u64, tags: &HashMap<String, String>) -> u64 {
     tags.get(TOWER_TAG)
         .and_then(|host| host.parse().ok())
         .unwrap_or(element_id)
+}
+
+/// For each building built in one with its neighbours, the one of them whose wall it
+/// wears (`agree_on_walls`); None before a run has looked.
+static WALL_OWNERS: std::sync::RwLock<Option<HashMap<u64, u64>>> = std::sync::RwLock::new(None);
+
+/// The element whose measured wall colour `element_id` wears: a church tower its church's,
+/// a house built in one with its neighbours the one they agreed on, any other its own.
+pub fn wall_owner(element_id: u64, tags: &HashMap<String, String>) -> u64 {
+    let own = colour_owner(element_id, tags);
+    if own != element_id {
+        return own;
+    }
+    WALL_OWNERS
+        .read()
+        .ok()
+        .and_then(|owners| owners.as_ref()?.get(&element_id).copied())
+        .unwrap_or(element_id)
+}
+
+/// Neighbours share at least this many blocks of wall.
+const PARTY_WALL_BLOCKS: usize = 3;
+/// And their eaves, where both were measured, stand within this of each other, in metres.
+const SAME_EAVES_M: f64 = 1.0;
+
+/// What says two neighbours were built as one: the year, what they are made of, and
+/// where the register counts them, their storeys.
+fn built_as(tags: &HashMap<String, String>) -> Option<(String, String, Option<String>)> {
+    if !tags.contains_key("building")
+        || tags.contains_key("building:part")
+        || tags.contains_key(TOWER_TAG)
+    {
+        return None;
+    }
+    let year: String = tags.get("start_date")?.chars().take(4).collect();
+    let material = tags.get("building:material")?.clone();
+    (year.len() == 4).then(|| (year, material, tags.get("building:levels").cloned()))
+}
+
+/// Lets the houses of one build agree on their wall. A block of flats is mapped, and
+/// registered, a stairwell at a time, and each was read on its own: one in the sun came
+/// out brick, the next, in the shade of a tree, grey, and the block stood striped.
+/// Neighbours that share a wall, a year, a material, a storey count and their eaves were
+/// built as one, and wear one wall: that of the reading most of them have, counted by
+/// their ground, as its largest house measured it. A house the photos never saw takes it
+/// too. Houses built at different times keep their own, so an old street keeps its
+/// colours. `colour_of` gives a building's measured wall colour. Returns how many houses
+/// took a neighbour's wall.
+pub fn agree_on_walls(
+    elements: &[ProcessedElement],
+    colour_of: impl Fn(u64) -> Option<(u8, u8, u8)>,
+) -> usize {
+    struct House<'a> {
+        id: u64,
+        way: &'a ProcessedWay,
+        built: (String, String, Option<String>),
+        eave: Option<f64>,
+    }
+    let houses: Vec<House> = elements
+        .iter()
+        .filter_map(|element| {
+            let ProcessedElement::Way(way) = element else {
+                return None;
+            };
+            Some(House {
+                id: way.id,
+                way,
+                built: built_as(&way.tags)?,
+                eave: way.tags.get(EAVE_TAG).and_then(|e| e.parse().ok()),
+            })
+        })
+        .collect();
+
+    // Which houses share wall: the blocks their outlines both run through.
+    let mut on_cell: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, house) in houses.iter().enumerate() {
+        let mut cells: HashSet<(i32, i32)> = HashSet::new();
+        for pair in house.way.nodes.windows(2) {
+            for (x, _, z) in crate::bresenham::bresenham_line(pair[0].x, 0, pair[0].z, pair[1].x, 0, pair[1].z) {
+                cells.insert((x, z));
+            }
+        }
+        for cell in cells {
+            on_cell.entry(cell).or_default().push(i);
+        }
+    }
+    let mut shared: HashMap<(usize, usize), usize> = HashMap::new();
+    for on in on_cell.values().filter(|on| on.len() > 1) {
+        for (n, &a) in on.iter().enumerate() {
+            for &b in &on[n + 1..] {
+                *shared.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+    }
+
+    // Rows: neighbours built as one, joined up.
+    let mut row: Vec<usize> = (0..houses.len()).collect();
+    fn root(row: &mut [usize], mut i: usize) -> usize {
+        while row[i] != i {
+            row[i] = row[row[i]];
+            i = row[i];
+        }
+        i
+    }
+    for (&(a, b), &blocks) in &shared {
+        let (one, other) = (&houses[a], &houses[b]);
+        let eaves_agree = match (one.eave, other.eave) {
+            (Some(x), Some(y)) => (x - y).abs() <= SAME_EAVES_M,
+            _ => true,
+        };
+        if blocks >= PARTY_WALL_BLOCKS && one.built == other.built && eaves_agree {
+            let (ra, rb) = (root(&mut row, a), root(&mut row, b));
+            if ra != rb {
+                row[ra.max(rb)] = ra.min(rb);
+            }
+        }
+    }
+    let mut rows: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..houses.len() {
+        let r = root(&mut row, i);
+        rows.entry(r).or_default().push(i);
+    }
+
+    let mut owners: HashMap<u64, u64> = HashMap::new();
+    for members in rows.values().filter(|members| members.len() > 1) {
+        // Each measured house's reading, and the ground it stands for.
+        let brick_built = matches!(
+            houses[members[0]].built.1.as_str(),
+            "brick" | "bricks" | "redbrick" | "clinker"
+        );
+        let read: Vec<(usize, FacadeWall, f64)> = members
+            .iter()
+            .filter_map(|&i| {
+                let wall = facade_wall(colour_of(houses[i].id)?, brick_built);
+                let ground = Polygon::new(ring(houses[i].way), vec![]).unsigned_area();
+                Some((i, wall, ground))
+            })
+            .collect();
+        // A reading that says nothing leaves the wall the house would have had, which on
+        // a brick house is brick: it counts with the red brick.
+        let family = |wall: FacadeWall| match wall {
+            FacadeWall::RedBrick | FacadeWall::Unreadable => 0,
+            FacadeWall::YellowBrick => 1,
+            FacadeWall::Paint => 2,
+        };
+        let mut ground = [0.0f64; 3];
+        for &(_, wall, area) in &read {
+            ground[family(wall)] += area;
+        }
+        let Some(most) = (0..3)
+            .filter(|&f| ground[f] > 0.0)
+            .max_by(|&a, &b| ground[a].total_cmp(&ground[b]).then(b.cmp(&a)))
+        else {
+            continue;
+        };
+        // Its largest house, one that read plainly before one that said nothing.
+        let Some(&(owner, ..)) = read
+            .iter()
+            .filter(|(_, wall, _)| family(*wall) == most)
+            .max_by(|a, b| {
+                (a.1 != FacadeWall::Unreadable)
+                    .cmp(&(b.1 != FacadeWall::Unreadable))
+                    .then(a.2.total_cmp(&b.2))
+                    .then(houses[b.0].id.cmp(&houses[a.0].id))
+            })
+        else {
+            continue;
+        };
+        for &i in members {
+            if i != owner {
+                owners.insert(houses[i].id, houses[owner].id);
+            }
+        }
+    }
+    let agreed = owners.len();
+    if let Ok(mut kept) = WALL_OWNERS.write() {
+        *kept = Some(owners);
+    }
+    agreed
+}
+
+/// Forgets what `agree_on_walls` settled: a run without measured walls has none.
+pub fn forget_walls() {
+    if let Ok(mut kept) = WALL_OWNERS.write() {
+        *kept = None;
+    }
 }
 
 /// The outward normal of each side of `ring`, which has no closing corner: side `i` runs
@@ -853,7 +1066,7 @@ fn merge(
     // measured of that one.
     let mut lent: HashMap<usize, Vec<Lent>> = HashMap::new();
     // And what each register building on it is made of, by the same shares.
-    let mut made_of: HashMap<usize, [Vec<(f64, Option<String>)>; 2]> = HashMap::new();
+    let mut made_of: HashMap<usize, [Vec<(f64, Option<String>)>; 4]> = HashMap::new();
     let split = if enrich {
         blocks(existing, &incoming, &index, &matches)
     } else {
@@ -1207,30 +1420,101 @@ mod tests {
         assert_eq!(colour_owner(9, elements[1].tags()), 9);
     }
 
+    fn tags_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn houses_built_as_one_agree_on_their_wall() {
+        // Four stairwells of one block of flats, built in 1935 in brick, and a house from
+        // 1890 at its end. The photos read two stairwells as red brick, one as white (the
+        // sun washed it out) and never saw the fourth.
+        let stairwell = |id, x, year: &str| {
+            let mut b = rect(id, x, 0, 10, 12);
+            if let ProcessedElement::Way(way) = &mut b {
+                way.tags.insert("start_date".into(), year.into());
+                way.tags.insert("building:material".into(), "brick".into());
+                way.tags.insert("building:levels".into(), "4".into());
+            }
+            b
+        };
+        let block = vec![
+            stairwell(1, 0, "1935"),
+            stairwell(2, 10, "1935"),
+            stairwell(3, 20, "1935"),
+            stairwell(4, 30, "1935"),
+            stairwell(5, 40, "1890"),
+        ];
+        let colour = |id: u64| match id {
+            1 => Some((205, 150, 130)),
+            2 => Some((236, 234, 228)),
+            3 => Some((198, 140, 120)),
+            5 => Some((240, 238, 232)),
+            _ => None,
+        };
+        assert_eq!(agree_on_walls(&block, colour), 3);
+        let none = HashMap::new();
+        // The largest of those read as brick is the first of the two alike: the lower id.
+        assert_eq!(wall_owner(1, &none), 1);
+        assert_eq!(wall_owner(2, &none), 1, "the washed-out stairwell is brick like its block");
+        assert_eq!(wall_owner(3, &none), 1);
+        assert_eq!(wall_owner(4, &none), 1, "and so is the one no photo saw");
+        assert_eq!(wall_owner(5, &none), 5, "a house of another year keeps its white wall");
+        // A church tower still wears its church's wall.
+        assert_eq!(wall_owner(9, &tags_of(&[(TOWER_TAG, "7")])), 7);
+        // Mostly white, a block is white: its one stairwell in the shade does not turn it.
+        let white = |id: u64| match id {
+            1 | 2 | 4 => Some((238, 236, 230)),
+            3 => Some((120, 110, 150)),
+            _ => None,
+        };
+        assert_eq!(agree_on_walls(&block[..4], white), 3);
+        assert_eq!(wall_owner(3, &none), 1);
+        // Nothing measured, nothing agreed; and a later run forgets the earlier one's rows.
+        assert_eq!(agree_on_walls(&block, |_| None), 0);
+        assert_eq!(wall_owner(2, &none), 2);
+        forget_walls();
+    }
+
     #[test]
     fn measured_walls_hold_the_storeys_the_register_counts() {
         // Arnis' own layout where the walls hold it: three rows a storey, two more below.
-        assert_eq!(storeys(5, Some(1.0)), (3, 2));
-        assert_eq!(storeys(8, Some(2.0)), (3, 2));
+        assert_eq!(storeys(5, Some(1.0), false), (3, 2));
+        assert_eq!(storeys(8, Some(2.0), false), (3, 2));
         // A Danish house: eaves at 3 m, or at 6 m over two storeys.
-        assert_eq!(storeys(3, Some(1.0)), (3, 0));
-        assert_eq!(storeys(6, Some(2.0)), (3, 0));
-        assert_eq!(storeys(7, Some(2.0)), (3, 1));
+        assert_eq!(storeys(3, Some(1.0), false), (3, 0));
+        assert_eq!(storeys(6, Some(2.0), false), (3, 0));
+        assert_eq!(storeys(7, Some(2.0), false), (3, 1));
         // Tall storeys take a taller row count before the ground floor grows.
-        assert_eq!(storeys(9, Some(2.0)), (4, 1));
-        assert_eq!(storeys(12, Some(3.0)), (4, 0));
+        assert_eq!(storeys(9, Some(2.0), false), (4, 1));
+        assert_eq!(storeys(12, Some(3.0), false), (4, 0));
         // A storey and a half: the walls hold one storey, the roof the other.
-        assert_eq!(storeys(4, Some(2.0)), (3, 1));
-        assert_eq!(storeys(11, Some(4.0)), (3, 2));
+        assert_eq!(storeys(4, Some(2.0), false), (3, 1));
+        assert_eq!(storeys(11, Some(4.0), false), (3, 2));
         // No count: as many three-row storeys as fit.
-        assert_eq!(storeys(9, None), (3, 0));
-        assert_eq!(storeys(3, None), (3, 0));
+        assert_eq!(storeys(9, None, false), (3, 0));
+        assert_eq!(storeys(3, None, false), (3, 0));
+        // A shop keeps its tall ground floor: the corner of Nytorv, three storeys with
+        // eaves at 9 m, shows two; walls that hold all of them lay them as tall as fits.
+        assert_eq!(storeys(9, Some(3.0), true), (3, 2));
+        assert_eq!(storeys(14, Some(3.0), true), (4, 2));
+        assert_eq!(storeys(11, Some(3.0), true), (3, 2));
+        assert_eq!(storeys(5, Some(2.0), true), (3, 2));
+        // Walls too low for a tall ground floor at all are laid as a home's.
+        assert_eq!(storeys(4, Some(1.0), true), (3, 1));
+        let shop = tags_of(&[(EAVE_TAG, "9.2"), ("building:levels", "3"), ("building", "retail")]);
+        let flats = tags_of(&[(EAVE_TAG, "9.2"), ("building:levels", "3"), ("building", "apartments")]);
+        assert_eq!(measured_storeys(&shop), Some((3, 2)));
+        assert_eq!(measured_storeys(&flats), Some((3, 0)));
 
         let tags = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
             pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
         };
         assert_eq!(measured_walls(&tags(&[(EAVE_TAG, "5.8")])), Some(6));
-        assert_eq!(measured_storeys(&tags(&[(EAVE_TAG, "5.8"), ("building:levels", "2")])), Some((3, 0)));
+        assert_eq!(
+            measured_storeys(&tags(&[(EAVE_TAG, "5.8"), ("building:levels", "2"), ("building", "house")])),
+            Some((3, 0))
+        );
         // A house with its eaves at 2.9 m and its ridge 4.6 m over them: three rows of
         // wall, the row the eaves lie in, and four more to a top 8 blocks up.
         let house = tags(&[(EAVE_TAG, "2.9"), ("roof:height", "4.6"), ("building:levels", "1")]);

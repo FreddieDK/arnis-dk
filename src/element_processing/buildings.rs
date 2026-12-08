@@ -3323,8 +3323,9 @@ impl BuildingStyle {
         // with a facade carry a photograph, so flattening the whole shell
         // turned the other 205 into blank single colour walls where a normal
         // Arnis building has windows and doors.
-        // Arnis-DK: a church tower wears the wall colour measured on its church.
-        let colour_owner = crate::danish_buildings::colour_owner(element.id, &element.tags);
+        // Arnis-DK: a church tower wears the wall colour measured on its church, and a
+        // house built in one with its neighbours the wall they agreed on.
+        let colour_owner = crate::danish_buildings::wall_owner(element.id, &element.tags);
         if crate::mapillary::facades::has_building(colour_owner) {
             // Arnis-DK: the colour says what a wall looks like, not what it is made of. A
             // brick wall stays brick, and a colour no wall has leaves the wall as it was.
