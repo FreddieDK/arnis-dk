@@ -24,7 +24,8 @@ integration focuses on buildings and addresses.
 - Builds each building as tall as it stands: its walls to the eaves GeoDanmark surveys at the corners of the roof, its roof to the top the height model shows, and flat where the model shows no rise. The storeys the register counts are laid into the measured walls. Arnis alone counts storeys and gives the ground floor two more blocks, which left Danish houses two to three metres too tall. See [Measured heights](danish_data/README.md#measured-heights).
 - Gives churches their towers: where the corners GeoDanmark surveys on a church's roof stand high above the rest, that part is built as a bell tower of its own, as tall as the height model shows, with a spire or a saddle roof, in the church's walls; the church's outline steps aside for it, so the nave's roof ends at the tower.
 - Leaves out the sign frames that cannot hang: one whose wall was cut away for a doorway or a shop window after it was hung, one with a block in its own cell, one on a street lamp's lantern. In the game they fall off as the world loads and lie in the street as items. A sign of several tiles goes whole.
-- Adds full addresses on ordinary Minecraft signs. Doors are placed and built as Arnis itself does it.
+- Adds full addresses on ordinary Minecraft signs.
+- Finishes every doorway Arnis places: jambs and a lintel where the wall runs askew, garage and shed doors facing out of their wall, a door shut in by one block opened, and a door behind a door taken away.
 - Draws a sign whose image is the same everywhere (street names, speed limits, stop signs) once for a whole One World, not once for every area generated.
 - Keeps downloaded Danish data in a [local store](danish_data/README.md#local-store) of 3 × 3 km tiles that later worlds reuse.
 - Reduces generated trees in urban areas while preserving forest density.

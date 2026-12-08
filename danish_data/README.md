@@ -176,10 +176,24 @@ not contain historical versions.
 
 ## Doors and address signs
 
-Doors are placed and built as Arnis itself does it. Until December 2026 Arnis-DK put a
-door at each DAR access point, gave doors stairs along the facade and closed their
-jambs on diagonal walls; that was taken out again, as the result was not better than
-Arnis' own doors.
+Doors are placed as Arnis itself places them, and each doorway is then finished
+(`finish_doorway`, `plan_special_door`):
+
+- **Jambs and lintel:** a wall that runs askew is drawn in steps, and a door set in it
+  touches the wall at its corners only. The gaps beside and over the door are closed in
+  the material of the wall next to them.
+- **Garage and shed doors** face out of their wall. Arnis sets them without a direction,
+  which faces them north whatever wall they stand in.
+- **A door shut in by one block** is opened where the way is clear past it: the inner
+  skin of a wall two blocks thick, a shopfront's sill, a pane of its glazing.
+- **A door a step or two behind another,** set by a building part or by the mapped
+  entrance itself, is taken away; the outer one stays.
+
+Counted over the middle of each test square, doors that can be walked through with a wall
+on both sides: 79 to 96 per cent in Slagelse, 76 to 91 in Odense, 75 to 93 in Aarhus.
+
+Until December 2026 Arnis-DK also put a door at each DAR access point and gave doors
+stairs along the facade. That was taken out and stays out.
 
 - **Still downloaded:** `fetch.py` fetches the DAR access points and the secondary
   house numbers of a building, and `prepare.py` writes them into the supplement

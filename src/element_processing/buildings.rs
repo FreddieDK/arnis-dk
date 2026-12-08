@@ -10594,6 +10594,8 @@ fn generate_loading_doors(
 }
 
 /// Generates special doors for garages (double door) and sheds (single door)
+// Arnis-DK: not called; see `plan_special_door`.
+#[allow(dead_code)]
 fn generate_special_doors(
     editor: &mut WorldEditor,
     element: &ProcessedWay,
@@ -10715,6 +10717,80 @@ fn generate_special_doors(
             }
         }
     }
+}
+
+/// Arnis-DK: a garage's or a shed's door as an entrance plan, so that it is rendered facing
+/// out of its wall. `generate_special_doors` sets the door without a direction, which
+/// faces it north whatever wall it stands in.
+fn plan_special_door(
+    element: &ProcessedWay,
+    config: &BuildingConfig,
+    wall_outline: &[(i32, i32)],
+    building_passages: &CoordinateBitmap,
+) -> Option<EntrancePlan> {
+    if wall_outline.is_empty() || element.nodes.len() < 2 {
+        return None;
+    }
+    let nodes = &element.nodes;
+    let outward = outward_side(nodes);
+    let make_plan = |x, z, a: &ProcessedNode, b: &ProcessedNode, double, style| {
+        let normal = compute_outward_normal(a.x, a.z, b.x, b.z, outward);
+        let tangent = if normal.0 == 0 { (1, 0) } else { (0, 1) };
+        EntrancePlan {
+            x,
+            z,
+            normal,
+            tangent,
+            double,
+            style,
+            canopy: false,
+            lantern: false,
+        }
+    };
+    if config.has_garage_door {
+        for pair in nodes.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if (b.x - a.x).abs().max((b.z - a.z).abs()) < 2 {
+                continue;
+            }
+            let plan = make_plan(
+                (a.x + b.x) / 2,
+                (a.z + b.z) / 2,
+                a,
+                b,
+                true,
+                DoorStyle::Spruce,
+            );
+            if (0..=1).any(|t| {
+                let (x, z) = (plan.x + plan.tangent.0 * t, plan.z + plan.tangent.1 * t);
+                building_passages.contains(x, z) || config.is_photo_column(x, z)
+            }) {
+                continue;
+            }
+            return Some(plan);
+        }
+    } else if config.has_single_door {
+        let mut rng = element_rng(element.id);
+        let (x, z) = wall_outline[rng.random_range(0..wall_outline.len())];
+        if building_passages.contains(x, z) || config.is_photo_column(x, z) {
+            return None;
+        }
+        // The selected raster cell can be a corner; prefer the longer wall there.
+        let pair = nodes
+            .windows(2)
+            .filter(|pair| {
+                bresenham_line(pair[0].x, 0, pair[0].z, pair[1].x, 0, pair[1].z)
+                    .iter()
+                    .any(|&(bx, _, bz)| (bx, bz) == (x, z))
+            })
+            .max_by_key(|pair| {
+                (pair[1].x - pair[0].x)
+                    .abs()
+                    .max((pair[1].z - pair[0].z).abs())
+            })?;
+        return Some(make_plan(x, z, &pair[0], &pair[1], false, DoorStyle::Oak));
+    }
+    None
 }
 
 /// Determines which block to place at a specific wall position (wall, window, or accent)
@@ -17878,9 +17954,17 @@ pub fn generate_buildings(
         }
     }
 
-    // Generate special doors (garage doors, shed doors)
-    if config.has_garage_door || config.has_single_door {
-        generate_special_doors(editor, element, &config, &wall_outline, effective_passages);
+    // Arnis-DK: garage and shed doors join the entrance plans, so that both leaves get a
+    // direction and the final gap repair sees them.
+    if entrance_plans.is_empty() {
+        if let Some(plan) = plan_special_door(element, &config, &wall_outline, effective_passages) {
+            for t in 0..=i32::from(plan.double) {
+                let (x, z) = (plan.x + plan.tangent.0 * t, plan.z + plan.tangent.1 * t);
+                facade.mark_door_column(x, z);
+                facade.mark_door_column(x + plan.normal.0, z + plan.normal.1);
+            }
+            entrance_plans.push(plan);
+        }
     }
 
     // Entrance doors overwrite the freshly built wall columns.
@@ -18439,11 +18523,156 @@ pub fn generate_buildings(
         );
     }
 
+    // Arnis-DK: a diagonal raster wall may only touch a door at a corner. A cardinal
+    // doorway needs full jambs on both sides, after decoration has finished.
+    for plan in &entrance_plans {
+        finish_doorway(
+            editor,
+            plan,
+            config.start_y_offset + config.abs_terrain_offset + 1,
+            config.wall_block,
+        );
+    }
+
     // After every wall and decoration pass, so the seam audit sees the world
     // the player would.
     report_wall_segments(editor, element, &config, effective_passages, &wall_segments);
 
     facade_anchor(element, &facade, &config, &entrance_plans)
+}
+
+/// Arnis-DK: closes the gaps beside every rendered entrance and over it, keeping both door
+/// leaves. A wall that runs askew is drawn in steps, and a door set in it touches the wall
+/// at its corners only: one walked round the door, and in central Aarhus one door in six
+/// stood with no wall on either side.
+fn finish_doorway(editor: &mut WorldEditor, plan: &EntrancePlan, base: i32, wall_block: Block) {
+    let (nx, nz) = plan.normal;
+    let (tx, tz) = (-nz, nx);
+    let mut leaves = vec![(plan.x, plan.z)];
+    if plan.double {
+        leaves.push((plan.x + plan.tangent.0, plan.z + plan.tangent.1));
+    }
+    for &(door_x, door_z) in &leaves {
+        // Only finish actual doors that survived the decoration passes.
+        if !(base..=base + 1).all(|y| {
+            editor
+                .get_block_absolute(door_x, y, door_z)
+                .is_some_and(|b| b.name().ends_with("_door"))
+        }) {
+            continue;
+        }
+        for side in [-1, 1] {
+            let (x, z) = (door_x + side * tx, door_z + side * tz);
+            if leaves.contains(&(x, z)) {
+                continue;
+            }
+            for y in base..=base + 1 {
+                // Keep the original facade, including its plinth and decoration.
+                if editor.get_block_absolute(x, y, z).is_some_and(|b| b != AIR) {
+                    continue;
+                }
+                // Follow the material of the adjoining wall at this height instead
+                // of adding a uniform wooden post through the stone plinth.
+                let material = [(nx, nz), (-nx, -nz), (side * tx, side * tz)]
+                    .into_iter()
+                    .filter_map(|(dx, dz)| editor.get_block_absolute(x + dx, y, z + dz))
+                    .find(|b| {
+                        let name = b.name();
+                        *b != AIR
+                            && !name.contains("glass")
+                            && !name.contains("sign")
+                            && ![
+                                "_door",
+                                "_trapdoor",
+                                "_stairs",
+                                "_slab",
+                                "_wall",
+                                "_fence",
+                                "_pane",
+                            ]
+                            .iter()
+                            .any(|suffix| name.ends_with(suffix))
+                    })
+                    .unwrap_or(wall_block);
+                editor.set_block_absolute(material, x, y, z, None, Some(&[]));
+            }
+        }
+        if editor
+            .get_block_absolute(door_x, base + 2, door_z)
+            .is_none_or(|b| b == AIR)
+        {
+            editor.set_block_absolute(wall_block, door_x, base + 2, door_z, None, Some(&[]));
+        }
+        // A door opens onto something. Where one block stands right before or behind it
+        // and the way is open past that, the block goes: the inner skin of a wall two
+        // blocks thick, a shopfront's sill, a pane of its glazing. In central Aarhus one
+        // door in twelve was shut in like that. Anything deeper is left, since nothing
+        // says the door leads there.
+        let open = |editor: &WorldEditor, x: i32, y: i32, z: i32| {
+            editor.get_block_absolute(x, y, z).is_none_or(|b| {
+                let name = b.name();
+                b == AIR
+                    || [
+                        "_door",
+                        "_slab",
+                        "_stairs",
+                        "_carpet",
+                        "_trapdoor",
+                        "_pressure_plate",
+                        "_sign",
+                        "_gate",
+                        "torch",
+                        "short_grass",
+                        "tall_grass",
+                        "fern",
+                        "snow",
+                    ]
+                    .iter()
+                    .any(|part| name.ends_with(part))
+            })
+        };
+        // A second door a step or two behind this one, set by a building part or by the
+        // mapped entrance itself, is one door too many: the outer one stays. So this one
+        // goes where another already stands before it, whichever was set first.
+        let door_at = |editor: &WorldEditor, x: i32, y: i32, z: i32| {
+            editor
+                .get_block_absolute(x, y, z)
+                .is_some_and(|b| b.name().ends_with("_door"))
+        };
+        let take_away = |editor: &mut WorldEditor, x: i32, z: i32| {
+            for y in base..=base + 1 {
+                if door_at(editor, x, y, z) {
+                    editor.set_block_absolute(AIR, x, y, z, None, Some(&[]));
+                }
+            }
+        };
+        let before = (1..=2)
+            .map(|depth| (door_x + depth * nx, door_z + depth * nz))
+            .any(|(x, z)| !leaves.contains(&(x, z)) && door_at(editor, x, base, z));
+        if before {
+            take_away(editor, door_x, door_z);
+            continue;
+        }
+        for depth in 1..=2 {
+            let (x, z) = (door_x - depth * nx, door_z - depth * nz);
+            if !leaves.contains(&(x, z)) && door_at(editor, x, base, z) {
+                take_away(editor, x, z);
+            }
+        }
+        for side in [1, -1] {
+            let (x, z) = (door_x + side * nx, door_z + side * nz);
+            let (past_x, past_z) = (door_x + 2 * side * nx, door_z + 2 * side * nz);
+            let shut = (base..=base + 1).any(|y| !open(editor, x, y, z));
+            let open_past = (base..=base + 1).all(|y| open(editor, past_x, y, past_z));
+            if shut && open_past {
+                for y in base..=base + 1 {
+                    if !open(editor, x, y, z) {
+                        editor.set_block_absolute(AIR, x, y, z, None, Some(&[]));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Sign anchor: the entrance column, else the middle of the front wall.
@@ -27821,6 +28050,51 @@ mod style_tests {
         }
     }
 
+    #[test]
+    fn garage_and_shed_plans_orient_doors_and_respect_passages() {
+        use crate::coordinate_system::cartesian::XZBBox;
+        use crate::element_processing::building_test_support::rect_way;
+        let xz = XZBBox::rect_from_xz_lengths(50.0, 50.0).unwrap();
+        let mut way = rect_way(42, 10, 10, 30, 30, &[]);
+        for rotated in [false, true] {
+            if rotated {
+                way.nodes.rotate_left(1);
+                way.nodes.pop();
+                way.nodes.push(way.nodes[0].clone());
+            }
+            let outline: Vec<_> = way
+                .nodes
+                .windows(2)
+                .flat_map(|p| {
+                    bresenham_line(p[0].x, 0, p[0].z, p[1].x, 0, p[1].z)
+                        .into_iter()
+                        .map(|(x, _, z)| (x, z))
+                })
+                .collect();
+            for garage in [false, true] {
+                let mut config = test_config(6, false, false);
+                config.has_garage_door = garage;
+                config.has_single_door = !garage;
+                let mut passages = CoordinateBitmap::new(&xz);
+                let plan = plan_special_door(&way, &config, &outline, &passages).unwrap();
+                assert_eq!(plan.double, garage);
+                assert_eq!(plan.normal.0.abs() + plan.normal.1.abs(), 1);
+                assert_eq!(
+                    plan.normal.0 * plan.tangent.0 + plan.normal.1 * plan.tangent.1,
+                    0
+                );
+                // A rectangular wall must point away from its center.
+                assert!((plan.x - 20) * plan.normal.0 + (plan.z - 20) * plan.normal.1 > 0);
+                for x in 0..50 {
+                    for z in 0..50 {
+                        passages.set(x, z);
+                    }
+                }
+                assert!(plan_special_door(&way, &config, &outline, &passages).is_none());
+            }
+        }
+    }
+
     /// A straight wall along x at z = 20 facing north, from x = 0 to 40, turning
     /// a corner at x = 40.
     fn balcony_site<'a>(
@@ -32147,6 +32421,152 @@ mod facade_integration_tests {
         // What makes it a house stays.
         assert_eq!(calm.building_height, 12);
         assert!(calm.has_windows);
+    }
+
+    #[test]
+    fn doorway_finish_preserves_facade_double_leaves_and_passage_in_every_direction() {
+        let xz = XZBBox::rect_from_xz_lengths(50.0, 50.0).unwrap();
+        for normal in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for double in [false, true] {
+                let mut editor = test_editor(&xz);
+                let (nx, nz) = normal;
+                let (tx, tz) = (-nz, nx);
+                let plan = EntrancePlan {
+                    x: 20,
+                    z: 20,
+                    normal,
+                    tangent: (tx, tz),
+                    double,
+                    style: DoorStyle::Oak,
+                    canopy: false,
+                    lantern: false,
+                };
+                let last = i32::from(double);
+                for leaf in 0..=last {
+                    for y in 1..=2 {
+                        editor.set_block_absolute(
+                            OAK_DOOR,
+                            20 + tx * leaf,
+                            y,
+                            20 + tz * leaf,
+                            None,
+                            None,
+                        );
+                    }
+                    editor.set_block_absolute(
+                        STONE_BRICKS,
+                        20 + tx * leaf,
+                        3,
+                        20 + tz * leaf,
+                        None,
+                        None,
+                    );
+                }
+                // One existing jamb must stay intact; the missing one borrows
+                // the stone plinth and timber course from the stepped wall.
+                for (y, material) in [(1, COBBLESTONE), (2, SPRUCE_LOG)] {
+                    editor.set_block_absolute(material, 20 - tx, y, 20 - tz, None, None);
+                    editor.set_block_absolute(
+                        material,
+                        20 + tx * (last + 1) + nx,
+                        y,
+                        20 + tz * (last + 1) + nz,
+                        None,
+                        None,
+                    );
+                }
+                finish_doorway(&mut editor, &plan, 1, OAK_PLANKS);
+                for (y, material) in [(1, COBBLESTONE), (2, SPRUCE_LOG)] {
+                    for side in [-1, last + 1] {
+                        assert_eq!(
+                            editor.get_block_absolute(20 + tx * side, y, 20 + tz * side),
+                            Some(material)
+                        );
+                    }
+                    for leaf in 0..=last {
+                        let (x, z) = (20 + tx * leaf, 20 + tz * leaf);
+                        assert_eq!(editor.get_block_absolute(x, y, z), Some(OAK_DOOR));
+                        for side in [-1, 1] {
+                            assert!(editor
+                                .get_block_absolute(x + nx * side, y, z + nz * side)
+                                .is_none_or(|b| b == AIR));
+                        }
+                        assert_eq!(editor.get_block_absolute(x, 3, z), Some(STONE_BRICKS));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_door_shut_in_by_one_block_is_opened_and_a_deeper_wall_is_left() {
+        let xz = XZBBox::rect_from_xz_lengths(50.0, 50.0).unwrap();
+        let plan = |x: i32| EntrancePlan {
+            x,
+            z: 20,
+            normal: (0, -1),
+            tangent: (1, 0),
+            double: false,
+            style: DoorStyle::Oak,
+            canopy: false,
+            lantern: false,
+        };
+        let mut editor = test_editor(&xz);
+        for x in [10, 30] {
+            for y in 1..=2 {
+                editor.set_block_absolute(OAK_DOOR, x, y, 20, None, None);
+            }
+        }
+        // Behind the first door the inner skin of the wall and a room; before it a sill
+        // at foot height. Behind the second a wall two blocks deep.
+        for y in 1..=2 {
+            editor.set_block_absolute(STONE_BRICKS, 10, y, 21, None, None);
+            editor.set_block_absolute(STONE_BRICKS, 30, y, 21, None, None);
+            editor.set_block_absolute(STONE_BRICKS, 30, y, 22, None, None);
+        }
+        editor.set_block_absolute(STONE_BRICKS, 10, 1, 19, None, None);
+        // And a third door with two more standing behind it, as at a bank in Aarhus.
+        for z in 20..=22 {
+            for y in 1..=2 {
+                editor.set_block_absolute(OAK_DOOR, 40, y, z, None, None);
+            }
+        }
+        finish_doorway(&mut editor, &plan(10), 1, OAK_PLANKS);
+        finish_doorway(&mut editor, &plan(30), 1, OAK_PLANKS);
+        finish_doorway(&mut editor, &plan(40), 1, OAK_PLANKS);
+        // A door set behind another that is already finished gives way to it.
+        for y in 1..=2 {
+            editor.set_block_absolute(OAK_DOOR, 40, y, 21, None, None);
+        }
+        let mut inner = plan(40);
+        inner.z = 21;
+        finish_doorway(&mut editor, &inner, 1, OAK_PLANKS);
+        for y in 1..=2 {
+            assert_eq!(
+                editor.get_block_absolute(40, y, 20),
+                Some(OAK_DOOR),
+                "the outer door stays"
+            );
+            for z in 21..=22 {
+                assert!(
+                    editor.get_block_absolute(40, y, z).is_none_or(|b| b == AIR),
+                    "a door behind a door is one too many"
+                );
+            }
+        }
+        let clear = |editor: &WorldEditor, x, y, z| {
+            editor.get_block_absolute(x, y, z).is_none_or(|b| b == AIR)
+        };
+        for y in 1..=2 {
+            assert!(clear(&editor, 10, y, 21), "the inner skin is opened");
+            assert!(clear(&editor, 10, y, 19), "and the sill before the door");
+            assert_eq!(
+                editor.get_block_absolute(30, y, 21),
+                Some(STONE_BRICKS),
+                "a deeper wall is left"
+            );
+            assert_eq!(editor.get_block_absolute(10, y, 20), Some(OAK_DOOR));
+        }
     }
 
     #[test]
