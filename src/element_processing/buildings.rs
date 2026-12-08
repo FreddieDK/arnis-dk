@@ -11551,6 +11551,11 @@ fn tagged_roof_block(
         measured_colour.filter(|&rgb| crate::danish_buildings::roof_colour_reads(rgb));
     let colour = mapped_colour.or(measured_colour);
     if !pitched {
+        // Arnis-DK: a flat top under a tile or thatch covering takes the colour measured on
+        // it, or the plain flat roof: a block of shops at Nytorv, Slagelse, came out in
+        // terracotta over its grey roof.
+        let material =
+            material.filter(|_| !crate::danish_buildings::flat_under_a_pitched_covering(tags));
         return material
             .and_then(|m| get_roof_block_for_material(m, rng))
             .or_else(|| colour.map(|rgb| crate::block_palette::roof_block_for_color(rgb, rng)));
@@ -30763,6 +30768,46 @@ mod style_tests {
             roof(&[("roof:material", "metal")], None, 1),
             Some(POLISHED_ANDESITE | SMOOTH_STONE | LIGHT_GRAY_CONCRETE | IRON_BLOCK)
         ));
+    }
+
+    /// Arnis-DK: Nytorv 9A, Slagelse, is tile in the register and a grey flat top on the
+    /// photo.
+    #[test]
+    fn a_flat_top_under_a_tile_covering_is_not_tile() {
+        let tags = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let flat = |pairs: &[(&str, &str)], measured| {
+            tagged_roof_block(
+                &tags(pairs),
+                false,
+                None,
+                measured,
+                None,
+                &mut element_rng(1),
+            )
+        };
+        let nytorv = [("roof:material", "roof_tiles"), ("roof:shape", "flat")];
+        // Measured green, as gravel and moss read: the plain flat roof.
+        assert_eq!(flat(&nytorv, Some((96, 116, 106))), None);
+        assert_eq!(flat(&nytorv, None), None);
+        assert_eq!(
+            flat(&[("roof:material", "thatch"), ("roof:shape", "flat")], None),
+            None
+        );
+        // A grey measured on the top is the roof's colour.
+        let grey = flat(&nytorv, Some((128, 128, 132))).unwrap();
+        assert!(!TILE_FAMILIES.contains(&grey), "{}", grey.name());
+        // Felt on a flat top stands, and so does tile on a roof only the style made flat.
+        assert!(flat(
+            &[("roof:material", "tar_paper"), ("roof:shape", "flat")],
+            None
+        )
+        .is_some());
+        assert!(flat(&[("roof:material", "roof_tiles")], None).is_some());
     }
 
     #[test]

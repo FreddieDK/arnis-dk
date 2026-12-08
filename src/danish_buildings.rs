@@ -212,14 +212,25 @@ pub const CALM_MAX_FOOTPRINT_M2: f64 = 200.0;
 /// fibre cement and thatch. Felt is left out, as it covers flat roofs too.
 const PITCHED_ROOF_MATERIALS: [&str; 4] = ["roof_tiles", "concrete", "fibercement", "thatch"];
 
-/// Whether a building keeps a calm front: its material, windows, doors and roof, and none
-/// of the dressing a narrow front has no room for. A house cut out of a block always
-/// does; so does a small house the registers know, unless OSM marks it as a sight.
+/// Whether a roof is said to be flat and to be covered with something only ever laid on a
+/// pitch: clay tile or thatch. The register records the covering of the main roof, which
+/// a flat-topped block of shops does not have; the flat top, measured or mapped, is the
+/// one to believe, and the covering says nothing about it.
+pub fn flat_under_a_pitched_covering(tags: &HashMap<String, String>) -> bool {
+    tags.get("roof:shape").is_some_and(|s| s == "flat")
+        && tags
+            .get("roof:material")
+            .is_some_and(|m| matches!(m.as_str(), "roof_tiles" | "thatch"))
+}
+
 /// Whether a building comes from the Danish register (BBR or GeoDanmark).
 pub fn is_register_house(tags: &HashMap<String, String>) -> bool {
     tags.contains_key("arnis:bbr_id") || tags.contains_key("arnis:geodanmark_id")
 }
 
+/// Whether a building keeps a calm front: its material, windows, doors and roof, and none
+/// of the dressing a narrow front has no room for. A house cut out of a block always
+/// does; so does a small house the registers know, unless OSM marks it as a sight.
 pub fn calm_front(tags: &HashMap<String, String>, footprint_blocks: usize, scale: f64) -> bool {
     if tags.contains_key(BLOCK_HOUSE_TAG) {
         return true;

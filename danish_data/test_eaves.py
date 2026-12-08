@@ -83,6 +83,10 @@ class EaveTests(unittest.TestCase):
         self.assertEqual(eaves.tags(garage), {eaves.TAG: '2.6', 'roof:shape': 'flat'})
         # A measurement kept from before the low end was stored reads as it did.
         self.assertEqual(eaves.tags({'eave': 9.0, 'top': 6.4, 'middle': 4.7}, 'roof_tiles'), {})
+        # One or two storeys fit under so low an eave; four do not, and the corners stand.
+        for levels in (None, '1', '2'):
+            self.assertAlmostEqual(float(eaves.tags(measured, 'roof_tiles', levels)[eaves.TAG]), 3.0, delta=0.6)
+        self.assertEqual(eaves.tags(measured, 'roof_tiles', '4'), {})
 
     def test_a_building_of_two_heights_stands_at_the_height_most_of_it_has(self):
         # Shops of 3.5 m along the front, flats of 13 m over the back, under tar paper.

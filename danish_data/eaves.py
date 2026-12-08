@@ -60,6 +60,11 @@ LOW_OVER_EAVE_M = 0.6
 # Roofs of these are laid on a slope. Tar paper lies flat, and a block of flats with flat
 # roofs at three heights climbs as much as a saddle roof does.
 SLOPING_ROOFS = ('roof_tiles', 'thatch', 'slate', 'fibercement')
+# Eaves read under a sloping roof hold every storey the register counts but the top one, which
+# may lie in the roof, at no less than this each. A block of four storeys of shops at Nytorv,
+# Slagelse, that the register calls tiled has its flat roofs at two heights, and its eaves
+# were read at four metres.
+MIN_STOREY_M = 2.5
 # A building's corners standing in two groups this far apart are two heights in one outline.
 SPLIT_GAP_M = 3.0
 # Each height takes at least this share of the roof, or it is a chimney, a dormer, a lift
@@ -168,13 +173,24 @@ def measure(geodanmark_rows, heights, towers=()):
     return measured
 
 
-def own_eave(measure_of, roof_material=None):
+def holds_storeys(eave, levels):
+    """Whether walls `eave` metres tall hold the storeys the register counts (`levels`, its
+    text), all but the top one, which may lie in the roof. Without a count, they do."""
+    try:
+        count = float(levels)
+    except (TypeError, ValueError):
+        return True
+    return eave >= (count - 1) * MIN_STOREY_M
+
+
+def own_eave(measure_of, roof_material=None, levels=None):
     """The eaves of a measured building: its corners', unless the roof says they are not its own.
 
     - A sloping roof, of a material laid on a slope, with its corners above half of it: the
       corners are a taller neighbour's. The eaves lie just under the roof's low end. In
       Slagelse a low house of 1887 with a tall tiled roof was built as a flat box of seven
-      metres.
+      metres. Not where so low an eave cannot hold the storeys the register counts
+      (`levels`): that roof is flat roofs at two heights, and the register's covering wrong.
     - A flat roof a metre and more under its corners: a garage or a shed against a taller
       house. The roof itself is the height.
     """
@@ -184,16 +200,18 @@ def own_eave(measure_of, roof_material=None):
         return eave
     if upper - low >= SLOPED_M:
         under = round(low - LOW_OVER_EAVE_M, 1)
-        if eave > middle and roof_material in SLOPING_ROOFS and under >= MIN_EAVE_M:
+        if (eave > middle and roof_material in SLOPING_ROOFS and under >= MIN_EAVE_M
+                and holds_storeys(under, levels)):
             return under
     elif top < eave - MISSING_M and middle >= MIN_EAVE_M:
         return middle
     return eave
 
 
-def tags(measure_of, roof_material=None):
+def tags(measure_of, roof_material=None, levels=None):
     """The tags of a measured building; {} where the measurement says nothing."""
-    eave, top, middle = own_eave(measure_of, roof_material), measure_of['top'], measure_of['middle']
+    eave = own_eave(measure_of, roof_material, levels)
+    top, middle = measure_of['top'], measure_of['middle']
     if not MIN_EAVE_M <= eave <= MAX_EAVE_M or top < eave - MISSING_M:
         return {}
     rise = top - eave
@@ -213,7 +231,7 @@ def apply(supplement, measured):
         measure_of = measured.get(own.get('arnis:geodanmark_id'))
         if measure_of is None or 'building' not in own:
             continue
-        new = tags(measure_of, own.get('roof:material'))
+        new = tags(measure_of, own.get('roof:material'), own.get('building:levels'))
         # A mapped height or roof stays as it is mapped.
         if not new or any(key in own for key in ('height', 'roof:height', 'roof:shape')):
             continue
