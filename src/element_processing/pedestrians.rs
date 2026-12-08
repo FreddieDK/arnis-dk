@@ -135,7 +135,11 @@ fn furniture(n: &ProcessedNode) -> Option<Item> {
         (.., Some("poster_box")) => (0.5, 0.0, 0.5),
         (.., Some("flag")) => (0.3, 0.0, 0.0),
         _ if get("natural") == Some("tree") => (0.5, 0.0, 0.0),
-        _ if get("barrier") == Some("bollard") => (0.3, 0.0, 0.0),
+        _ if get("barrier") == Some("bollard")
+            && !crate::element_processing::barriers::sunk_bollard(&n.tags) =>
+        {
+            (0.3, 0.0, 0.0)
+        }
         _ if get("power") == Some("pole") => (0.4, 0.0, 0.0),
         _ if get("emergency") == Some("fire_hydrant")
             && !matches!(

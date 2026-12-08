@@ -42,6 +42,56 @@ pub fn drop_furniture_in_water(editor: &mut WorldEditor) {
     }
 }
 
+/// Arnis-DK: how far a bench out in the street is moved to find the pavement.
+const BENCH_REACH: i32 = 4;
+
+/// Arnis-DK: for a bench centred on `pt` and lying along x (`along_x`) or z, the nearest
+/// centre, and the way it then lies, where its three cells stand a block clear of the
+/// carriageway, off every building and out of the water; None where the bench stands clear
+/// of the carriageway already, or no place lies within reach. The gutter, a block beside
+/// the carriageway, is the street too: the bench on Smedegade, Slagelse, stood in it. The
+/// pavement is not asked for: it is laid with the ground, after the benches. A bench turns
+/// only where it does not fit as it lies, as on Smedegade, whose pavement runs at a slant.
+fn onto_the_pavement(editor: &WorldEditor, pt: XZPoint, along_x: bool) -> Option<(XZPoint, bool)> {
+    let cells = |x: i32, z: i32, along_x: bool| {
+        let (dx, dz) = if along_x { (1, 0) } else { (0, 1) };
+        [(x - dx, z - dz), (x, z), (x + dx, z + dz)]
+    };
+    let by_the_lanes = |x: i32, z: i32| {
+        [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .any(|&(ox, oz)| editor.on_carriageway(x + ox, z + oz))
+    };
+    if !cells(pt.x, pt.z, along_x)
+        .iter()
+        .any(|&(x, z)| by_the_lanes(x, z))
+    {
+        return None;
+    }
+    // Its own way first, the turned one only where no place fits it.
+    for way in [along_x, !along_x] {
+        let mut best: Option<(i32, XZPoint)> = None;
+        for ox in -BENCH_REACH..=BENCH_REACH {
+            for oz in -BENCH_REACH..=BENCH_REACH {
+                let (x, z) = (pt.x + ox, pt.z + oz);
+                let clear = cells(x, z, way).iter().all(|&(cx, cz)| {
+                    !by_the_lanes(cx, cz)
+                        && !editor.on_wall_footprint(cx, cz)
+                        && !editor.is_mapped_water(cx, cz)
+                });
+                let d = ox * ox + oz * oz;
+                if clear && best.is_none_or(|(b, _)| d < b) {
+                    best = Some((d, XZPoint::new(x, z)));
+                }
+            }
+        }
+        if let Some((_, p)) = best {
+            return Some((p, way));
+        }
+    }
+    None
+}
+
 pub fn generate_amenities(
     editor: &mut WorldEditor,
     element: &ProcessedElement,
@@ -201,6 +251,13 @@ pub fn generate_amenities(
                         dz >= dx
                     } else {
                         rng.random_bool(0.5)
+                    };
+                    // Arnis-DK: a bench drawn a metre or two out in the street stands on the
+                    // pavement beside it, as one on Smedegade, Slagelse, does.
+                    let (pt, use_east_west) = if deck.is_none() {
+                        onto_the_pavement(editor, pt, use_east_west).unwrap_or((pt, use_east_west))
+                    } else {
+                        (pt, use_east_west)
                     };
 
                     // facing_a and facing_b must face AWAY from the center (pt.x, pt.z)
@@ -987,6 +1044,97 @@ mod tests {
         assert_eq!(at(15), None);
         assert_eq!(at(25), Some(OAK_SLAB_TOP));
         assert_eq!(at(30), Some(CAULDRON));
+    }
+
+    /// Arnis-DK: Smedegade, Slagelse, had a bench a metre out in the street.
+    #[test]
+    fn a_bench_drawn_in_the_street_stands_on_the_pavement() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let mut editor = test_editor(&xzbbox);
+        // A street along x: carriageway z 18..=22, pavements z 15..=17 and 23..=25.
+        let mut road = RoadMaskBitmap::new(&xzbbox);
+        let mut carriageway = crate::floodfill_cache::CoordinateBitmap::new(&xzbbox);
+        for x in 0..40 {
+            for z in 15..=25 {
+                road.set(x, z);
+                if (18..=22).contains(&z) {
+                    carriageway.set(x, z);
+                }
+            }
+        }
+        editor.set_carriageway(std::sync::Arc::new(carriageway));
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"]);
+        for (id, x, z) in [(1, 10, 20), (2, 30, 16)] {
+            let node = ProcessedElement::Node(ProcessedNode {
+                id,
+                tags: tag_map(&[("amenity", "bench")]),
+                x,
+                z,
+            });
+            let decks = BridgeSurfaceMap::empty();
+            generate_amenities(
+                &mut editor,
+                &node,
+                &args,
+                &FloodFillCache::new(),
+                &road,
+                &decks,
+            );
+        }
+        let at = |x: i32, z: i32| editor.get_block_absolute(x, 1, z);
+        assert_eq!(at(10, 20), None, "the street stays clear");
+        assert_eq!(
+            at(10, 16),
+            Some(OAK_SLAB_TOP),
+            "on the pavement, a block clear of the gutter"
+        );
+        // One on the pavement stays where it is drawn.
+        assert_eq!(at(30, 16), Some(OAK_SLAB_TOP));
+    }
+
+    /// Arnis-DK: on a pavement too narrow for a bench lying across it, it turns along it.
+    #[test]
+    fn a_bench_turns_to_fit_a_narrow_pavement() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let mut editor = test_editor(&xzbbox);
+        let mut road = RoadMaskBitmap::new(&xzbbox);
+        let mut carriageway = crate::floodfill_cache::CoordinateBitmap::new(&xzbbox);
+        for x in 0..40 {
+            for z in 18..=22 {
+                road.set(x, z);
+                carriageway.set(x, z);
+            }
+        }
+        // A passage two blocks wide between houses off the street's north side.
+        let mut walls = crate::floodfill_cache::CoordinateBitmap::new(&xzbbox);
+        for x in (18..=27).chain(30..=39) {
+            for z in 8..=17 {
+                walls.set(x, z);
+            }
+        }
+        editor.set_carriageway(std::sync::Arc::new(carriageway));
+        editor.set_wall_footprints(std::sync::Arc::new(walls));
+        let node = ProcessedElement::Node(ProcessedNode {
+            id: 3,
+            tags: tag_map(&[("amenity", "bench")]),
+            x: 28,
+            z: 19,
+        });
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"]);
+        let decks = BridgeSurfaceMap::empty();
+        generate_amenities(
+            &mut editor,
+            &node,
+            &args,
+            &FloodFillCache::new(),
+            &road,
+            &decks,
+        );
+        assert_eq!(editor.get_block_absolute(28, 1, 15), Some(OAK_SLAB_TOP));
+        assert!(editor
+            .get_block_absolute(28, 1, 14)
+            .is_some_and(|b| b == OAK_STAIRS));
+        assert_eq!(editor.get_block_absolute(28, 1, 19), None);
     }
 
     #[test]

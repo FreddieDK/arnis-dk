@@ -1093,6 +1093,11 @@ fn deck_cells(editor: &WorldEditor, surface: &BridgeSurfaceMap, cells: &[(i32, i
     on_deck
 }
 
+/// Arnis-DK: whether a bollard is one that lies flush with the road while it is down.
+pub fn sunk_bollard(tags: &std::collections::HashMap<String, String>) -> bool {
+    tags.get("bollard").is_some_and(|b| b == "rising")
+}
+
 pub fn generate_barrier_nodes(
     editor: &mut WorldEditor<'_>,
     node: &ProcessedNode,
@@ -1108,6 +1113,9 @@ pub fn generate_barrier_nodes(
         None => editor.set_block(block, node.x, dy, node.z, None, None),
     };
     match node.tags.get("barrier").map(|s| s.as_str()) {
+        // Arnis-DK: a rising bollard lies sunk in the road until it is raised: a post
+        // standing in the middle of Smedegade, Slagelse, was one.
+        Some("bollard") if sunk_bollard(&node.tags) => {}
         Some("bollard") => {
             place(editor, COBBLESTONE_WALL, 1);
         }

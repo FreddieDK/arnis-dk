@@ -10860,6 +10860,81 @@ fn generate_special_doors(
     }
 }
 
+/// Arnis-DK: the largest floor, in cells inside the walls, of a public toilet built as a
+/// kiosk: an outline of six by six.
+const KIOSK_MAX_CELLS: usize = 16;
+
+/// Arnis-DK: how far a kiosk looks for the street its door faces.
+const KIOSK_STREET_REACH: i32 = 12;
+
+/// Arnis-DK: whether a building is a public toilet small enough to be a kiosk on a pavement.
+/// Plain Arnis built the one on Smedegade, Slagelse, as a shut box of red terracotta: its
+/// round outline has no wall four blocks long, which a door asks for.
+fn is_public_toilet_kiosk(tags: &HashMap<String, String>, footprint_cells: usize) -> bool {
+    tags.get("amenity").is_some_and(|a| a == "toilets") && footprint_cells <= KIOSK_MAX_CELLS
+}
+
+/// Arnis-DK: a kiosk's door, in the middle of a side, on the side nearest the carriageway.
+/// None where no side has a cell inside behind it and open ground before it.
+fn kiosk_door(
+    editor: &WorldEditor,
+    footprint: &[(i32, i32)],
+    wall_outline: &[(i32, i32)],
+    building_passages: &CoordinateBitmap,
+) -> Option<EntrancePlan> {
+    let inside: FnvHashSet<(i32, i32)> = footprint.iter().copied().collect();
+    let wall: FnvHashSet<(i32, i32)> = wall_outline.iter().copied().collect();
+    let street = |(x, z): (i32, i32)| {
+        let r = KIOSK_STREET_REACH;
+        let mut best = i32::MAX;
+        if let Some(carriageway) = editor.carriageway() {
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    if carriageway.contains(x + dx, z + dz) {
+                        best = best.min(dx * dx + dz * dz);
+                    }
+                }
+            }
+        }
+        best
+    };
+    let mut doors: Vec<(i32, (i32, i32), (i32, i32))> = Vec::new();
+    for &(x, z) in wall_outline {
+        if building_passages.contains(x, z) {
+            continue;
+        }
+        for normal in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let out = (x + normal.0, z + normal.1);
+            let back = (x - normal.0, z - normal.1);
+            let tangent = (normal.1.abs(), normal.0.abs());
+            let beside = [
+                (x + tangent.0, z + tangent.1),
+                (x - tangent.0, z - tangent.1),
+            ];
+            if inside.contains(&back)
+                && !wall.contains(&back)
+                && !inside.contains(&out)
+                && !wall.contains(&out)
+                && beside.iter().all(|c| wall.contains(c))
+            {
+                doors.push((street(out), (x, z), normal));
+            }
+        }
+    }
+    doors.sort_unstable();
+    let (_, (x, z), normal) = *doors.first()?;
+    Some(EntrancePlan {
+        x,
+        z,
+        normal,
+        tangent: (normal.1.abs(), normal.0.abs()),
+        double: false,
+        style: DoorStyle::DarkOak,
+        canopy: false,
+        lantern: false,
+    })
+}
+
 /// Arnis-DK: a garage's or a shed's door as an entrance plan, so that it is rendered facing
 /// out of its wall. `generate_special_doors` sets the door without a direction, which
 /// faces it north whatever wall it stands in.
@@ -12890,6 +12965,10 @@ impl RidgeFrame {
 
 /// Ridge of a two-slope roof: across a mapped `roof:direction` (the way the
 /// slope faces), else per `roof:orientation`, else along the longer side.
+/// Arnis-DK: an outline at least this many times as long as it is wide is a strip, whose
+/// ridge runs along it. A deep town house is seldom three times as deep as its front.
+const STRIP_ASPECT: f64 = 3.0;
+
 fn ridge_frame(
     nodes: &[ProcessedNode],
     width: i32,
@@ -12904,6 +12983,11 @@ fn ridge_frame(
         None => (width as f64, length as f64),
     };
     let u_is_longer = u_len >= v_len;
+    // Arnis-DK: a house far longer than it is wide keeps its ridge along its length whatever
+    // the street prefers. Turned across a strip of 5 by 21 blocks by Nytorv, Slagelse, the
+    // ridge made both long walls gables, eight blocks tall in steps.
+    let strip = u_len.max(v_len) + 1.0 >= STRIP_ASPECT * (u_len.min(v_len) + 1.0);
+    let preferred_ridge_along_x = preferred_ridge_along_x.filter(|_| !strip);
     let (ux, uz) = tent.map_or((1.0, 0.0), |t| t.u_axis());
     let (vx, vz) = tent.map_or((0.0, 1.0), |t| t.v_axis());
     let along_x = if let Some(deg) = roof_direction.and_then(parse_roof_direction_degrees) {
@@ -16956,6 +17040,15 @@ pub fn generate_buildings(
     let mut has_windows = style.has_windows && !is_thin_ring && !curtain_glass;
     let mut has_garage_door = style.has_garage_door && !is_thin_ring;
     let mut has_single_door = style.has_single_door && !is_thin_ring;
+    // Arnis-DK: a small public toilet on a pavement is a grey kiosk with a door to the street.
+    // Its walls take most of it, so it counts as a thin ring, which gets no door.
+    let kiosk = is_public_toilet_kiosk(&element.tags, cached_footprint_size);
+    if kiosk {
+        has_single_door = true;
+        if !wall_tags_mapped(&element.tags) {
+            wall_block = LIGHT_GRAY_CONCRETE;
+        }
+    }
     let mut effective_building_height = building_height;
     match condition {
         BuildingCondition::Construction => {
@@ -18107,7 +18200,19 @@ pub fn generate_buildings(
     // Arnis-DK: garage and shed doors join the entrance plans, so that both leaves get a
     // direction and the final gap repair sees them.
     if entrance_plans.is_empty() {
-        if let Some(plan) = plan_special_door(element, &config, &wall_outline, effective_passages) {
+        let door = if kiosk {
+            kiosk_door(
+                editor,
+                &cached_floor_area,
+                &wall_outline,
+                effective_passages,
+            )
+        } else {
+            None
+        };
+        if let Some(plan) =
+            door.or_else(|| plan_special_door(element, &config, &wall_outline, effective_passages))
+        {
             for t in 0..=i32::from(plan.double) {
                 let (x, z) = (plan.x + plan.tangent.0 * t, plan.z + plan.tangent.1 * t);
                 facade.mark_door_column(x, z);
@@ -23691,7 +23796,19 @@ fn roof_peak_cap(
     // Arnis' own pitch (`danish_buildings::low_house`); its roof:height is the measurement's.
     let low_house = crate::danish_buildings::low_house(tags);
     if let Some(rows) = crate::danish_buildings::measured_roof_rows(tags).filter(|_| !low_house) {
-        return Some(multiply_scale(rows, scale_factor).max(1));
+        // Arnis-DK: no steeper than a roof rising as far as it spans, about 63 degrees. A
+        // narrow house beside a taller one was measured to the neighbour's top.
+        let span = match roof_type {
+            RoofType::Gabled
+            | RoofType::Gambrel
+            | RoofType::HalfHipped
+            | RoofType::DutchGabled
+            | RoofType::Mansard => Some(ridge.span_cells(config.width(), config.length())),
+            RoofType::Hipped => Some((config.width().min(config.length()) + 1) as f64),
+            _ => None,
+        };
+        let rows = multiply_scale(rows, scale_factor).max(1);
+        return Some(span.map_or(rows, |s| rows.min((s.round() as i32).max(1))));
     }
     if let Some(m) = tags
         .get("roof:height")
@@ -29194,6 +29311,32 @@ mod style_tests {
         );
     }
 
+    /// Arnis-DK: a strip of 5 by 21 blocks by Nytorv, Slagelse, beside a taller block, was
+    /// measured with a roof of 9.6 m and turned its ridge across itself toward the street.
+    #[test]
+    fn a_narrow_strip_keeps_its_ridge_along_it_and_a_roof_it_can_carry() {
+        let rect = |w: i32, l: i32| -> Vec<ProcessedNode> {
+            [(0, 0), (w - 1, 0), (w - 1, l - 1), (0, l - 1), (0, 0)]
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, z))| ProcessedNode {
+                    id: i as u64,
+                    tags: HashMap::new(),
+                    x,
+                    z,
+                })
+                .collect()
+        };
+        // The street to the south asks for a ridge along x.
+        assert!(!ridge_frame(&rect(5, 21), 4, 20, None, None, Some(true)).along_x);
+        // A deep town house keeps its ridge along the street.
+        assert!(ridge_frame(&rect(7, 16), 6, 15, None, None, Some(true)).along_x);
+        // Measured 9.6 m over 10.5 m walls: eight rows, but no more than the five it spans.
+        let strip = [("arnis:eave", "10.5"), ("roof:height", "9.6")];
+        assert_eq!(cap(&strip, RoofType::Gabled, 5, 21, None), Some(5));
+        assert_eq!(cap(&strip, RoofType::Gabled, 16, 30, None), Some(8));
+    }
+
     // roof:angle is a stated pitch, previously read by nothing at all.
     #[test]
     fn roof_angle_drives_the_ridge_rise() {
@@ -32591,6 +32734,40 @@ mod facade_integration_tests {
             || (21..=31).any(|z| door_on(&editor, 21, z) || door_on(&editor, 39, z));
         assert!(street_wall, "door should be on the street-facing wall");
         assert!(!other_walls, "no doors on the other walls");
+    }
+
+    /// Arnis-DK: the public toilet on Smedegade, Slagelse, was a shut red box.
+    #[test]
+    fn a_toilet_kiosk_is_grey_with_its_door_to_the_street() {
+        let xz = XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap();
+        let road = bitmap_with_rect(&xz, 0, 12, 59, 14);
+        let footprints = CoordinateBitmap::new(&xz);
+        let way = rect_way(
+            43,
+            20,
+            20,
+            22,
+            22,
+            &[("building", "yes"), ("amenity", "toilets")],
+        );
+        let mut editor = test_editor(&xz);
+        editor.set_carriageway(std::sync::Arc::new(bitmap_with_rect(&xz, 0, 12, 59, 14)));
+        run_building(&mut editor, &way, &road, &footprints);
+        let door_on =
+            |e: &WorldEditor, x: i32, z: i32| e.check_for_block(x, 1, z, Some(DOOR_BLOCKS));
+        assert!(
+            door_on(&editor, 21, 20),
+            "the door faces the street to the north"
+        );
+        assert!(
+            !door_on(&editor, 21, 22) && !door_on(&editor, 20, 21) && !door_on(&editor, 22, 21)
+        );
+        assert!(editor.check_for_block(20, 2, 20, Some(&[LIGHT_GRAY_CONCRETE])));
+        // A larger building with toilets in it is no kiosk.
+        assert!(!is_public_toilet_kiosk(
+            &[("amenity".to_string(), "toilets".to_string())].into(),
+            40
+        ));
     }
 
     // A street wall too narrow for a door hands it to the longest free wall.
