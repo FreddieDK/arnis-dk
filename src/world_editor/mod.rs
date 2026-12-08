@@ -114,6 +114,10 @@ fn is_disk_full_error(err: &dyn std::error::Error) -> bool {
     false
 }
 
+/// Arnis-DK: sign frames left out of the run so far (`drop_frames_that_cannot_hang`), over
+/// the regions written as it went and those written at the end.
+static FRAMES_LEFT_OUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Ground cover a sign may hang in front of. Matched exactly: `grass_block`, `snow_block`
 /// and `flower_pot` are solid despite reading like plants.
 fn is_passable_cover(name: &str) -> bool {
@@ -1779,6 +1783,183 @@ impl<'a> WorldEditor<'a> {
         self.cell_is_open(x, abs_y, z) && !self.cell_has_frame(x, abs_y, z)
     }
 
+    /// Arnis-DK: leaves out the sign frames that cannot hang where they were put, in one
+    /// region as it is written (`only`) or in every region still in memory. A frame hangs
+    /// on the block behind it and needs its own cell clear. Signs are hung while the
+    /// world is still being built, and some lose their wall to a doorway or a shop window
+    /// cut later, or get a block in their cell; a decal asked for without a host never had
+    /// one, and a few are hung on a lantern or another small thing the game lets nothing
+    /// hang on. In the game such a frame falls off as the world loads and lies in the
+    /// street as an item. In the square kilometre of central Aarhus 115 of 3,647 frames
+    /// are left out, the other tiles of their signs among them: a sign of several tiles
+    /// goes whole, since half a name is no sign. A frame whose wall lies in a region
+    /// already written, or outside the world, is not judged. Returns how many frames were
+    /// left out, and counts them for `save` to report.
+    pub(crate) fn drop_frames_that_cannot_hang(&mut self, only: Option<(i32, i32)>) -> usize {
+        /// Tiles of one sign have map ids this close.
+        const PANEL_IDS: i32 = 4;
+        struct Hung {
+            region: (i32, i32),
+            chunk: (i32, i32),
+            index: usize,
+            cell: (i32, i32, i32),
+            facing: i8,
+            map: Option<i32>,
+        }
+        let mut frames: Vec<Hung> = Vec::new();
+        for (&region, held) in &self.world.regions {
+            if only.is_some_and(|one| one != region) {
+                continue;
+            }
+            for (chunk, held) in held.chunks.iter() {
+                let Some(Value::List(entities)) = held.other.get("entities") else {
+                    continue;
+                };
+                for (index, entity) in entities.iter().enumerate() {
+                    let Value::Compound(e) = entity else { continue };
+                    let is_frame = matches!(e.get("id"), Some(Value::String(id))
+                        if id == "minecraft:item_frame" || id == "minecraft:glow_item_frame");
+                    let int = |k: &str| match e.get(k) {
+                        Some(Value::Int(v)) => Some(*v),
+                        _ => None,
+                    };
+                    let (true, Some(x), Some(y), Some(z), Some(Value::Byte(facing))) = (
+                        is_frame,
+                        int("TileX"),
+                        int("TileY"),
+                        int("TileZ"),
+                        e.get("Facing"),
+                    ) else {
+                        continue;
+                    };
+                    let map = match e.get("Item") {
+                        Some(Value::Compound(item)) => match item.get("components") {
+                            Some(Value::Compound(c)) => match c.get("minecraft:map_id") {
+                                Some(Value::Int(v)) => Some(*v),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    frames.push(Hung {
+                        region,
+                        chunk,
+                        index,
+                        cell: (x, y, z),
+                        facing: *facing,
+                        map,
+                    });
+                }
+            }
+        }
+        if frames.is_empty() {
+            return 0;
+        }
+        // The block a frame hangs on: the one `decal_frame_cell` stepped out from.
+        let host = |(x, y, z): (i32, i32, i32), facing: i8| match facing {
+            0 => (x, y + 1, z),
+            1 => (x, y - 1, z),
+            3 => (x, y, z - 1),
+            4 => (x + 1, y, z),
+            5 => (x - 1, y, z),
+            _ => (x, y, z + 1),
+        };
+        // The game hangs a frame on a block a metre tall or about three quarters of one
+        // across: a wall, glass, a door, a slab or a trapdoor, not these.
+        let too_small = |name: &str| {
+            [
+                "lantern",
+                "torch",
+                "carpet",
+                "_sign",
+                "banner",
+                "button",
+                "lever",
+                "pressure_plate",
+                "rail",
+                "flower_pot",
+                "potted_",
+                "candle",
+                "_head",
+                "skull",
+                "redstone_wire",
+                "vine",
+                "cobweb",
+                "sapling",
+                "water",
+                "lava",
+            ]
+            .iter()
+            .any(|part| name.contains(part))
+        };
+        let mut gone: Vec<bool> = frames
+            .iter()
+            .map(|f| {
+                let (hx, hy, hz) = host(f.cell, f.facing);
+                let known =
+                    self.xzbbox.contains(&XZPoint::new(hx, hz)) && !self.is_region_flushed(hx, hz);
+                let holds = !self.cell_is_open(hx, hy, hz)
+                    && !self
+                        .world
+                        .get_block(hx, hy, hz)
+                        .is_some_and(|b| too_small(b.name()));
+                !self.cell_is_open(f.cell.0, f.cell.1, f.cell.2) || (known && !holds)
+            })
+            .collect();
+        // The other tiles of a sign that lost one: its neighbours in the sign's plane.
+        let at: HashMap<((i32, i32, i32), i8), usize> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| ((f.cell, f.facing), i))
+            .collect();
+        let mut pending: Vec<usize> = (0..frames.len()).filter(|&i| gone[i]).collect();
+        while let Some(i) = pending.pop() {
+            let (Some(map), (x, y, z), facing) = (frames[i].map, frames[i].cell, frames[i].facing)
+            else {
+                continue;
+            };
+            let beside = match facing {
+                0 | 1 => [(x + 1, y, z), (x - 1, y, z), (x, y, z + 1), (x, y, z - 1)],
+                2 | 3 => [(x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z)],
+                _ => [(x, y, z + 1), (x, y, z - 1), (x, y + 1, z), (x, y - 1, z)],
+            };
+            for cell in beside {
+                if let Some(&j) = at.get(&(cell, facing)) {
+                    let same_sign = frames[j].map.is_some_and(|m| (m - map).abs() <= PANEL_IDS);
+                    if !gone[j] && same_sign {
+                        gone[j] = true;
+                        pending.push(j);
+                    }
+                }
+            }
+        }
+        // Out they go, from the back of each chunk's list so the places hold.
+        let mut out: Vec<&Hung> = frames
+            .iter()
+            .zip(&gone)
+            .filter(|(_, g)| **g)
+            .map(|(f, _)| f)
+            .collect();
+        out.sort_by_key(|f| (f.region, f.chunk, std::cmp::Reverse(f.index)));
+        for f in &out {
+            let Some(chunk) = self
+                .world
+                .regions
+                .get_mut(&f.region)
+                .and_then(|region| region.chunks.get_mut(f.chunk.0, f.chunk.1))
+            else {
+                continue;
+            };
+            if let Some(Value::List(entities)) = chunk.other.get_mut("entities") {
+                entities.remove(f.index);
+            }
+            self.frame_cells.remove(&f.cell);
+        }
+        FRAMES_LEFT_OUT.fetch_add(out.len(), std::sync::atomic::Ordering::Relaxed);
+        out.len()
+    }
+
     /// Whether Java entities (item frame decals, facade panels) are written.
     #[inline]
     pub fn map_decals_enabled(&self) -> bool {
@@ -2194,6 +2375,8 @@ impl<'a> WorldEditor<'a> {
         }
         if self.world.regions.contains_key(&(rx, rz)) {
             self.probe_region(rx, rz);
+            // Arnis-DK: a region is written whole, without the signs that cannot hang.
+            self.drop_frames_that_cannot_hang(Some((rx, rz)));
         }
         let Some(region) = self.world.regions.remove(&(rx, rz)) else {
             return Ok(false);
@@ -3766,6 +3949,12 @@ impl<'a> WorldEditor<'a> {
         );
 
         self.probe_resident();
+        // Arnis-DK: signs that cannot hang would fall off as the world loads.
+        self.drop_frames_that_cannot_hang(None);
+        let left_out = FRAMES_LEFT_OUT.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if left_out > 0 {
+            println!("Signs: {left_out} frames with no wall to hang on were left out");
+        }
         // Compact sections before saving: collapses uniform mixed sections back to
         // Uniform and repacks any overflowed direct sections that fit a palette again.
         self.world.compact_sections();
@@ -4463,6 +4652,64 @@ mod eviction_guard_tests {
         assert!(
             editor.world.regions.contains_key(&(1, 1)),
             "writes to a resident region still land"
+        );
+    }
+
+    #[test]
+    fn frames_that_cannot_hang_are_left_out_before_the_world_is_written() {
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 1023, 1023).unwrap();
+        let llbbox = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
+        let mut editor = WorldEditor::new(std::env::temp_dir(), &xzbbox, llbbox);
+        // A frame on the south face of a wall at z = 10: its cell is at z = 11.
+        let mut hang = |editor: &mut WorldEditor, x: i32, y: i32, z: i32, facing: i8, map: i32| {
+            let extra = HashMap::from([
+                ("Facing".to_string(), Value::Byte(facing)),
+                ("TileX".to_string(), Value::Int(x)),
+                ("TileY".to_string(), Value::Int(y)),
+                ("TileZ".to_string(), Value::Int(z)),
+                (
+                    "Item".to_string(),
+                    Value::Compound(HashMap::from([(
+                        "components".to_string(),
+                        Value::Compound(HashMap::from([(
+                            "minecraft:map_id".to_string(),
+                            Value::Int(map),
+                        )])),
+                    )])),
+                ),
+            ]);
+            editor.add_entity("minecraft:item_frame", x, 0, z, Some(extra));
+        };
+        for x in 20..=24 {
+            editor.set_block_absolute(SMOOTH_STONE, x, 5, 10, None, None);
+        }
+        hang(&mut editor, 20, 5, 11, 3, 100); // on the wall
+        hang(&mut editor, 30, 5, 11, 3, 200); // no wall behind it: a doorway was cut
+        hang(&mut editor, 22, 5, 11, 3, 300); // a sign of two tiles, the second past the
+        hang(&mut editor, 23, 5, 11, 3, 301); // wall's end once a block lands in its cell
+        editor.set_block_absolute(SMOOTH_STONE, 23, 5, 11, None, None);
+        hang(&mut editor, 24, 5, 11, 3, 400); // a neighbour that is another sign
+                                              // On the ground: a road marking on its road, and one over a hole.
+        editor.set_block_absolute(SMOOTH_STONE, 40, 4, 40, None, None);
+        hang(&mut editor, 40, 5, 40, 1, 500);
+        hang(&mut editor, 44, 5, 40, 1, 600);
+        // On a street lamp's lantern, which holds nothing; on glass, which does.
+        editor.set_block_absolute(LANTERN, 50, 5, 10, None, None);
+        hang(&mut editor, 50, 5, 11, 3, 800);
+        editor.set_block_absolute(GLASS, 54, 5, 10, None, None);
+        hang(&mut editor, 54, 5, 11, 3, 900);
+        // Its wall lies in a region already written: not judged.
+        hang(&mut editor, 600, 5, 512, 3, 700);
+        editor.flushed_regions.insert((1, 0));
+
+        assert_eq!(editor.drop_frames_that_cannot_hang(None), 5);
+        let mut left: Vec<i32> = editor.item_frames().iter().map(|f| f.map_id).collect();
+        left.sort_unstable();
+        assert_eq!(left, [100, 400, 500, 700, 900]);
+        assert_eq!(
+            editor.drop_frames_that_cannot_hang(None),
+            0,
+            "nothing left to drop"
         );
     }
 
