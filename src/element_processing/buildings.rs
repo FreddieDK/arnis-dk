@@ -18593,6 +18593,12 @@ pub fn generate_buildings(
             party_edge,
             outline_turned,
         );
+        // Arnis-DK: the eave that follows a stepped wall leaves a tooth at every step.
+        trim_loose_roof_pieces(
+            editor,
+            &pitched_area,
+            config.start_y_offset + config.building_height + config.abs_terrain_offset + 1,
+        );
 
         // Tower ring above the podium roof; full height so top-floor
         // treatment stays at the actual top.
@@ -18672,6 +18678,96 @@ pub fn generate_buildings(
     report_wall_segments(editor, element, &config, effective_passages, &wall_segments);
 
     facade_anchor(element, &facade, &config, &entrance_plans)
+}
+
+/// How far out of a building's floor the roof's edge reaches, at most.
+const ROOF_EDGE_REACH: i32 = 2;
+/// How high over the walls a roof's edge is looked over for loose pieces.
+const ROOF_EDGE_RISE: i32 = 40;
+
+/// Arnis-DK: takes away the stairs and slabs of a roof's edge that hang on nothing: air
+/// under them, and nothing beside them that stands on something. The eave runs a block out
+/// of the walls, and on a wall drawn in steps it runs out of every step: at each one a slab
+/// or a stair was left hanging past the corner, held only by the next piece of eave. A
+/// piece of eave or verge has the roof behind it, standing on the wall, so it stays; a sill
+/// lies under the eaves and is not looked at. In the middle of Slagelse 714 pieces hung
+/// loose; this takes the teeth among them.
+fn trim_loose_roof_pieces(editor: &mut WorldEditor, floor: &[(i32, i32)], eave_y: i32) {
+    if floor.is_empty() {
+        return;
+    }
+    let cells: FnvHashSet<(i32, i32)> = floor.iter().copied().collect();
+    let near = |x: i32, z: i32| {
+        (-ROOF_EDGE_REACH..=ROOF_EDGE_REACH).any(|dx| {
+            (-ROOF_EDGE_REACH..=ROOF_EDGE_REACH).any(|dz| cells.contains(&(x + dx, z + dz)))
+        })
+    };
+    // The edge: cells within reach of the floor that are not deep inside it.
+    let (x0, x1) = (
+        floor.iter().map(|c| c.0).min().unwrap() - ROOF_EDGE_REACH,
+        floor.iter().map(|c| c.0).max().unwrap() + ROOF_EDGE_REACH,
+    );
+    let (z0, z1) = (
+        floor.iter().map(|c| c.1).min().unwrap() - ROOF_EDGE_REACH,
+        floor.iter().map(|c| c.1).max().unwrap() + ROOF_EDGE_REACH,
+    );
+    let edge: Vec<(i32, i32)> = (x0..=x1)
+        .flat_map(|x| (z0..=z1).map(move |z| (x, z)))
+        .filter(|&(x, z)| {
+            near(x, z)
+                && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                    .iter()
+                    .any(|&(dx, dz)| !cells.contains(&(x + dx, z + dz)))
+        })
+        .collect();
+    let solid = |b: Option<Block>| {
+        b.is_some_and(|b| {
+            let name = b.name();
+            b != AIR
+                && ![
+                    "leaves",
+                    "sign",
+                    "lantern",
+                    "torch",
+                    "carpet",
+                    "_trapdoor",
+                    "banner",
+                    "rod",
+                ]
+                .iter()
+                .any(|part| name.contains(part))
+        })
+    };
+    for _ in 0..3 {
+        let mut loose = Vec::new();
+        for &(x, z) in &edge {
+            for y in eave_y..eave_y + ROOF_EDGE_RISE {
+                let Some(block) = editor.get_block_absolute(x, y, z) else {
+                    continue;
+                };
+                let name = block.name();
+                if !(name.ends_with("_stairs") || name.ends_with("_slab")) {
+                    continue;
+                }
+                if solid(editor.get_block_absolute(x, y - 1, z)) {
+                    continue;
+                }
+                let held = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dz)| {
+                    solid(editor.get_block_absolute(x + dx, y, z + dz))
+                        && solid(editor.get_block_absolute(x + dx, y - 1, z + dz))
+                });
+                if !held {
+                    loose.push((x, y, z));
+                }
+            }
+        }
+        if loose.is_empty() {
+            break;
+        }
+        for (x, y, z) in loose {
+            editor.set_block_absolute(AIR, x, y, z, None, Some(&[]));
+        }
+    }
 }
 
 /// Arnis-DK: what lies on a wall or against it without being wall: the carpet on a sill,
@@ -32898,6 +32994,45 @@ mod facade_integration_tests {
         assert!(!beside_a_passage(&through, &wall, 4, 1));
         assert!(beside_a_passage(&through, &wall, 4, 2));
         assert!(!beside_a_passage(&through, &wall, 10, 1));
+    }
+
+    #[test]
+    fn a_loose_piece_of_eave_is_taken_away_and_the_roof_stays() {
+        let xz = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let mut editor = test_editor(&xz);
+        let floor: Vec<(i32, i32)> = (10..=20)
+            .flat_map(|x| (10..=20).map(move |z| (x, z)))
+            .collect();
+        // Walls to y 5 along the west side, the roof's lowest row over them at y 6 and the
+        // eave a block out of it; and a tooth, a slab past the corner beside nothing but one
+        // slab of the eave.
+        for z in 10..=20 {
+            for y in 1..=5 {
+                editor.set_block_absolute(STONE_BRICKS, 10, y, z, None, None);
+            }
+            editor.set_block_absolute(GRANITE, 10, 6, z, None, None);
+            editor.set_block_absolute(POLISHED_GRANITE_SLAB, 9, 6, z, None, None);
+        }
+        editor.set_block_absolute(POLISHED_GRANITE_SLAB, 8, 6, 20, None, None);
+        // A window sill under the eaves, beside nothing but its wall.
+        editor.set_block_absolute(SMOOTH_STONE_SLAB, 9, 3, 15, None, None);
+        trim_loose_roof_pieces(&mut editor, &floor, 6);
+        assert!(
+            editor.get_block_absolute(8, 6, 20).is_none_or(|b| b == AIR),
+            "the tooth goes"
+        );
+        for z in 10..=20 {
+            assert_eq!(
+                editor.get_block_absolute(9, 6, z),
+                Some(POLISHED_GRANITE_SLAB),
+                "the eave stays at {z}"
+            );
+        }
+        assert_eq!(
+            editor.get_block_absolute(9, 3, 15),
+            Some(SMOOTH_STONE_SLAB),
+            "the sill stays"
+        );
     }
 
     #[test]
