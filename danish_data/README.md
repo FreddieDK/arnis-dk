@@ -389,6 +389,10 @@ In the generator (`danish_buildings`):
     windows, door and sign are drawn for it.
 - **The roof** tops out where it was measured, and one measured to rise is never built
   flat. Its shape stays the generator's choice.
+- **A low house** (walls of five rows or fewer) keeps the measured walls but Arnis' own
+  pitch, at most 0.6 of its walls (`low_house`). A house of one storey has a roof as tall
+  as its walls; built a block a metre that read as a roof with a house under it, heavier
+  than plain Arnis. In Slagelse 600 of the 1,037 measured pitched roofs are such houses.
 - **An OpenStreetMap building** takes the measurement of the register building covering
   at least half of it. Where none does but the measured ones under it together do, as
   under two houses mapped as one outline, it takes the one in the middle by height.

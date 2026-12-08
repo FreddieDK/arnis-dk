@@ -23568,14 +23568,16 @@ fn roof_peak_cap(
     ridge: &RidgeFrame,
     scale_factor: f64,
 ) -> Option<i32> {
-    // Arnis-DK: a measured roof tops out where it was measured.
-    if let Some(rows) = crate::danish_buildings::measured_roof_rows(tags) {
+    // Arnis-DK: a measured roof tops out where it was measured, but a low house keeps to
+    // Arnis' own pitch (`danish_buildings::low_house`); its roof:height is the measurement's.
+    let low_house = crate::danish_buildings::low_house(tags);
+    if let Some(rows) = crate::danish_buildings::measured_roof_rows(tags).filter(|_| !low_house) {
         return Some(multiply_scale(rows, scale_factor).max(1));
     }
     if let Some(m) = tags
         .get("roof:height")
         .and_then(|v| v.trim_end_matches('m').trim().parse::<f64>().ok())
-        .filter(|m| *m > 0.0)
+        .filter(|m| *m > 0.0 && !low_house)
     {
         return Some(multiply_scale(m.round() as i32, scale_factor).max(1));
     }
@@ -29056,6 +29058,21 @@ mod style_tests {
             .collect();
         let ridge = ridge_frame(&nodes, w - 1, l - 1, orient, None, None);
         roof_peak_cap(&tags, rt, &peak_cap_config(w, l), &ridge, 1.0)
+    }
+
+    // Arnis-DK: a low house measured with a roof as tall as its walls keeps to Arnis' own
+    // pitch; a block of flats keeps the roof it was measured with.
+    #[test]
+    fn a_low_house_keeps_to_arnis_own_roof() {
+        let low = [("arnis:eave", "3.9"), ("roof:height", "3.5")];
+        assert_eq!(cap(&low, RoofType::Gabled, 8, 9, None), None);
+        let flats = [("arnis:eave", "9.8"), ("roof:height", "4.4")];
+        assert_eq!(cap(&flats, RoofType::Gabled, 16, 30, None), Some(3));
+        // A roof:height mapped in OSM, on a house nobody measured, still wins.
+        assert_eq!(
+            cap(&[("roof:height", "3.5")], RoofType::Gabled, 8, 9, None),
+            Some(4)
+        );
     }
 
     // roof:angle is a stated pitch, previously read by nothing at all.

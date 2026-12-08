@@ -412,6 +412,17 @@ pub fn measured_walls(tags: &HashMap<String, String>) -> Option<i32> {
     })
 }
 
+/// A low house: measured walls of at most this many rows.
+pub const LOW_HOUSE_WALLS: i32 = 5;
+
+/// Whether a measured roof is left to Arnis' own pitch, at most 0.6 of the walls: that of a
+/// low house. A house of one storey has a roof as tall as its walls; built a block a metre
+/// that read as a roof with a house under it, heavier than plain Arnis, which keeps it low.
+/// Its walls stay as measured, and its roof pitched.
+pub fn low_house(tags: &HashMap<String, String>) -> bool {
+    measured_rise(tags).is_some() && measured_walls(tags).is_some_and(|w| w <= LOW_HOUSE_WALLS)
+}
+
 /// The rows a measured roof rises above the row its eaves lie in, so that its top stands
 /// where it was measured.
 pub fn measured_roof_rows(tags: &HashMap<String, String>) -> Option<i32> {
@@ -1534,6 +1545,10 @@ mod tests {
         let house = tags(&[(EAVE_TAG, "2.9"), ("roof:height", "4.6"), ("building:levels", "1")]);
         assert_eq!((measured_walls(&house), measured_roof_rows(&house)), (Some(3), Some(4)));
         assert_eq!(measured_rise(&house), Some(4.6));
+        // Its roof is left to Arnis' own pitch; a block of flats keeps the one measured.
+        assert!(low_house(&house));
+        assert!(!low_house(&tags(&[(EAVE_TAG, "9.8"), ("roof:height", "4.4")])));
+        assert!(!low_house(&tags(&[(EAVE_TAG, "3.0"), ("roof:shape", "flat")])));
         // A flat roof's deck lies on the walls: a garage stays three rows, a block of
         // three storeys measured at 10.2 m is nine rows and its deck.
         let flat = |eave: &str, levels: &str| {
