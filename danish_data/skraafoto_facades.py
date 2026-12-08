@@ -21,6 +21,9 @@ OSM building in a bbox:
    taken (it faced away, or the height model stood in the way) is lifted to sunlight by
    one shade-to-sun ratio measured over the whole run.
 5. Each roof takes the median colour of its footprint in the straight-down photo.
+6. The building's colour is that of its walls onto the street, and of those the sunlit part
+   where there is enough of it (`building_colour`). The courtyard of a red brick house is
+   often rendered white, and the colour of every wall together came out as neither.
 
 The output is the folder `--mapillary-facades-dir` reads (src/mapillary/facades.rs): one
 JSON per building, per wall a PNG at 1 px = 1 m (RGB colour, alpha class) and an 8 px/m
@@ -132,6 +135,20 @@ BLOCK_HOUSE_INSIDE = 0.3
 BLOCK_MIN_HOUSES = 3
 BLOCK_HOUSE_MIN_AREA = 25.0
 OUTBUILDINGS = {'shed', 'garage', 'garages', 'carport', 'greenhouse', 'roof', 'hut', 'outbuilding'}
+# A wall faces the street when the line straight out of its middle comes this close to a road
+# within STREET_REACH_M, before it meets a building. Driveways, paths and the like run through
+# yards too, so they are no street.
+STREET_REACH_M = 25.0
+STREET_NEAR_M = 4.0
+OWN_SLACK_M = 2.0
+NOT_STREETS = {'service', 'track', 'path', 'footway', 'cycleway', 'bridleway', 'steps', 'corridor',
+               'proposed', 'construction', 'platform', 'raceway', 'elevator', 'bus_stop', 'via_ferrata'}
+# The street walls decide a building's colour when they hold this many wall cells (square
+# metres); of those, the sunlit ones decide when they are this share of them. A colour lifted
+# out of the shade is the less sure one: the sky tints it, and the height model misses the
+# eaves and the trees that shade a wall.
+MIN_STREET_CELLS = 6
+MIN_SUN_SHARE = 0.25
 TO_UTM = Transformer.from_crs(4326, 25832, always_xy=True)
 
 
@@ -837,6 +854,7 @@ def sample_wall(a, b, normal, heights, photos, zmax):
         return None
     return {
         'length': length, 'cols': cols, 'rows': rows, 'base': base, 'height': wall_h,
+        'normal': (float(normal[0]), float(normal[1])),
         'seen': seen_share, 'tex': tex, 'lit': lit[cell_of], 'direct': direct[cell_of],
         'photos': sorted({photos[k].id for k in set(owner[owner >= 0].tolist())}),
     }
@@ -1105,12 +1123,82 @@ def wall_edges(node_a, node_b, length, aliases):
     return edges
 
 
-def write_building(out, owner, walls, roof, gain, aliases, textures=True):
+def roads_from_osm(osm):
+    """The streets of an Overpass answer as UTM lines (see NOT_STREETS)."""
+    nodes = {e['id']: (e['lon'], e['lat']) for e in osm.get('elements', []) if e.get('type') == 'node'}
+    lines = []
+    for e in osm.get('elements', []):
+        kind = (e.get('tags') or {}).get('highway')
+        if e.get('type') != 'way' or kind is None or kind in NOT_STREETS:
+            continue
+        pts = [nodes[n] for n in e.get('nodes', []) if n in nodes]
+        if len(pts) >= 2:
+            xs, ys = TO_UTM.transform([p[0] for p in pts], [p[1] for p in pts])
+            lines.append(shapely.LineString(list(zip(xs, ys))))
+    return lines
+
+
+class Streets:
+    """Which walls face a street: the line straight out of a wall's middle comes within
+    STREET_NEAR_M of a road before it enters a building, its own included. The first
+    OWN_SLACK_M do not count: the register and OSM draw the same house a little apart,
+    and an OSM block runs along the fronts of the register houses that replace it."""
+
+    def __init__(self, roads, footprints):
+        self.roads = shapely.STRtree(roads) if len(roads) else None
+        self.houses = shapely.STRtree(footprints) if len(footprints) else None
+
+    def faces(self, a, b, normal):
+        if self.roads is None:
+            return False
+        mid = (np.asarray(a, dtype=float) + np.asarray(b, dtype=float)) / 2
+        steps = np.arange(0.5, STREET_REACH_M + 0.01, 1.0)
+        points = shapely.points(mid[0] + normal[0] * steps, mid[1] + normal[1] * steps)
+        near = self.roads.query(points, predicate='dwithin', distance=STREET_NEAR_M)[0]
+        if not len(near):
+            return False
+        inside = self.houses.query(points, predicate='intersects')[0] if self.houses is not None else []
+        inside = inside[steps[inside] >= OWN_SLACK_M] if len(inside) else inside
+        return int(near.min()) < (int(np.min(inside)) if len(inside) else len(steps))
+
+
+def lit_cells(w):
+    """Per cell of a sampled wall, whether the sun was on most of it."""
+    rows, cols, n = w['rows'], w['cols'], TEX_PX_PER_M
+    return (w['lit'].reshape(rows, n, cols, n).mean(axis=(1, 3)) >= 0.5).reshape(-1)
+
+
+def building_colour(walls):
+    """A building's colour from its finished walls, each as (cells, lit per cell, onto the
+    street): the median of the wall cells of its street walls if they hold MIN_STREET_CELLS,
+    else of every wall; of those the sunlit ones if they are MIN_SUN_SHARE of them. None
+    without a wall cell. Also says which walls and which light it came from."""
+    picked = []
+    for cells, lit, street in walls:
+        flat = cells.reshape(-1, 4)
+        wall = flat[:, 3] == CLASS_ALPHA['wall']
+        picked.append((flat[wall, :3], np.asarray(lit, dtype=bool)[wall], street))
+    onto = [(c, l) for c, l, street in picked if street]
+    used, source = (onto, 'street') if sum(len(c) for c, _ in onto) >= MIN_STREET_CELLS else (
+        [(c, l) for c, l, _ in picked], 'all')
+    if not used or not sum(len(c) for c, _ in used):
+        return None
+    cells = np.concatenate([c for c, _ in used]).astype(np.float32)
+    lit = np.concatenate([l for _, l in used])
+    light = 'shade'
+    if lit.sum() >= max(MIN_STREET_CELLS, MIN_SUN_SHARE * len(cells)):
+        cells, light = cells[lit], 'sun'
+    return {'rgb': np.median(cells, axis=0).round().astype(int).tolist(), 'walls': source, 'light': light}
+
+
+def write_building(out, owner, walls, roof, gain, aliases, textures=True, streets=None):
+    """Writes a building's walls and colours. `streets`, one per wall, says which walls face
+    a street; without it every wall counts alike."""
     kind, osm_id = owner
     prefix = f'{"w" if kind == "way" else "r"}{osm_id}'
     records = []
-    colours = []
-    for node_a, node_b, w in walls:
+    finished = []
+    for k, (node_a, node_b, w) in enumerate(walls):
         cells, texture = finish_wall(w, gain)
         key = f'{prefix}_{len(records)}'
         write_png(out / f'{key}.png', cells)
@@ -1128,15 +1216,14 @@ def write_building(out, owner, walls, roof, gain, aliases, textures=True):
             write_png(out / f'{key}_tex.png', texture)
             record['tex'] = f'{key}_tex.png'
         records.append(record)
-        flat = cells.reshape(-1, 4)
-        colours.append(flat[flat[:, 3] == CLASS_ALPHA['wall'], :3])
-    every = np.concatenate(colours) if colours else np.zeros((0, 3))
+        finished.append((cells, lit_cells(w), bool(streets[k]) if streets is not None else False))
     record = {'kind': kind, 'way_id': osm_id if kind == 'way' else None, 'walls': records,
               'source': 'skraafoto'}
     if kind == 'relation':
         record['relation_id'] = osm_id
-    if len(every):
-        record['building_colour'] = {'rgb': np.median(every, axis=0).round().astype(int).tolist()}
+    colour = building_colour(finished)
+    if colour is not None:
+        record['building_colour'] = colour
     if roof is not None:
         record['roof_colour'] = {'rgb': np.clip(roof, 0, 255).round().astype(int).tolist()}
     (out / f'{prefix}.json').write_text(json.dumps(record, indent=1), encoding='utf-8')
@@ -1223,6 +1310,15 @@ def main(argv=None):
     bounds = (min(xs), min(ys), max(xs), max(ys))
     owners, utm, aliases, n_osm = load_buildings(args, (s, w, n, e), bounds)
     print(f'{len(owners)} buildings ({n_osm} OSM, {len(owners) - n_osm} register)', flush=True)
+    roads = roads_from_osm(json.loads(args.osm_cache.read_text(encoding='utf-8'))) \
+        if args.osm_cache and args.osm_cache.exists() else []
+    footprints = []
+    for _, rings in owners:
+        shape = Polygon([utm[nid] for nid in rings[0]]) if len(rings[0]) >= 4 else None
+        if shape is not None and shape.is_valid:
+            footprints.append(shape)
+    streets = Streets(roads, footprints)
+    print(f'{len(roads)} streets', flush=True)
     # Neighbours one after another, in 200 m strips: they share photos, height tiles and
     # the photos' cached blocks.
     def place(item):
@@ -1256,8 +1352,9 @@ def main(argv=None):
         try:
             walls, roof = sampled.pop(i) if i in sampled else sample_building(rings, utm, heights, index)
             if walls:
+                onto = [streets.faces(utm[a], utm[b], w['normal']) for a, b, w in walls]
                 walls_total += write_building(args.out, owner, walls, roof, gain, aliases,
-                                              textures=not args.no_textures)
+                                              textures=not args.no_textures, streets=onto)
                 buildings_done += 1
                 used.update(pid for _, _, w in walls for pid in w['photos'])
         except Exception as error:

@@ -918,10 +918,11 @@ fn hsv((r, g, b): (u8, u8, u8)) -> (f32, f32, f32) {
 ///   some colour to it is yellow brick, and white, cream, a faint pink at full brightness
 ///   or a strong yellow is paint or render.
 /// - Green, blue, violet and near black are glass, trees or shadow, never a wall, except
-///   a pale bright one, which is a light wall under the sky. A grey or dull reading of a
-///   brick building says nothing either: it is its wall in the shade, or brick the sun
-///   washed out. A white wall in the sun reads at the top of the range
-///   (`skraafoto_facades.py` keeps it there), so only a bright grey is render.
+///   a pale one, which is a light wall under the sky: lifted out of the shade, white
+///   garages read pale blue. A dark grey reading of a brick building says nothing either,
+///   and nor does a grey with a red tint: that is brick the sun washed out. A light grey
+///   with no red in it is render: the pale yellow and white houses of a street in
+///   Slagelse, seen in the shade, read so and were built as brick.
 ///
 /// The limits were set on Slagelse, Odense and Aarhus once the photos were brought to
 /// one light. Pale render used to read as yellow brick, which took a fifth to a third of
@@ -934,7 +935,7 @@ pub fn facade_wall(rgb: (u8, u8, u8), brick_built: bool) -> FacadeWall {
         return FacadeWall::Unreadable;
     }
     if cool && saturation >= 0.12 {
-        return if value >= 0.86 && saturation < 0.20 {
+        return if value >= 0.80 && saturation < 0.30 {
             FacadeWall::Paint
         } else {
             FacadeWall::Unreadable
@@ -950,11 +951,24 @@ pub fn facade_wall(rgb: (u8, u8, u8), brick_built: bool) -> FacadeWall {
         if !red && !cool && (0.26..0.55).contains(&saturation) {
             return FacadeWall::YellowBrick;
         }
-        if saturation < 0.12 && value < 0.80 {
+        if saturation < 0.12 && (value < 0.60 || (red && saturation >= 0.06 && value < 0.80)) {
             return FacadeWall::Unreadable;
         }
     }
     FacadeWall::Paint
+}
+
+/// A painted wall's colour without the sky's tint: a pale blue, green or violet reading is a
+/// light wall the sky lit, not a blue house, and is built in the grey of its brightness.
+/// Lifted out of the shade, the white garages of a street in Slagelse read pale blue.
+pub fn without_sky(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
+    let (hue, saturation, value) = hsv(rgb);
+    if (80.0..330.0).contains(&hue) && saturation >= 0.05 {
+        let grey = (value * 255.0).round() as u8;
+        (grey, grey, grey)
+    } else {
+        rgb
+    }
 }
 
 /// A dark colour with a tint: a roof in deep shade, lit by the sky alone. A black roof is
@@ -1800,6 +1814,13 @@ mod tests {
     }
 
     #[test]
+    fn a_painted_wall_loses_the_sky_tint() {
+        assert_eq!(without_sky((192, 212, 228)), (228, 228, 228));
+        assert_eq!(without_sky((240, 220, 180)), (240, 220, 180), "cream stays cream");
+        assert_eq!(without_sky((250, 250, 250)), (250, 250, 250));
+    }
+
+    #[test]
     fn a_measured_facade_colour_keeps_brick_where_the_wall_is_brick() {
         use FacadeWall::*;
         // Slagelse's churches as the photos measured them: brick, with no material tag.
@@ -1824,12 +1845,20 @@ mod tests {
         // A faint pink at full brightness is a white wall, and so is a pale blue one.
         assert_eq!(facade_wall((224, 197, 202), true), Paint);
         assert_eq!(facade_wall((205, 231, 237), true), Paint);
-        // A dull grey on a brick house says nothing; a bright one is render.
-        assert_eq!(facade_wall((185, 183, 179), true), Unreadable);
+        // A dark grey on a brick house says nothing, and nor does a grey with a red tint:
+        // Teglværksgade's brick again. A light grey with no red in it is render, as the pale
+        // houses of a street in Slagelse read in the shade; so is a pale blue up to a
+        // third of saturation, white garages under the sky.
+        assert_eq!(facade_wall((116, 114, 118), true), Unreadable);
+        assert_eq!(facade_wall((193, 172, 174), true), Unreadable);
+        for pale in [(185, 183, 179), (196, 202, 188), (199, 181, 189), (142, 146, 160)] {
+            assert_eq!(facade_wall(pale, true), Paint, "{pale:?}");
+        }
+        assert_eq!(facade_wall((169, 214, 222), true), Paint);
         assert_eq!(facade_wall((230, 218, 211), true), Paint);
-        // A grey reading of a brick house is its wall in the shade; elsewhere it is render.
-        assert_eq!(facade_wall((124, 131, 132), true), Unreadable);
-        assert_eq!(facade_wall((124, 131, 132), false), Paint);
+        // A dark grey reading of a brick house is its wall in the shade; elsewhere it is render.
+        assert_eq!(facade_wall((104, 111, 112), true), Unreadable);
+        assert_eq!(facade_wall((104, 111, 112), false), Paint);
         // Plain paint and render stay, on a brick house too.
         for painted in [(255, 255, 255), (242, 247, 244), (208, 202, 189), (228, 173, 82)] {
             assert_eq!(facade_wall(painted, true), Paint, "{painted:?}");

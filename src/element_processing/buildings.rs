@@ -3340,7 +3340,10 @@ impl BuildingStyle {
                         FacadeWall::RedBrick => BRICK,
                         FacadeWall::YellowBrick => END_STONE_BRICKS,
                         FacadeWall::Unreadable => style.wall_block,
-                        FacadeWall::Paint => crate::block_palette::wall_block_for_color(rgb, rng),
+                        FacadeWall::Paint => crate::block_palette::wall_block_for_color(
+                            crate::danish_buildings::without_sky(rgb),
+                            rng,
+                        ),
                     },
                 )
                 .unwrap_or(style.wall_block);
@@ -9987,6 +9990,7 @@ fn build_wall_ring(
         let backdrop = (shop && door_top == i32::MIN && !flat && !is_passage)
             .then(|| shop_backdrop_cell(config, wc, floor_cells, &ring_cells))
             .flatten();
+        let mut backdrop_used = false;
         for h in wall_start..=column_top {
             let block = determine_wall_block_at_position(bx, h, bz, config, col, flat);
             let glazed = !flat
@@ -10044,17 +10048,8 @@ fn build_wall_ring(
             }
             // Only behind the shop or lobby glass: the floors above can glaze
             // with the same tint.
-            if let Some((cx, cz)) =
-                backdrop.filter(|_| h <= config.lobby_top() && block == config.display_glass())
-            {
-                editor.set_block_absolute(
-                    SHOP_BACKDROP,
-                    cx,
-                    h + config.abs_terrain_offset,
-                    cz,
-                    None,
-                    None,
-                );
+            if backdrop.is_some() && h <= config.lobby_top() && block == config.display_glass() {
+                backdrop_used = true;
             }
             if h > backing_from && is_glass_wall(block) {
                 let behind = if (x, z) == inner {
@@ -10072,6 +10067,22 @@ fn build_wall_ring(
                         None,
                     );
                 }
+            }
+        }
+
+        // Arnis-DK: the backdrop stands from the floor to the shop's ceiling. Set only
+        // behind the glass rows, it hung in the shop and stood on its floor in loose dark
+        // blocks, as one saw walking in: a clothes shop in Slagelse.
+        if let Some((cx, cz)) = backdrop.filter(|_| backdrop_used) {
+            for h in config.start_y_offset + 1..=config.lobby_top() {
+                editor.set_block_absolute(
+                    SHOP_BACKDROP,
+                    cx,
+                    h + config.abs_terrain_offset,
+                    cz,
+                    None,
+                    None,
+                );
             }
         }
 
@@ -33843,6 +33854,20 @@ mod facade_integration_tests {
                 .any(|&(x, y)| world.get(&(x, y, 23)) == Some(&SHOP_BACKDROP)),
             "a dark room stands behind the display glass"
         );
+        // From the floor up, with no gap: walked into, it hangs in the shop nowhere.
+        for x in 12..=43 {
+            let rows: Vec<i32> = (1..=8)
+                .filter(|&y| world.get(&(x, y, 23)) == Some(&SHOP_BACKDROP))
+                .collect();
+            if let (Some(&low), Some(&high)) = (rows.first(), rows.last()) {
+                assert_eq!(low, 1, "the backdrop at x {x} stands on the floor");
+                assert_eq!(
+                    rows.len() as i32,
+                    high - low + 1,
+                    "a gap in the backdrop at x {x}"
+                );
+            }
+        }
     }
 
     /// A sill, hood, string course or cornice: a slab or a stair.

@@ -292,6 +292,63 @@ class Colour(unittest.TestCase):
         self.assertGreaterEqual(clear.chroma, sf.CHROMA_GAIN * sf.CHROMA_RANGE[0] - 1e-6)
 
 
+class StreetColour(unittest.TestCase):
+    """A building's colour comes from its street walls, and of those from the sunlit part."""
+
+    @staticmethod
+    def cells(rgb, n):
+        return np.tile(np.array(list(rgb) + [sf.CLASS_ALPHA['wall']], dtype=np.uint8), (n, 1))
+
+    def test_the_street_front_decides_over_the_courtyard(self):
+        brick, render = (160, 90, 70), (250, 250, 245)
+        walls = [(self.cells(brick, 20), np.ones(20, bool), True),
+                 (self.cells(render, 60), np.ones(60, bool), False)]
+        self.assertEqual(sf.building_colour(walls), {'rgb': list(brick), 'walls': 'street', 'light': 'sun'})
+        # With too little of the street seen, every wall counts.
+        walls[0] = (self.cells(brick, 4), np.ones(4, bool), True)
+        self.assertEqual(sf.building_colour(walls)['walls'], 'all')
+
+    def test_the_sunlit_part_decides_where_there_is_enough_of_it(self):
+        lit = np.r_[np.ones(10, bool), np.zeros(30, bool)]
+        wall = np.concatenate([self.cells((240, 230, 210), 10), self.cells((120, 140, 170), 30)])
+        self.assertEqual(sf.building_colour([(wall, lit, True)]),
+                         {'rgb': [240, 230, 210], 'walls': 'street', 'light': 'sun'})
+        few = np.r_[np.ones(5, bool), np.zeros(35, bool)]
+        self.assertEqual(sf.building_colour([(wall, few, True)])['light'], 'shade')
+
+    def test_windows_and_unseen_walls_give_no_colour(self):
+        window = np.tile(np.array([20, 20, 20, sf.CLASS_ALPHA['window']], dtype=np.uint8), (9, 1))
+        self.assertIsNone(sf.building_colour([(window, np.ones(9, bool), True)]))
+        self.assertIsNone(sf.building_colour([]))
+
+    def test_a_wall_faces_the_street_when_nothing_stands_between(self):
+        from shapely.geometry import LineString, box
+        road = LineString([(-50, 20), (50, 20)])
+        across = box(-50, 30, 50, 40)
+        house = box(-5, 0, 5, 10)
+        streets = sf.Streets([road], [house, across])
+        # The front faces north onto the road 10 m away; the back faces south onto nothing.
+        self.assertTrue(streets.faces((-5, 10), (5, 10), (0.0, 1.0)))
+        self.assertFalse(streets.faces((5, 0), (-5, 0), (0.0, -1.0)))
+        # A house between the wall and the road hides it.
+        streets = sf.Streets([road], [house, box(-10, 13, 10, 17)])
+        self.assertFalse(streets.faces((-5, 10), (5, 10), (0.0, 1.0)))
+        self.assertFalse(sf.Streets([], [house]).faces((-5, 10), (5, 10), (0.0, 1.0)))
+        # The same house drawn a metre out by the other source does not hide its street.
+        twin = box(-5, 0, 5, 11)
+        self.assertTrue(sf.Streets([road], [house, twin]).faces((-5, 10), (5, 10), (0.0, 1.0)))
+
+    def test_only_streets_count_as_streets(self):
+        osm = {'elements': [
+            {'type': 'node', 'id': 1, 'lat': 55.40, 'lon': 11.35}, {'type': 'node', 'id': 2, 'lat': 55.40, 'lon': 11.351},
+            {'type': 'way', 'id': 10, 'nodes': [1, 2], 'tags': {'highway': 'residential'}},
+            {'type': 'way', 'id': 11, 'nodes': [1, 2], 'tags': {'highway': 'service'}},
+            {'type': 'way', 'id': 12, 'nodes': [1, 2], 'tags': {'highway': 'pedestrian'}},
+            {'type': 'way', 'id': 13, 'nodes': [1, 2], 'tags': {'building': 'yes'}},
+        ]}
+        self.assertEqual(len(sf.roads_from_osm(osm)), 2)
+
+
 class Sun(unittest.TestCase):
     def test_late_morning_in_copenhagen_in_april(self):
         s = sf.sun_direction('2025-04-27T09:32:43Z', 55.68, 12.59)

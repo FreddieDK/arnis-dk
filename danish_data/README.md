@@ -353,6 +353,21 @@ Slagelse, Odense and Aarhus two to three metres too tall at the median.
     shed against a taller house.
   - In the test squares that changed 49 buildings in Slagelse, 82 in Aarhus and 34 in
     Odense.
+- **Two heights in one outline:** a row of shops with a block of flats over part of it
+  is surveyed as one building, with its corners at both heights. Measured as one it
+  stood at the shops' eaves under a roof that rose to the top of the flats, ten metres
+  of roof over three of wall. Where the corners stand in two groups 3 m apart and the
+  height model shows both, each over 15 per cent of the roof and the higher one at the
+  higher eaves, the building stands at the height most of it has, measured on that part
+  of its roof (`two_heights`). In the test squares: 47 buildings in Slagelse, 101 in
+  Aarhus, 117 in Odense.
+  - Set beside the height model those buildings are no closer than with the tall roof:
+    a ramp from one height to the other lies halfway between them all along (in
+    Slagelse 28 per cent of their ground within 2 m of the model, against 38). A flat
+    block at one height is what a building there could look like; the ramp is not.
+  - Cutting them in two along the step was tried. The parts are new outlines, and a part
+    an OSM building or a neighbour overlapped by a hair was dropped: a third of the
+    higher parts in Slagelse went missing, Rådhuspladsen's among them.
 - **Left alone:** outlines under 12 m², corners that were not surveyed at a roof (eaves
   under 1.8 m), a roof the model saw a metre or more below its own eaves (built after the
   scan), and any building that already maps a `height`, `roof:height` or `roof:shape`.
@@ -432,17 +447,30 @@ arnis --bbox 55.677,12.585,55.681,12.595 --danish-buildings buildings.json \
     - The flights are not exposed alike. A run whose brightest sunlit walls do not reach
       white is brought up until they do (Odense by 2.2), and the saturation given back
       follows how colourful the run's walls are (1.6 in Odense, 2.4 in hazier Aarhus).
-  - At a block a metre Arnis builds a building in one wall colour, that of the whole
-    building. A colour for every wall and storey made patches of one small house.
+  - At a block a metre Arnis builds a building in one wall colour. A colour for every
+    wall and storey made patches of one small house.
+  - That colour is its street front's (`building_colour`): its walls the line straight
+    out of meets a road within 25 m before it meets a building, where they hold 6 m² of
+    wall. Of those, the sunlit part decides where it is a quarter of them; a colour
+    lifted out of the shade is the less sure one. The record says which (`walls`:
+    `street` or `all`, `light`: `sun` or `shade`). The colour of every wall together
+    mixed a red brick front with its white rendered courtyard, and came out as neither.
   - The colour says what a wall looks like, not what it is made of. A strong red to
     orange-brown is built as brick on any building. A building the registers or OSM
     call brick keeps its brick unless the photo plainly shows paint: a red to orange
     tone is red brick, a yellow with some colour to it is yellow brick (end stone
     bricks), and white, cream, a faint pink at full brightness or a strong yellow is
     paint or render.
-  - Green, blue, violet and near black are glass, trees or shadow, and a dull grey on a
-    brick building is its wall in the shade or brick the sun washed out: the building
-    then keeps the wall it would have had without a measured colour.
+  - Green, blue, violet and near black are glass, trees or shadow, and so is a dark grey
+    on a brick building, or a grey with a red tint, which is brick the sun washed out:
+    the building then keeps the wall it would have had without a measured colour.
+  - A light grey with no red in it is render: a street of pale yellow and white houses
+    in Slagelse, seen in the shade, read so and was built in red brick. A pale blue,
+    green or violet reading is a light wall the sky lit, and is built in the grey of its
+    brightness (`without_sky`), not as a blue house.
+  - A white or cream wall that reads a faint pink in the sun is not told from red brick
+    the sun washed out: Teglværksgade in Aarhus, red brick, reads the same as white
+    rendered houses in Slagelse. A brick-built house that reads so stays brick.
   - An OSM building knows what it is made of, when it was built and how many storeys it
     has from the register buildings covering most of it, as it knows its height.
   - Houses built as one agree on their wall (`danish_buildings::agree_on_walls`). A

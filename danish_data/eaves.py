@@ -10,6 +10,11 @@ Without this the generator counts storeys: three or four blocks each and two mor
 ground floor, with a roof of its own on top. Set beside the height model that made the
 houses of Slagelse, Odense and Aarhus two to three metres too tall at the median.
 
+A building of two heights in one outline, a row of shops with a block of flats over part
+of it, has its corners at both. It is built at the height most of it has (`two_heights`):
+measured as one, its walls stood at the shops' eaves under a roof that rose to the top of
+the flats, ten metres of roof over three of wall.
+
 The corners are not always the building's own eaves. A house built against a taller one
 shares corners with it, and those carry the neighbour's eaves. Where the corners stand
 above most of the roof the height model shows, the model decides (`tags`).
@@ -55,6 +60,11 @@ LOW_OVER_EAVE_M = 0.6
 # Roofs of these are laid on a slope. Tar paper lies flat, and a block of flats with flat
 # roofs at three heights climbs as much as a saddle roof does.
 SLOPING_ROOFS = ('roof_tiles', 'thatch', 'slate', 'fibercement')
+# A building's corners standing in two groups this far apart are two heights in one outline.
+SPLIT_GAP_M = 3.0
+# Each height takes at least this share of the roof, or it is a chimney, a dormer, a lift
+# housing or a low porch.
+MIN_PART_SHARE = 0.15
 
 
 def outline(wkt):
@@ -75,6 +85,43 @@ def outline(wkt):
     if not len(zs) or not flat.is_valid or flat.area < MIN_AREA_M2:
         return None
     return flat, zs
+
+
+def roof_of(roof):
+    """The roof heights a measurement keeps: top, middle, low end and three quarters up."""
+    return {'top': round(float(np.percentile(roof, TOP_PERCENTILE)), 1),
+            'middle': round(float(np.median(roof)), 1),
+            'low': round(float(np.percentile(roof, LOW_PERCENTILE)), 1),
+            'upper': round(float(np.percentile(roof, UPPER_PERCENTILE)), 1)}
+
+
+def two_heights(corners, roof):
+    """For a building of two heights, which of the roof cells stand at the height most of it
+    has, and its eaves there; None for a building of one. `corners` are the corners' heights
+    over the ground, `roof` the height model inside the outline.
+
+    The corners must stand in two groups SPLIT_GAP_M apart, and the height model must show
+    both: the roof over the middle of the two takes MIN_PART_SHARE to 1 - MIN_PART_SHARE,
+    and stands there at the higher eaves.
+
+    Cut in two along where the model steps up, the parts were built only where no other
+    outline overlapped them by a hair, and a third of the higher parts in Slagelse went
+    missing: Rådhuspladsen's shops and flats stood as an empty lot."""
+    ordered = np.sort(np.asarray(corners, dtype=float))
+    if len(ordered) < 4:
+        return None
+    k = int(np.argmax(np.diff(ordered)))
+    if ordered[k + 1] - ordered[k] < SPLIT_GAP_M:
+        return None
+    low, high = float(np.median(ordered[:k + 1])), float(np.median(ordered[k + 1:]))
+    upper = roof > (low + high) / 2
+    if not MIN_PART_SHARE <= upper.mean() <= 1 - MIN_PART_SHARE:
+        return None
+    # The higher cells stand at the higher eaves or over them; a ridge between low eaves
+    # under a taller neighbour's corners only rises towards them.
+    if float(np.median(roof[upper])) < high - 1.0:
+        return None
+    return (upper, high) if upper.mean() >= 0.5 else (~upper, low)
 
 
 def measure(geodanmark_rows, heights, towers=()):
@@ -103,18 +150,21 @@ def measure(geodanmark_rows, heights, towers=()):
             continue
         ground = heights.sample_terrain(gx[inside], gy[inside])
         roof = heights.sample(gx[inside], gy[inside])
-        ground, roof = ground[np.isfinite(ground)], roof[np.isfinite(roof)]
-        if len(ground) < MIN_CELLS or len(roof) < MIN_CELLS:
+        seen = np.isfinite(roof)
+        ground = ground[np.isfinite(ground)]
+        if len(ground) < MIN_CELLS or seen.sum() < MIN_CELLS:
             continue
         # The corners of a church with a tower stand at two heights; the lower is the nave's.
-        eave = float(np.median(zs)) - float(np.median(ground))
-        measured[identity(row['id_lokalId'])] = {
-            'eave': round(eave, 1),
-            'top': round(float(np.percentile(roof, TOP_PERCENTILE)), 1),
-            'middle': round(float(np.median(roof)), 1),
-            'low': round(float(np.percentile(roof, LOW_PERCENTILE)), 1),
-            'upper': round(float(np.percentile(roof, UPPER_PERCENTILE)), 1),
-        }
+        base = float(np.median(ground))
+        eave = float(np.median(zs)) - base
+        roof = roof[seen]
+        level = two_heights(zs - base, roof) if tall is None or not inner.intersects(tall) else None
+        if level is not None:
+            cells, eave = level
+            roof = roof[cells]
+        measured[identity(row['id_lokalId'])] = {'eave': round(eave, 1), **roof_of(roof)}
+        if level is not None:
+            measured[identity(row['id_lokalId'])]['two_heights'] = True
     return measured
 
 
@@ -157,7 +207,7 @@ def tags(measure_of, roof_material=None):
 
 def apply(supplement, measured):
     """Tags the supplement's buildings with what was measured of them. Returns how many."""
-    tagged = 0
+    tagged = two = 0
     for element in supplement['elements']:
         own = element.get('tags') or {}
         measure_of = measured.get(own.get('arnis:geodanmark_id'))
@@ -169,8 +219,11 @@ def apply(supplement, measured):
             continue
         own.update(new)
         tagged += 1
+        two += bool(measure_of.get('two_heights'))
     if tagged:
         supplement['arnis_dk'].setdefault('counts', {})['measured_heights'] = tagged
+    if two:
+        supplement['arnis_dk']['counts']['two_heights'] = two
     return tagged
 
 

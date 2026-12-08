@@ -84,6 +84,27 @@ class EaveTests(unittest.TestCase):
         # A measurement kept from before the low end was stored reads as it did.
         self.assertEqual(eaves.tags({'eave': 9.0, 'top': 6.4, 'middle': 4.7}, 'roof_tiles'), {})
 
+    def test_a_building_of_two_heights_stands_at_the_height_most_of_it_has(self):
+        # Shops of 3.5 m along the front, flats of 13 m over the back, under tar paper.
+        # Measured as one it had walls of 3.5 m under a roof that rose to 13.
+        corners = [(0, 0, 53.5), (20, 0, 53.5), (20, 6, 53.5), (20, 14, 63.0), (0, 14, 63.0), (0, 6, 53.5)]
+        shops = row('POLYGON Z((' + ', '.join(f'{x} {y} {z}' for x, y, z in corners + corners[:1]) + '))')
+        flats = eaves.measure([shops], Heights(lambda xs, ys: np.where(ys > 6, 13.0, 3.6)))['geo-1']
+        self.assertTrue(flats['two_heights'])
+        self.assertEqual(eaves.tags(flats, 'tar_paper'), {eaves.TAG: '13.0', 'roof:shape': 'flat'})
+        # With the flats over a little more than a quarter of it, the shops are most of it.
+        mostly_shops = eaves.measure([shops], Heights(lambda xs, ys: np.where(ys > 10, 13.0, 3.6)))['geo-1']
+        self.assertEqual(eaves.tags(mostly_shops, 'tar_paper'), {eaves.TAG: '3.5', 'roof:shape': 'flat'})
+
+    def test_a_low_porch_or_a_high_chimney_is_no_second_height(self):
+        # Corners at two heights, but the model shows the higher one over a sliver only.
+        ring = [(0, 0, 53.5), (20, 0, 53.5), (20, 14, 63.0), (0, 14, 63.0), (0, 0, 53.5)]
+        house = row('POLYGON Z((' + ', '.join(f'{x} {y} {z}' for x, y, z in ring) + '))')
+        sliver = eaves.measure([house], Heights(lambda xs, ys: np.where(ys > 12.5, 13.0, 6.0)))['geo-1']
+        self.assertNotIn('two_heights', sliver)
+        # A gabled house: its corners at one height.
+        self.assertNotIn('two_heights', eaves.measure([HOUSE], Heights(gabled))['geo-1'])
+
     def test_a_tower_is_not_its_churchs_roof(self):
         church = row(outline(0, 0, 30, 12, 58.0))
 
