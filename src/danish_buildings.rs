@@ -415,10 +415,11 @@ pub fn measured_walls(tags: &HashMap<String, String>) -> Option<i32> {
 /// A low house: measured walls of at most this many rows.
 pub const LOW_HOUSE_WALLS: i32 = 5;
 
-/// Whether a measured roof is left to Arnis' own pitch, at most 0.6 of the walls: that of a
-/// low house. A house of one storey has a roof as tall as its walls; built a block a metre
-/// that read as a roof with a house under it, heavier than plain Arnis, which keeps it low.
-/// Its walls stay as measured, and its roof pitched.
+/// Whether a measured building is a low house: one storey under a pitched roof. It is built
+/// with its measured walls and a flat roof, as plain Arnis builds most houses. Its roof is
+/// as tall as its walls; built a block a metre that read as a roof with a house under it,
+/// and in a stepped pitch it looked heavier than the plain box beside it. Where OSM maps a
+/// roof shape the shape stays, at Arnis' own pitch, at most 0.6 of the walls.
 pub fn low_house(tags: &HashMap<String, String>) -> bool {
     measured_rise(tags).is_some() && measured_walls(tags).is_some_and(|w| w <= LOW_HOUSE_WALLS)
 }
@@ -977,6 +978,23 @@ pub fn without_sky(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
     if (80.0..330.0).contains(&hue) && saturation >= 0.05 {
         let grey = (value * 255.0).round() as u8;
         (grey, grey, grey)
+    } else {
+        rgb
+    }
+}
+
+/// A light render: what a light grey reading of a brick house is built in.
+pub const PALE_RENDER: (u8, u8, u8) = (238, 228, 200);
+
+/// The colour a painted wall is built in: without the sky's tint (`without_sky`), and a
+/// light grey on a brick house as light, warm render. Lifted out of the shade, the pale
+/// yellow and white houses of a street in Slagelse read grey and were built in grey stone.
+/// A white wall stays white.
+pub fn painted(rgb: (u8, u8, u8), brick_built: bool) -> (u8, u8, u8) {
+    let rgb = without_sky(rgb);
+    let (_, saturation, value) = hsv(rgb);
+    if brick_built && saturation < 0.12 && (0.60..0.86).contains(&value) {
+        PALE_RENDER
     } else {
         rgb
     }
@@ -1826,6 +1844,15 @@ mod tests {
         assert_eq!(hint(2).as_deref(), Some("gabled"));
         assert_eq!(hint(3), None, "felt covers flat roofs too");
         assert_eq!(hint(4), None, "a mapped shape stands");
+    }
+
+    #[test]
+    fn a_light_grey_brick_house_is_built_in_light_render() {
+        assert_eq!(painted((202, 202, 202), true), PALE_RENDER);
+        assert_eq!(painted((195, 202, 185), true), PALE_RENDER, "greyed by the sky first");
+        assert_eq!(painted((228, 228, 228), true), (228, 228, 228), "white stays white");
+        assert_eq!(painted((202, 202, 202), false), (202, 202, 202), "concrete stays grey");
+        assert_eq!(painted((240, 220, 180), true), (240, 220, 180), "cream stays cream");
     }
 
     #[test]

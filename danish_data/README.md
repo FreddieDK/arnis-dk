@@ -389,10 +389,12 @@ In the generator (`danish_buildings`):
     windows, door and sign are drawn for it.
 - **The roof** tops out where it was measured, and one measured to rise is never built
   flat. Its shape stays the generator's choice.
-- **A low house** (walls of five rows or fewer) keeps the measured walls but Arnis' own
-  pitch, at most 0.6 of its walls (`low_house`). A house of one storey has a roof as tall
-  as its walls; built a block a metre that read as a roof with a house under it, heavier
-  than plain Arnis. In Slagelse 600 of the 1,037 measured pitched roofs are such houses.
+- **A low house** (walls of five rows or fewer under a measured pitched roof) keeps the
+  measured walls and gets a flat roof, as plain Arnis builds most houses (`low_house`). A
+  house of one storey has a roof as tall as its walls; built a block a metre that read as
+  a roof with a house under it, and even at Arnis' own pitch it looked heavier than the
+  plain box beside it. Where OSM maps a roof shape the shape stays, at Arnis' own pitch.
+  In Slagelse 600 of the 1,037 measured pitched roofs are such houses.
 - **An OpenStreetMap building** takes the measurement of the register building covering
   at least half of it. Where none does but the measured ones under it together do, as
   under two houses mapped as one outline, it takes the one in the middle by height.
@@ -469,9 +471,10 @@ arnis --bbox 55.677,12.585,55.681,12.595 --danish-buildings buildings.json \
     on a brick building, or a grey with a red tint, which is brick the sun washed out:
     the building then keeps the wall it would have had without a measured colour.
   - A light grey with no red in it is render: a street of pale yellow and white houses
-    in Slagelse, seen in the shade, read so and was built in red brick. A pale blue,
-    green or violet reading is a light wall the sky lit, and is built in the grey of its
-    brightness (`without_sky`), not as a blue house.
+    in Slagelse, seen in the shade, read so and was built in red brick. It is built in a
+    light, warm render (`painted`, `PALE_RENDER`), not in grey stone; a white reading stays
+    white. A pale blue, green or violet reading is a light wall the sky lit, and is built
+    in the grey of its brightness (`without_sky`), not as a blue house.
   - A white or cream wall that reads a faint pink in the sun is not told from red brick
     the sun washed out: Teglværksgade in Aarhus, red brick, reads the same as white
     rendered houses in Slagelse. A brick-built house that reads so stays brick.

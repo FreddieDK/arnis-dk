@@ -3125,8 +3125,13 @@ impl BuildingStyle {
             _ => (roof_type, generate_roof),
         };
         // Arnis-DK: a roof measured to rise over its eaves is not a flat lid. A building
-        // closed in by others keeps the lid, as it does whatever a laser saw.
-        let (roof_type, generate_roof) = if roof_type == RoofType::Flat
+        // closed in by others keeps the lid, as it does whatever a laser saw. A low house is
+        // built flat, as plain Arnis builds it (`danish_buildings::low_house`).
+        let (roof_type, generate_roof) = if !element.tags.contains_key("roof:shape")
+            && crate::danish_buildings::low_house(&element.tags)
+        {
+            (RoofType::Flat, false)
+        } else if roof_type == RoofType::Flat
             && !element.tags.contains_key("roof:shape")
             && !roof_ctx.enclosed
             && crate::danish_buildings::measured_rise(&element.tags).is_some()
@@ -3341,7 +3346,7 @@ impl BuildingStyle {
                         FacadeWall::YellowBrick => END_STONE_BRICKS,
                         FacadeWall::Unreadable => style.wall_block,
                         FacadeWall::Paint => crate::block_palette::wall_block_for_color(
-                            crate::danish_buildings::without_sky(rgb),
+                            crate::danish_buildings::painted(rgb, brick_built),
                             rng,
                         ),
                     },
@@ -29656,6 +29661,51 @@ mod style_tests {
             assert_eq!(style.roof_type, RoofType::Flat, "seed {seed}");
             assert!(!style.generate_roof, "seed {seed}");
         }
+    }
+
+    // Arnis-DK: a measured low house is built flat, as plain Arnis builds most houses; a
+    // house a storey taller keeps the pitched roof it was measured with.
+    #[test]
+    fn a_measured_low_house_is_flat_and_a_taller_one_pitched() {
+        use crate::element_processing::building_test_support::rect_way;
+        let ctx = RoofContext {
+            region: BuildingRegion::Europe,
+            scale: 1.0,
+            ..RoofContext::default()
+        };
+        let roof = |eave: &str, levels: &str| {
+            let tags: &[(&str, &str)] = &[
+                ("building", "house"),
+                ("building:levels", levels),
+                ("arnis:eave", eave),
+                ("roof:height", "3.5"),
+                ("roof:material", "roof_tiles"),
+            ];
+            let way = rect_way(77, 20, 20, 30, 28, tags);
+            let (h, tall) = calculate_building_height(&way, "house", 0, 1.0, None, 3, 99, 77);
+            let category =
+                BuildingCategory::from_element(&way, tall, h, 77, 1.0, BuildingRegion::Europe);
+            let preset = BuildingStylePreset::for_category(category);
+            let mut rng = element_rng(77);
+            BuildingStyle::resolve(
+                &preset,
+                &way,
+                "house",
+                category,
+                ArchEra::Unknown,
+                Climate::Temperate,
+                DetailTier::Standard,
+                h,
+                false,
+                99,
+                77,
+                ctx,
+                &mut rng,
+            )
+            .roof_type
+        };
+        assert_eq!(roof("3.9", "1"), RoofType::Flat);
+        assert_ne!(roof("6.2", "2"), RoofType::Flat);
     }
 
     // Untagged flat roofs run the roof pass that lays their membrane, parapet
