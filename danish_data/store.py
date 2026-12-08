@@ -30,7 +30,7 @@ import time
 
 from pyproj import Transformer
 from shapely import from_wkt
-from shapely.geometry import Point, Polygon, box
+from shapely.geometry import Polygon, box
 
 from fetch import AREA_KM2, atomic_json, bounds, fetch, load_key, progress_printer, request_page
 from prepare import identity, prepare
@@ -39,7 +39,6 @@ import eaves
 import hedges
 import mcdk_cache
 import towers
-import trees
 
 SCHEMA = 'arnis-dk.store/1'
 # 9 km², under fetch.REQUEST_KM2, so one tile is one geometry query.
@@ -106,13 +105,9 @@ def fetch_tile(key, api_key, token=None, transport=request_page, opener=None):
     # So are every building's eaves and roof; a tower is not its church's roof.
     stands = (eaves.measure(outlines, heights, [Polygon(tower['ring']) for tower in found])
               if heights is not None else {})
-    # And the trees, clear of the buildings and hedges.
-    crowns = trees.find(heights, box(x0, y0, x1, y1),
-                        [read[0] for read in (eaves.outline(row.get('geometri')) for row in outlines) if read],
-                        [from_wkt(row['geometri']['wkt']) for row in hedge_rows]) if heights is not None else []
     return {'schema': SCHEMA, 'tile': key, 'snapshot': at.isoformat(), 'height_model': heights is not None,
             'geodanmark': outlines, 'bbr': bbr, 'dar': dar, 'hedges': hedge_rows, 'scrub': scrub_rows,
-            'shares': shares, 'towers': measured, 'eaves': stands, 'trees': crowns}
+            'shares': shares, 'towers': measured, 'eaves': stands}
 
 
 def build(store, keys, api_key, token=None, workers=2, older_than=None, progress=None,
@@ -212,10 +207,7 @@ def supplement(store, bbox, output, fetch_missing=None, workers=4, progress=None
     docs = sorted((load(store, key) for key in keys), key=lambda doc: doc['snapshot'])
     # A record on a tile border is in both tiles; oldest first, so the newest version wins.
     merged, shares, measured, stands = {name: {} for name in REGISTERS}, {}, {}, {}
-    crowns = {}
     for doc in docs:
-        # A tile kept from before trees were found has none.
-        crowns[doc['tile'] if isinstance(doc['tile'], str) else tuple(doc['tile'])] = doc.get('trees', [])
         for name in REGISTERS:
             merged[name].update((identity(row.get('id_lokalId')), row) for row in doc[name])
         shares.update(doc['shares'])
@@ -244,8 +236,6 @@ def supplement(store, bbox, output, fetch_missing=None, workers=4, progress=None
                                                merged['bbr'].values(), at), measured)
     eaves.apply(result, stands)
     canopies.apply(result)
-    trees.append_elements(result, [c for found in crowns.values() for c in found
-                                   if area.contains(Point(c[0], c[1]))], TO_WGS84)
     meta = result['arnis_dk']
     meta['hedges'] = {'height_model': all(doc['height_model'] for doc in docs), 'counts': counts}
     if any(doc['height_model'] for doc in docs):

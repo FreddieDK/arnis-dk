@@ -481,11 +481,6 @@ pub fn measured_storeys(tags: &HashMap<String, String>) -> Option<(i32, i32)> {
 /// On a church tower the supplement adds as a building part: the church's GeoDanmark id,
 /// and once the tower has found the building it stands in, that building's element id.
 pub const TOWER_TAG: &str = "arnis:tower";
-
-/// A tree the height model shows (`danish_data/trees.py`): a crown standing over the ground
-/// outside buildings. It is planted where it stands, and the town's guessed trees give way to
-/// these.
-pub const TREE_TAG: &str = "arnis:tree";
 /// A tower stands in the building that holds at least this share of its footprint.
 const TOWER_INSIDE: f64 = 0.5;
 /// How far a church's outline may lie outside the corners its tower was surveyed at and
@@ -1334,11 +1329,10 @@ pub fn apply(
     {
         return Err("Danish supplement has an ID collision with existing OSM data".into());
     }
-    // Real hedges and scrub join as they are, and so do the trees the height model shows;
-    // the merge only takes building footprints.
+    // Real hedges and scrub join as they are; the merge only takes building footprints.
     let (greenery, incoming): (Vec<_>, Vec<_>) = incoming
         .into_iter()
-        .partition(|e| e.tags().contains_key("arnis:hedge") || e.tags().contains_key(TREE_TAG));
+        .partition(|e| e.tags().contains_key("arnis:hedge"));
     // So do church towers: a tower is a part of the church it stands in, and the merge
     // would leave it out as one more outline over that church.
     let (towers, incoming): (Vec<_>, Vec<_>) = incoming

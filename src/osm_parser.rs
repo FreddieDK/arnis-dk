@@ -74,7 +74,6 @@ const DANISH_SUPPLEMENT_TAGS: &[&str] = &[
     "arnis:geodanmark_id",
     "arnis:hedge",
     "arnis:tower",
-    "arnis:tree",
 ];
 
 /// The prefix of a Flemish GRB building (`Gbg/`) or annex (`Gba/`) in a
