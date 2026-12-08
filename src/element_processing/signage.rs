@@ -1210,6 +1210,23 @@ fn place_wall_panel(
         })
     };
 
+    // Arnis-DK: plates keep their distance. Every shop behind a wall asks for a plate on
+    // it, and the only rule was that two must not touch: nine stalls of a food hall in
+    // Aarhus hung theirs in a heap, a row above each other and a step in front of each
+    // other where the wall runs askew, each backed by blocks that hid the next. A plate
+    // now needs PLATE_GAP clear columns at either end, on its own row and the rows next to
+    // it, at any depth a stepped wall may put a plate. `place_facade_sign` slides it along
+    // the wall to such a place, and where the wall has none left the plate is not hung.
+    let crowded = (-PLATE_GAP..cols + PLATE_GAP).any(|c| {
+        (-2..=2).any(|depth| {
+            let (hx, hz) = host_at(c, depth);
+            (-1..=1).any(|dy| editor.cell_has_frame(hx + fx, y + dy, hz + fz))
+        })
+    });
+    if crowded {
+        return false;
+    }
+
     // One depth for the whole plate, else a diagonal wall staggers the tiles. Nearest
     // first, and a farther depth must win by more than one column to be taken.
     let mut best: Option<(i32, i32)> = None;
@@ -1327,6 +1344,8 @@ fn split_lines(text: &str, max_len: usize, max_lines: usize) -> Vec<String> {
 
 /// How far a name plate may slide along the wall when its own spot is taken.
 const FACADE_SIGN_SLIDE: i32 = 6;
+/// Arnis-DK: clear columns a name plate keeps to the next plate on its wall.
+const PLATE_GAP: i32 = 2;
 
 /// Name plate on the anchor block, retried one row up when the cell in front is
 /// taken, then slid along the wall, nearest first: two shops behind one wall
@@ -2813,6 +2832,59 @@ mod tests {
                     .all(|&(ax, ay, az)| (ay, az) != (y, z) || (ax - x).abs() > 1),
                 "plates overlap or touch: {a:?} {b:?}"
             );
+        }
+    }
+
+    /// Freddie's report from Aarhus: the stalls of a food hall, all behind one wall.
+    #[test]
+    fn the_plates_of_many_shops_behind_one_wall_keep_their_distance() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(60.0, 40.0).unwrap();
+        let mut editor = crate::element_processing::building_test_support::test_editor(&xzbbox);
+        let names = [
+            "Pizza Club",
+            "Craft Burger",
+            "Food Hall",
+            "Ismejeri",
+            "Thai",
+            "Seafood",
+            "Tacos",
+        ];
+        let keys: Vec<DecalKey> = names
+            .iter()
+            .map(|name| DecalKey::text(TextStyle::Fascia, *name, 2))
+            .collect();
+        let ctx = std::sync::Arc::new(test_ctx(keys.clone()));
+        editor.set_map_decals(true);
+        editor.set_signage(std::sync::Arc::clone(&ctx));
+        // A wall along x that steps back a block every four, as one running askew does.
+        for x in 5..55 {
+            for y in 1..=6 {
+                editor.set_block_absolute(STONE_BRICKS, x, y, 20 + (x - 5) / 4, None, None);
+            }
+        }
+        // Seven stalls two blocks apart, each asking for a plate on the wall before it.
+        let mut hung = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            let x = 20 + 2 * i as i32;
+            let z = 20 + (x - 5) / 4;
+            if place_facade_sign(&mut editor, x, 4, z, 2, &NameSign::Decal(key.clone())) {
+                hung.push(placed_tiles(&editor, &ctx, key));
+            }
+        }
+        assert!(hung.len() >= 3, "the wall holds several plates: {hung:?}");
+        assert!(hung.len() < keys.len(), "but not seven in a heap: {hung:?}");
+        for (i, a) in hung.iter().enumerate() {
+            assert_eq!(a.len(), 2, "a plate is hung whole");
+            for b in &hung[i + 1..] {
+                for &(_, ax, ay, _) in a {
+                    for &(_, bx, by, _) in b {
+                        assert!(
+                            (ay - by).abs() > 1 || (ax - bx).abs() > PLATE_GAP,
+                            "plates {a:?} and {b:?} crowd each other"
+                        );
+                    }
+                }
+            }
         }
     }
 
