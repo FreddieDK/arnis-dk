@@ -1066,7 +1066,13 @@ impl<'a> WorldEditor<'a> {
                 .iter()
                 .any(|&(dx, dz)| self.cover_class(x + dx, z + dz) == crate::land_cover::LC_BUILT_UP)
             });
-        !urban || crate::trees::density::keep_urban_tree(x, z)
+        // Arnis-DK: where the height model's trees are on the map, a town has them in place of
+        // guesses; they stand where they stand and do not ask here.
+        let measured = self
+            .tree_density
+            .as_ref()
+            .is_some_and(|a| a.has_measured_trees());
+        !urban || (!measured && crate::trees::density::keep_urban_tree(x, z))
     }
 
     /// Sets where mapped cranes stand (shared across the main and tile editors).

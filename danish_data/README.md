@@ -270,6 +270,30 @@ including forests inside urban areas; polygon holes are not treated as forest.
 Natural-ground requirements still apply. Unmapped woodland near buildings can
 still be thinned. Existing worlds are not modified automatically.
 
+## Trees from the height model
+
+`trees.py` finds the tree crowns in the height model (surface minus terrain) and adds a
+node for each to the supplement: `natural=tree`, its `height` in metres and
+`arnis:tree=height_model`.
+
+- **A crown:** growth of 3 m and more outside buildings and hedges, in a patch: six of
+  the nine cells round a cell, so a lamp post, a mast or a wire is not one. Uneven over
+  5 m (0.3 m and more), so the flat top of a lorry or of a shed the register lacks is
+  not one either. Its top stands 4 to 40 m high.
+- **One trunk per crown,** at its highest point, and at least 5 m from the next. The
+  area is read in squares of 400 m.
+- **In the generator** a measured tree stands where it is: in a pavement too, as a street
+  tree does, but never in a carriageway (`MappedTree::measured`). Where the map has
+  measured trees, a town keeps none of the guessed ones (`TreeDensityAreas`); woods,
+  fields and gardens outside towns keep theirs.
+- **The store** finds the crowns of each tile when it fetches it (`trees` in the tile
+  doc); a tile kept from before has none until it is fetched again.
+- In the middle of Slagelse, against the height model's 10.6 per cent, the open ground
+  had a tree over 3.2 per cent, and 12 per cent of the real crowns had one. Now 7.4
+  and 41 per cent, and 41 per cent of the leaves stand where the model shows no tree,
+  against 61. Plain Arnis keeps every guess: 10.6 per cent, 38 per cent of the crowns,
+  63 per cent of its leaves astray. The test square holds 1,287 trees.
+
 ## Hedges and scrub
 
 GeoDanmark maps hedges, fences and walls as `Hegn` lines, and scrub as

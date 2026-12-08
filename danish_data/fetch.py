@@ -325,6 +325,7 @@ def main():
             import canopies
             import eaves
             import towers
+            import trees
             from shapely.geometry import Polygon
             token = load_token(args.credentials_file)
             if not token and not mcdk_cache.enabled():
@@ -338,6 +339,8 @@ def main():
             eaves.add(result, outlines, heights, [Polygon(tower['ring']) for tower in found])
             # After the eaves: a canopy's height is the one measured at its edge.
             canopies.apply(result)
+            # The trees the height model shows, clear of the buildings and hedges.
+            trees.add(result, heights, bbox)
         result['arnis_dk']['download'] = {'service': 'Datafordeler GraphQL v2', 'snapshot': snapshot.name}
         atomic_json(args.output, result)
         print(json.dumps(result['arnis_dk']['counts'], indent=2))

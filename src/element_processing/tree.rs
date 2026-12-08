@@ -670,6 +670,28 @@ impl Tree {
         building_footprints: Option<&BuildingFootprintBitmap>,
         bridge_surface: Option<&BridgeSurfaceMap>,
     ) -> bool {
+        Self::spot_ok_for(
+            editor,
+            x,
+            z,
+            allow_on_paved,
+            false,
+            building_footprints,
+            bridge_surface,
+        )
+    }
+
+    /// `spot_ok`, and for a tree the height model shows (`measured`) a pavement does, and a
+    /// town's thinning does not apply: the crown is there.
+    fn spot_ok_for(
+        editor: &WorldEditor,
+        x: i32,
+        z: i32,
+        allow_on_paved: bool,
+        measured: bool,
+        building_footprints: Option<&BuildingFootprintBitmap>,
+        bridge_surface: Option<&BridgeSurfaceMap>,
+    ) -> bool {
         let ground: &[Block] = if allow_on_paved {
             &[WATER]
         } else {
@@ -681,9 +703,12 @@ impl Tree {
             || editor.check_for_block(x, 0, z, Some(ground))
             || bridge_surface.is_some_and(|b| b.contains(x, z))
             || (!allow_on_paved && editor.surface_is_sealed(x, z))
-            // Arnis-DK: every tree needs natural soil, and towns keep fewer of them.
-            || !scattered_tree_ground(editor, x, z)
-            || !editor.urban_tree_density_allows(x, z))
+            // Arnis-DK: every tree needs natural soil, and towns keep fewer of them; a measured
+            // one keeps off the carriageway only.
+            || (measured && editor.on_carriageway(x, z))
+            || (!measured
+                && (!scattered_tree_ground(editor, x, z)
+                    || !editor.urban_tree_density_allows(x, z))))
     }
 
     /// The species mix for a scattered tree, keyed on the column.
@@ -847,8 +872,10 @@ impl Tree {
 
         // Roads, pitches and other paved areas own their columns. The block check
         // below cannot see this: a surface=dirt track is dirt like any field, and a
-        // pitch drawn after the park around it has not been painted yet.
-        if !scattered_tree_ground(editor, x, z) {
+        // pitch drawn after the park around it has not been painted yet. Arnis-DK: a tree
+        // the height model shows stands in a pavement too, as street trees do.
+        let measured = mapped.is_some_and(|m| m.measured);
+        if !measured && !scattered_tree_ground(editor, x, z) {
             return;
         }
 
@@ -872,7 +899,15 @@ impl Tree {
             match nearest_fit(editor, x, z, reach, |ax, az| {
                 (editor.owns(ax, az)
                     && !editor.on_carriageway(ax, az)
-                    && Self::spot_ok(editor, ax, az, true, building_footprints, bridge_surface))
+                    && Self::spot_ok_for(
+                        editor,
+                        ax,
+                        az,
+                        true,
+                        measured,
+                        building_footprints,
+                        bridge_surface,
+                    ))
                 .then_some(())
             }) {
                 Some((ax, az, ())) => (ax, az),
@@ -903,6 +938,7 @@ impl Tree {
         // Both tree models are fixed block sizes, so at low scale they tower over the world.
         let scale = editor.scale();
         if (scale < MICRO_TREE_MAX_SCALE || editor.tree_pack().is_none())
+            && !measured
             && !editor.urban_tree_density_allows(x, z)
         {
             return;
@@ -925,11 +961,12 @@ impl Tree {
             let hint = habitat_for_tree_type(tree_type);
             let elev_y = editor.terrain_level(x, z).unwrap_or(base_y);
             let spot_ok = |sx: i32, sz: i32| {
-                Self::spot_ok(
+                Self::spot_ok_for(
                     editor,
                     sx,
                     sz,
                     allow_on_paved,
+                    measured,
                     building_footprints,
                     bridge_surface,
                 )
@@ -2539,6 +2576,52 @@ mod road_clearance_tests {
         assert_eq!(at(4.0), at(1.0));
         assert_eq!(at(0.5), (Some(2), Some(2)));
         assert_eq!(headroom(&editor_at(&xzbbox, false, true, 1.0), 5, 5), None);
+    }
+
+    /// Arnis-DK: a tree the height model shows stands in the pavement, as a street tree
+    /// does, but never in the carriageway.
+    #[test]
+    fn a_measured_tree_stands_in_the_pavement_but_not_in_the_road() {
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, SIZE - 1, SIZE - 1).unwrap();
+        let mut editor = editor_at(&xzbbox, false, true, 0.2);
+        let tags: HashMap<String, String> = [
+            ("natural", "tree"),
+            ("height", "9"),
+            (crate::danish_buildings::TREE_TAG, "height_model"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let measured = MappedTree::from_tags(&tags, 1);
+        assert!(measured.measured);
+        let in_road = (60, *ROAD.start() + 2);
+        Tree::create_mapped(
+            &mut editor,
+            (in_road.0, 1, in_road.1),
+            &measured,
+            None,
+            None,
+        );
+        let on_path = (20, *FOOTWAY.start());
+        Tree::create_mapped(
+            &mut editor,
+            (on_path.0, 1, on_path.1),
+            &measured,
+            None,
+            None,
+        );
+        assert!(wood_count(&editor) > 0, "the street tree stands");
+        assert_eq!(
+            blocks_near(&editor, in_road.0, in_road.1, 1)
+                - blocks_near(
+                    &editor_at(&xzbbox, false, true, 0.2),
+                    in_road.0,
+                    in_road.1,
+                    1
+                ),
+            0,
+            "nothing in the road"
+        );
     }
 
     /// Arnis-DK: upstream lets a mapped tree stand on a sidewalk and moves one mapped in

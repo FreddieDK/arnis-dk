@@ -18,6 +18,9 @@ pub struct MappedTree {
     pub genus: Option<String>,
     pub conifer: Option<bool>,
     pub height_m: Option<f64>,
+    /// Arnis-DK: the height model shows its crown (`danish_buildings::TREE_TAG`), so it stands
+    /// where it is, in a pavement too, and a town does not thin it out.
+    pub measured: bool,
 }
 
 impl MappedTree {
@@ -51,6 +54,7 @@ impl MappedTree {
             genus,
             conifer,
             height_m,
+            measured: tags.contains_key(crate::danish_buildings::TREE_TAG),
         }
     }
 }

@@ -40,6 +40,8 @@ impl Area {
 pub struct TreeDensityAreas {
     urban: Vec<Area>,
     forest: Vec<Area>,
+    /// Arnis-DK: the map has the trees the height model shows; a town then keeps no guessed ones.
+    measured_trees: bool,
 }
 
 fn ring(w: &ProcessedWay) -> Option<LineString<f64>> {
@@ -58,6 +60,9 @@ fn ring(w: &ProcessedWay) -> Option<LineString<f64>> {
 impl TreeDensityAreas {
     pub fn collect(elements: &[ProcessedElement]) -> Self {
         let mut result = Self::default();
+        result.measured_trees = elements
+            .iter()
+            .any(|e| e.tags().contains_key(crate::danish_buildings::TREE_TAG));
         for e in elements {
             let tags = e.tags();
             let forest = tags.get("landuse").map(String::as_str) == Some("forest")
@@ -109,6 +114,11 @@ impl TreeDensityAreas {
         self.forest.iter().any(|a| a.contains(&p))
     }
 
+    /// Whether the map has the trees the height model shows.
+    pub fn has_measured_trees(&self) -> bool {
+        self.measured_trees
+    }
+
     pub fn is_urban(&self, x: i32, z: i32) -> bool {
         let p = Point::new(x as f64, z as f64);
         self.urban.iter().any(|a| a.contains(&p))
@@ -141,6 +151,25 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn measured_trees_are_noticed() {
+        let urban = ProcessedElement::Way(square(1, 0, 100, "landuse", "residential"));
+        assert!(!TreeDensityAreas::collect(&[urban.clone()]).has_measured_trees());
+        let tree = ProcessedElement::Node(ProcessedNode {
+            id: 2,
+            x: 5,
+            z: 5,
+            tags: HashMap::from([
+                ("natural".into(), "tree".into()),
+                (
+                    crate::danish_buildings::TREE_TAG.into(),
+                    "height_model".into(),
+                ),
+            ]),
+        });
+        assert!(TreeDensityAreas::collect(&[urban, tree]).has_measured_trees());
     }
 
     #[test]
