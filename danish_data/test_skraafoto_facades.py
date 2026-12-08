@@ -185,6 +185,112 @@ class Colour(unittest.TestCase):
         np.testing.assert_array_equal(gain, [1.0, 1.0, 1.0])
         self.assertEqual((n_sun, n_shade), (0, 0))
 
+    def wall(self, rgb, lit, direct=0.0):
+        """A wall of one metre by one in a single colour: sunlit with the sun `direct` on it,
+        or what the surface model calls shaded."""
+        n = sf.TEX_PX_PER_M * sf.TEX_PX_PER_M
+        return {'rows': 1, 'cols': 1, 'tex': np.tile(np.array(rgb, dtype=np.float32), (n, 1)),
+                'lit': np.full(n, lit), 'direct': np.full(n, direct if lit else 0.0, dtype=np.float32)}
+
+    def test_a_wall_the_sun_stands_square_on_is_brought_down_to_a_grazed_one(self):
+        brick = [226.0, 150.0, 120.0]
+        grazed = sf.even_sun(self.wall(brick, True, sf.SUN_REF))[0]
+        square = sf.even_sun(self.wall(brick, True, 0.9))[0]
+        np.testing.assert_allclose(grazed, brick)
+        expected = sf.to_srgb(sf.to_linear(np.array(brick)) * (sf.AMBIENT + sf.SUN_REF) / (sf.AMBIENT + 0.9))
+        np.testing.assert_allclose(square, expected, atol=0.01)
+        # Darker, and the same colour: the channels keep their ratio in linear light.
+        self.assertLess(square[0], 180)
+        np.testing.assert_allclose(sf.to_linear(square) / sf.to_linear(np.array(brick)), [0.7 / 1.3] * 3, rtol=1e-3)
+        # A wall sampled before the sun on it was kept is left as it is.
+        old = {'tex': np.array([brick], dtype=np.float32), 'lit': np.array([True])}
+        np.testing.assert_allclose(sf.even_sun(old)[0], brick)
+
+    def test_a_bright_wall_the_model_calls_shaded_is_not_lifted(self):
+        gain = np.array([6.0, 5.5, 4.0], dtype=np.float32)
+        # Halfway between shade at 0.05 and sun at 0.30, in linear light.
+        split = float(np.sqrt(0.05 * 0.30))
+        in_shade = sf.to_srgb(np.array([0.05, 0.04, 0.05], dtype=np.float32)).tolist()
+        in_sun = sf.to_srgb(np.array([0.34, 0.20, 0.15], dtype=np.float32)).tolist()
+        lifted, _ = sf.finish_wall(self.wall(in_shade, False), sf.Light(gain, split))
+        left, _ = sf.finish_wall(self.wall(in_sun, False), sf.Light(gain, split))
+        self.assertGreater(int(lifted[0, 0, 0]), 2 * in_shade[0])
+        # Chroma is given back to both; the bright one is no brighter than it was.
+        expected = sf.restore_chroma(np.array([in_sun], dtype=np.float32))[0]
+        np.testing.assert_allclose(left[0, 0, :3], expected, atol=1.0)
+        self.assertLess(int(left[0, 0, :3].min()), 200, 'lifted six times it would be white')
+
+    def test_a_lifted_pixel_past_full_brightness_keeps_its_colour(self):
+        gain = np.array([6.0, 6.0, 6.0], dtype=np.float32)
+        red = sf.to_srgb(np.array([0.30, 0.10, 0.08], dtype=np.float32)).tolist()
+        cells, _ = sf.finish_wall(self.wall(red, False), gain)
+        r, g, b = (int(v) for v in cells[0, 0, :3])
+        self.assertEqual(r, 255)
+        self.assertLess(g, 190)
+        self.assertLess(b, 170)
+
+    def test_the_gain_is_measured_on_walls_with_the_sun_evened_out(self):
+        n = 18000
+        tex = np.concatenate([np.full((n, 3), 200.0, dtype=np.float32), np.full((n, 3), 80.0, dtype=np.float32)])
+        lit = np.r_[np.ones(n, bool), np.zeros(n, bool)]
+        square = {'tex': tex, 'lit': lit, 'direct': np.r_[np.full(n, 0.9), np.zeros(n)].astype(np.float32)}
+        light, _, _ = sf.light_of([square])
+        sun = sf.to_linear(np.array([200.0]))[0] * (sf.AMBIENT + sf.SUN_REF) / (sf.AMBIENT + 0.9)
+        shade = sf.to_linear(np.array([80.0]))[0]
+        np.testing.assert_allclose(light.gain, [sun / shade] * 3, rtol=1e-4)
+        self.assertAlmostEqual(light.split, float(np.sqrt(sun * shade)), places=4)
+        empty, _, _ = sf.light_of([])
+        self.assertEqual((empty.split, empty.exposure, empty.chroma), (None, 1.0, sf.CHROMA_GAIN))
+
+    def test_a_white_wall_in_the_sun_stays_white(self):
+        # At the top of the range a pixel is at least that bright; washed-out brick, a
+        # little under it, comes down.
+        white = sf.even_sun(self.wall([252.0, 252.0, 250.0], True, 0.9))[0]
+        washed = sf.even_sun(self.wall([226.0, 214.0, 208.0], True, 0.9))[0]
+        self.assertGreater(white.min(), 235)
+        self.assertLess(washed.max(), 185)
+
+    def test_a_dark_flight_is_brought_up_until_its_white_walls_are_white(self):
+        n = sf.TEX_PX_PER_M * sf.TEX_PX_PER_M * 8
+
+        def town(exposed):
+            # Forty walls from dark brick to white, as the flight exposed them.
+            walls = []
+            for i in range(40):
+                albedo = 0.12 + 0.02 * i
+                rgb = sf.to_srgb(np.clip(np.array([albedo, albedo * 0.8, albedo * 0.7]) * exposed, 0, 1))
+                walls.append({'tex': np.tile(rgb, (n, 1)).astype(np.float32), 'lit': np.ones(n, bool),
+                              'direct': np.full(n, sf.SUN_REF, dtype=np.float32)})
+            return sf.light_of(walls)[0]
+
+        bright, dark = town(1.6), town(0.6)
+        self.assertEqual(bright.exposure, 1.0, 'a flight that reaches white is left alone')
+        self.assertGreater(dark.exposure, 1.5)
+        self.assertLessEqual(dark.exposure, sf.MAX_EXPOSURE)
+        brick = sf.to_srgb(np.array([0.2, 0.1, 0.08]) * 0.6).tolist()
+        up = sf.even_sun(self.wall(brick, True, sf.SUN_REF), dark.exposure)[0]
+        np.testing.assert_allclose(sf.to_linear(up), np.array([0.2, 0.1, 0.08]) * 0.6 * dark.exposure, rtol=2e-2)
+
+    def test_hazy_air_gets_more_of_its_colour_back(self):
+        n = sf.TEX_PX_PER_M * sf.TEX_PX_PER_M * 8
+
+        def town(chroma_scale):
+            walls = []
+            for i in range(40):
+                # Brick and render in the sun, and a few white walls at the top of the range.
+                tone = [252.0, 252.0, 252.0] if i >= 36 else [205.0, 155.0 + i, 150.0]
+                lab = sf.oklab_from_srgb(np.array([tone], dtype=np.float32))
+                lab[:, 1:] *= chroma_scale
+                rgb = sf.srgb_from_oklab(lab)[0]
+                walls.append({'tex': np.tile(rgb, (n, 1)).astype(np.float32), 'lit': np.ones(n, bool),
+                              'direct': np.full(n, sf.SUN_REF, dtype=np.float32)})
+            return sf.light_of(walls)[0]
+
+        clear, hazy = town(1.0), town(0.6)
+        self.assertGreater(hazy.chroma, clear.chroma)
+        self.assertLessEqual(hazy.chroma, sf.CHROMA_GAIN * sf.CHROMA_RANGE[1] + 1e-6)
+        self.assertGreaterEqual(clear.chroma, sf.CHROMA_GAIN * sf.CHROMA_RANGE[0] - 1e-6)
+
 
 class Sun(unittest.TestCase):
     def test_late_morning_in_copenhagen_in_april(self):

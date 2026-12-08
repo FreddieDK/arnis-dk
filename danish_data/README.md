@@ -355,16 +355,34 @@ arnis --bbox 55.677,12.585,55.681,12.595 --danish-buildings buildings.json \
   as seeing a wall only when the line to the camera clears the surface model.
 - **Colours:**
   - Walls are sampled per metre along the wall and per metre up it.
-  - Shaded walls are lifted by a shade-to-sun ratio measured over the whole run.
+  - Every run's walls are brought to one light before they are read (`light_of`):
+    - A wall the sun stands square on is lit about twice as hard as the ground the
+      camera exposed for, and washes out. It is brought to what it would read with the
+      sun grazing it. A pixel at the top of the photo's range stays there: that is a
+      white wall in the sun.
+    - Shaded walls are lifted by a shade-to-sun ratio measured over the whole run, but
+      only where they are shade: a wall the surface model calls shaded that reads halfway
+      to the sunlit ones stood in the sun, and lifted six times it burnt out to white.
+    - The flights are not exposed alike. A run whose brightest sunlit walls do not reach
+      white is brought up until they do (Odense by 2.2), and the saturation given back
+      follows how colourful the run's walls are (1.6 in Odense, 2.4 in hazier Aarhus).
   - At a block a metre Arnis builds a building in one wall colour, that of the whole
     building. A colour for every wall and storey made patches of one small house.
   - The colour says what a wall looks like, not what it is made of. A strong red to
     orange-brown is built as brick on any building. A building the registers or OSM
-    call brick keeps its brick unless the photo plainly shows paint: a warm tone is
-    red brick, a muted yellow is yellow brick (end stone bricks), and white, light
-    grey or a strong yellow is paint or render.
-  - Green, blue, violet and near black are glass, trees or shadow: the building then
-    keeps the wall it would have had without a measured colour.
+    call brick keeps its brick unless the photo plainly shows paint: a red to orange
+    tone is red brick, a yellow with some colour to it is yellow brick (end stone
+    bricks), and white, cream, a faint pink at full brightness or a strong yellow is
+    paint or render.
+  - Green, blue, violet and near black are glass, trees or shadow, and a dull grey on a
+    brick building is its wall in the shade or brick the sun washed out: the building
+    then keeps the wall it would have had without a measured colour.
+  - An OSM building knows what it is made of from the register building covering most
+    of it, as it knows its height.
+  - Set beside Street View this turned Aarhus' red brick streets from white to brick
+    (58 per cent more brick in the test square) and Slagelse's pale rendered fronts from
+    yellow brick to render (yellow brick more than halved). A block of flats built as
+    one can still come out striped: each stairwell is read on its own.
   - Roofs are measured in the straight-down photo. A roof whose sunlit slope is red or
     orange takes that slope's colour, as the shaded slope hides it; any other roof takes
     the median of its whole footprint.

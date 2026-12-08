@@ -32,7 +32,7 @@ Skråfoto and DHM are free data from Klimadatastyrelsen; both need a Dataforsyni
 (DATAFORSYNINGEN_TOKEN, or --credentials-file).
 """
 import argparse
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -82,6 +82,42 @@ RAY_START_M = 0.5
 WINDOW_DARK = 0.62
 WINDOW_SHARE = 0.35
 CHROMA_GAIN = 2.0
+# A wall the sun stands square on is lit about twice as hard as the ground the camera
+# exposed for, and reads washed out: in Aarhus, photographed late in the afternoon, half
+# the walls with the sun over 0.7 on them (the cosine of its angle to the wall's normal)
+# read brighter than 0.8, against one in fourteen of those under 0.3, and red brick
+# streets came out white. A sunlit pixel is brought to what the same wall would read with
+# the sun at SUN_REF on it, counting the light of the sky as AMBIENT of the sun's. Fitted
+# on Aarhus' walls, whose brightness in linear light goes as 0.20 + 0.52 times the sun on
+# them.
+AMBIENT = 0.4
+SUN_REF = 0.3
+LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+# A white wall in the sun sits at the top of the photo's range: of Slagelse's sunlit walls
+# a fifth read over 0.95 in their brightest channel, and those are grey to within 0.02 of
+# saturation. A pixel that high is at least that bright, so it keeps its place: the sun is
+# evened out below HIGHLIGHT and fades out over the last of the range. Evened all the way,
+# white walls came down to the grey that washed-out brick reads as, and nothing told them
+# apart.
+HIGHLIGHT = 0.9
+# The flights are not exposed alike. The brightest twentieth of sunlit walls starts at
+# 1.0 in linear light in Slagelse and 0.91 in Aarhus, but at 0.55 in Odense, whose white
+# walls read as grey ones. A run darker than WHITE_WALL there is brought up to it, by
+# MAX_EXPOSURE at most: what reads as a white wall then means the same in every town.
+WHITE_WALL = 0.9
+MAX_EXPOSURE = 2.5
+# Nor does the air take the same saturation everywhere: the most colourful tenth of
+# sunlit walls starts at an OkLab chroma of 0.044 in Slagelse, 0.057 in Odense and 0.036
+# in Aarhus. CHROMA_GAIN is scaled so that it starts at WALL_CHROMA, within CHROMA_RANGE
+# of what Nyhavn measured.
+WALL_CHROMA = 0.045
+CHROMA_RANGE = (0.8, 1.6)
+# Fewer sunlit walls than this in the spread say too little about the run.
+MIN_WALLS = 30
+
+# How a run's walls are brought to one light: what its shade is lifted by and where shade
+# ends (see light_of), the exposure its walls are scaled by, and the chroma given back.
+Light = namedtuple('Light', 'gain split exposure chroma', defaults=(None, 1.0, CHROMA_GAIN))
 # Buildings whose walls measure the shade-to-sun gain of an area.
 GAIN_SAMPLE = 100
 TIER_A = 0.5
@@ -593,13 +629,13 @@ def srgb_from_oklab(lab):
     return np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055) * 255.0
 
 
-def restore_chroma(rgb):
+def restore_chroma(rgb, gain=CHROMA_GAIN):
     """Gives the facade colours back the saturation the air took. Measured on Nyhavn's
     canal front: the photo's most saturated facade pixels reach 0.054 OkLab chroma,
     about half what its ochre and red paint has, so every wall read as grey stone once
     Arnis matched it to a block. Lightness and hue stay; greys stay grey."""
     lab = oklab_from_srgb(rgb)
-    lab[..., 1:] *= CHROMA_GAIN
+    lab[..., 1:] *= gain
     return srgb_from_oklab(lab)
 
 
@@ -768,13 +804,17 @@ def sample_wall(a, b, normal, heights, photos, zmax):
     # Sunlit cells: when its photo was taken, the wall faced the sun and the line to the
     # sun cleared the surface model.
     lit = np.zeros(cols * rows, dtype=bool)
+    # How squarely the sun stood on each sunlit cell: the cosine of its angle to the wall.
+    direct = np.zeros(cols * rows, dtype=np.float32)
     mid = np.array([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, base])
     for k in set(owner[owner >= 0].tolist()):
         sun = photos[k].sun
-        if sun[2] <= 0 or float(np.dot(normal, sun[:2])) <= 0.02:
+        on_wall_sun = float(np.dot(normal, sun[:2]))
+        if sun[2] <= 0 or on_wall_sun <= 0.02:
             continue
         mine = owner == k
         lit[mine] = visible(heights, cx[mine], cy[mine], cz[mine], normal, mid + sun * 50000.0, zmax)
+        direct[mine & lit] = on_wall_sun
 
     # The texture, each cell from the photo that owns it.
     n = TEX_PX_PER_M
@@ -797,45 +837,122 @@ def sample_wall(a, b, normal, heights, photos, zmax):
         return None
     return {
         'length': length, 'cols': cols, 'rows': rows, 'base': base, 'height': wall_h,
-        'seen': seen_share, 'tex': tex, 'lit': lit[cell_of],
+        'seen': seen_share, 'tex': tex, 'lit': lit[cell_of], 'direct': direct[cell_of],
         'photos': sorted({photos[k].id for k in set(owner[owner >= 0].tolist())}),
     }
 
 
-def shadow_gain(samples):
-    """Per channel, in linear light, how much brighter the sunlit facade pixels are than
-    the shaded ones over every wall of the run: the ratio of their medians. A shaded wall
-    is lit by the blue sky alone; in the first trial that turned Charlottenborg's red
-    brick, on the shaded side of Nyhavn, into dark violet grey."""
+def even_sun(w, exposure=1.0):
+    """A sampled wall's pixels in even light: the run's exposure taken out (see WHITE_WALL),
+    and the sunlit ones brought to the light of a wall the sun stands SUN_REF on (see
+    AMBIENT). Only walls it stands squarer on change, and get darker; a pixel at the top of
+    the range stays there (see HIGHLIGHT)."""
+    tex = w['tex']
+    valid = ~np.isnan(tex).any(axis=1)
+    if exposure != 1.0 and valid.any():
+        tex = tex.copy()
+        linear = to_linear(tex[valid]) * exposure
+        tex[valid] = to_srgb(linear / np.maximum(linear.max(axis=1, keepdims=True), 1.0))
+    direct = w.get('direct')
+    if direct is None:
+        return tex
+    square = w['lit'] & (direct > SUN_REF) & valid
+    if not square.any():
+        return tex
+    tex = tex.copy()
+    factor = (AMBIENT + SUN_REF) / (AMBIENT + direct[square])
+    kept = np.clip((tex[square].max(axis=1) / 255.0 - HIGHLIGHT) / (1.0 - HIGHLIGHT), 0.0, 1.0)
+    tex[square] = to_srgb(to_linear(tex[square]) * (factor + (1.0 - factor) * kept)[:, None])
+    return tex
+
+
+def light_of(samples):
+    """The light of a run, measured over the walls of a spread of its buildings, and how
+    many sunlit and shaded pixels it was measured on.
+
+    - exposure: what brings the run's white walls to the top of the range (see WHITE_WALL).
+    - gain: per channel, in linear light, how much brighter the sunlit facade pixels are
+      than the shaded ones (the ratio of their medians). A shaded wall is lit by the blue
+      sky alone; in the first trial that turned Charlottenborg's red brick, on the shaded
+      side of Nyhavn, into dark violet grey.
+    - split: the brightness between the two, past which a wall was not in the shade
+      whatever the surface model says. None when nothing is lifted.
+    - chroma: the saturation given back (see WALL_CHROMA)."""
+    ones = np.ones(3, dtype=np.float32)
     if not samples:
         # No wall came out of the spread (a cell of one shed seen in no photo): nothing to lift.
-        return np.ones(3, dtype=np.float32), 0, 0
+        return Light(ones), 0, 0
+
+    def sunlit_walls(exposure):
+        """The middle sunlit colour of each wall with enough of them, in even light."""
+        walls = []
+        for w in samples:
+            tex = even_sun(w, exposure)
+            sunlit = tex[~np.isnan(tex).any(axis=1) & w['lit']]
+            if len(sunlit) >= 200:
+                walls.append(np.median(sunlit, axis=0))
+        return np.array(walls, dtype=np.float32).reshape(-1, 3)
+
+    exposure = 1.0
+    walls = sunlit_walls(1.0)
+    if len(walls) >= MIN_WALLS:
+        brightest = float(np.percentile(to_linear(walls) @ LUMA, 95))
+        exposure = float(np.clip(WHITE_WALL / max(brightest, 1e-4), 1.0, MAX_EXPOSURE))
+        if exposure != 1.0:
+            walls = sunlit_walls(exposure)
+    chroma = CHROMA_GAIN
+    if len(walls) >= MIN_WALLS:
+        lab = oklab_from_srgb(walls)
+        colourful = float(np.percentile(np.hypot(lab[:, 1], lab[:, 2]), 90))
+        chroma = CHROMA_GAIN * float(np.clip(WALL_CHROMA / max(colourful, 1e-4), *CHROMA_RANGE))
+
     sun, shade = [], []
     for w in samples:
-        valid = ~np.isnan(w['tex']).any(axis=1)
-        sun.append(w['tex'][valid & w['lit']][::3])
-        shade.append(w['tex'][valid & ~w['lit']][::3])
+        tex = even_sun(w, exposure)
+        valid = ~np.isnan(tex).any(axis=1)
+        sun.append(tex[valid & w['lit']][::3])
+        shade.append(tex[valid & ~w['lit']][::3])
     sun, shade = np.concatenate(sun), np.concatenate(shade)
     if len(sun) < 5000 or len(shade) < 5000:
-        return np.ones(3, dtype=np.float32), len(sun), len(shade)
-    gain = np.median(to_linear(sun), axis=0) / np.maximum(np.median(to_linear(shade), axis=0), 1e-4)
+        return Light(ones, None, exposure, chroma), len(sun), len(shade)
+    in_sun, in_shade = np.median(to_linear(sun), axis=0), np.median(to_linear(shade), axis=0)
+    gain = in_sun / np.maximum(in_shade, 1e-4)
     # Deep shade can measure above the cap in every channel. Capping each channel alone
     # would then lift all three alike and leave the blue of the sky in the wall, so the
     # channels are scaled together and keep their ratio.
     gain = gain * (6.0 / max(float(gain.max()), 6.0))
-    return np.maximum(gain, 1.0).astype(np.float32), len(sun), len(shade)
+    split = float(np.sqrt(max(float(in_sun @ LUMA), 1e-4) * max(float(in_shade @ LUMA), 1e-4)))
+    return Light(np.maximum(gain, 1.0).astype(np.float32), split, exposure, chroma), len(sun), len(shade)
 
 
-def finish_wall(w, gain):
-    """Cells and texture of a sampled wall: the shade lifted to sunlight by `gain`, the
-    saturation the air took given back, and windows told from wall."""
+def shadow_gain(samples):
+    """The gain of light_of, and how many sunlit and shaded pixels it came from."""
+    light, n_sun, n_shade = light_of(samples)
+    return light.gain, n_sun, n_shade
+
+
+def finish_wall(w, light):
+    """Cells and texture of a sampled wall in the run's `light` (a Light, or its shade gain
+    alone): the run's exposure taken out and the sun evened, the shade lifted to sunlight,
+    the saturation the air took given back, and windows told from wall.
+
+    The shade is lifted only where it is shade. The surface model misses what let the sun
+    through (a bare tree, a gap between houses), and a wall it calls shaded that reads as
+    bright as the light's split, halfway to the sunlit ones, stood in the sun: lifted six
+    times it burnt out to white. And a pixel keeps its colour where it passes full
+    brightness: its channels come down together, not each cut off at white."""
+    if not isinstance(light, Light):
+        light = Light(np.asarray(light, dtype=np.float32))
     rows, cols, n = w['rows'], w['cols'], TEX_PX_PER_M
-    tex = w['tex'].copy()
+    tex = even_sun(w, light.exposure).copy()
     valid = ~np.isnan(tex).any(axis=1)
     shaded = valid & ~w['lit']
     if shaded.any():
-        tex[shaded] = to_srgb(to_linear(tex[shaded]) * gain)
-    tex[valid] = restore_chroma(tex[valid])
+        linear = to_linear(tex[shaded])
+        if light.split is None or float(np.median(linear @ LUMA)) <= light.split:
+            lifted = linear * light.gain
+            tex[shaded] = to_srgb(lifted / np.maximum(lifted.max(axis=1, keepdims=True), 1.0))
+    tex[valid] = restore_chroma(tex[valid], light.chroma)
 
     # Cells: windows are dark against the wall they sit in; a wall cell takes the median of
     # its light pixels, so its windows do not darken it.
@@ -1129,9 +1246,9 @@ def main(argv=None):
             sampled[i] = sample_building(owners[i][1], utm, heights, index)
         except Exception as error:
             print(f'  {owners[i][0]}: {type(error).__name__}: {error}', flush=True)
-    gain, n_sun, n_shade = shadow_gain([w for walls, _ in sampled.values() for _, _, w in walls])
-    print(f'shade to sun gain (linear R G B) {gain.round(2).tolist()} from {n_sun} sunlit and '
-          f'{n_shade} shaded pixels', flush=True)
+    gain, n_sun, n_shade = light_of([w for walls, _ in sampled.values() for _, _, w in walls])
+    print(f'shade to sun gain (linear R G B) {gain.gain.round(2).tolist()} from {n_sun} sunlit and '
+          f'{n_shade} shaded pixels; exposure {gain.exposure:.2f}, chroma {gain.chroma:.2f}', flush=True)
 
     walls_total = buildings_done = failed = 0
     used = set()
@@ -1160,7 +1277,10 @@ def main(argv=None):
 def write_manifest(args, bbox, photos, gain, buildings, walls, started, failed=0, skipped=None):
     manifest = {
         'source': 'skraafoto', 'collection': args.collection, 'bbox': list(bbox),
-        'photos': photos, 'shadow_gain': None if gain is None else gain.round(3).tolist(),
+        'photos': photos, 'shadow_gain': None if gain is None else gain.gain.round(3).tolist(),
+        'shade_split': None if gain is None or gain.split is None else round(gain.split, 4),
+        'exposure': None if gain is None else round(gain.exposure, 3),
+        'chroma_gain': None if gain is None else round(gain.chroma, 3),
         'buildings': buildings, 'walls': walls, 'failed': failed,
         # Photos the service would not serve during the run, {id: why}: their buildings were
         # sampled from the other photos, or the next best of the direction.

@@ -251,6 +251,27 @@ const COVERS_MOST: f64 = 0.5;
 /// What a register building measured lends the OSM building it covers `share` of.
 type Lent = (f64, [Option<String>; 3]);
 
+/// What the walls and roof of an OSM building without a register building of its own are
+/// made of: what the register says of most of the ground under it. Without it the
+/// generator does not know a brick house for one, and reads its sunlit wall as paint.
+const LENT_MATERIALS: [&str; 2] = ["building:material", "roof:material"];
+
+/// The value most of an outline's ground has, counted by the share each register building
+/// covers, if that is at least `COVERS_MOST` of it.
+fn most_of(shares: &[(f64, Option<String>)]) -> Option<String> {
+    let mut by_value: HashMap<&str, f64> = HashMap::new();
+    for (share, value) in shares {
+        if let Some(value) = value {
+            *by_value.entry(value.as_str()).or_default() += share;
+        }
+    }
+    by_value
+        .into_iter()
+        .filter(|(_, share)| *share >= COVERS_MOST)
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(value, _)| value.to_string())
+}
+
 /// The measurement an OSM building takes from those lent to it, if they cover enough.
 fn lent_measurement(mut lent: Vec<Lent>) -> Option<[Option<String>; 3]> {
     let eave = |l: &Lent| l.1[0].as_ref().and_then(|e| e.parse::<f64>().ok()).unwrap_or(0.0);
@@ -680,27 +701,44 @@ fn hsv((r, g, b): (u8, u8, u8)) -> (f32, f32, f32) {
 ///
 /// - A strong red to orange-brown is bare brick on any building.
 /// - A building the registers or OSM call brick (`brick_built`) keeps its brick unless
-///   the photo plainly shows paint: any warm tone is red brick, a muted yellow is yellow
-///   brick, and only white, light grey or a strong yellow is paint or render.
-/// - Green, blue, violet and near black are glass, trees or shadow, never a wall; so is
-///   a mid or dark grey on a brick building, which is its wall in the shade.
+///   the photo plainly shows paint: a red to orange tone is red brick, a yellow one with
+///   some colour to it is yellow brick, and white, cream, a faint pink at full brightness
+///   or a strong yellow is paint or render.
+/// - Green, blue, violet and near black are glass, trees or shadow, never a wall, except
+///   a pale bright one, which is a light wall under the sky. A grey or dull reading of a
+///   brick building says nothing either: it is its wall in the shade, or brick the sun
+///   washed out. A white wall in the sun reads at the top of the range
+///   (`skraafoto_facades.py` keeps it there), so only a bright grey is render.
+///
+/// The limits were set on Slagelse, Odense and Aarhus once the photos were brought to
+/// one light. Pale render used to read as yellow brick, which took a fifth to a third of
+/// the brick-built houses; in Slagelse 11 per cent are left.
 pub fn facade_wall(rgb: (u8, u8, u8), brick_built: bool) -> FacadeWall {
     let (hue, saturation, value) = hsv(rgb);
-    if value < 0.30
-        || (saturation >= 0.12 && (80.0..330.0).contains(&hue))
-        || (brick_built && saturation < 0.12 && value < 0.62)
-    {
+    let red = !(32.0..340.0).contains(&hue);
+    let cool = (80.0..330.0).contains(&hue);
+    if value < 0.30 {
         return FacadeWall::Unreadable;
+    }
+    if cool && saturation >= 0.12 {
+        return if value >= 0.86 && saturation < 0.20 {
+            FacadeWall::Paint
+        } else {
+            FacadeWall::Unreadable
+        };
     }
     if saturation >= 0.35 && !(32.0..350.0).contains(&hue) {
         return FacadeWall::RedBrick;
     }
-    if brick_built && saturation >= 0.12 {
-        if !(32.0..340.0).contains(&hue) {
+    if brick_built {
+        if red && (saturation >= 0.16 || (saturation >= 0.12 && value < 0.86)) {
             return FacadeWall::RedBrick;
         }
-        if saturation < 0.45 {
+        if !red && !cool && (0.26..0.55).contains(&saturation) {
             return FacadeWall::YellowBrick;
+        }
+        if saturation < 0.12 && value < 0.80 {
+            return FacadeWall::Unreadable;
         }
     }
     FacadeWall::Paint
@@ -814,6 +852,8 @@ fn merge(
     // For each OSM building, the register building covering most of it and what was
     // measured of that one.
     let mut lent: HashMap<usize, Vec<Lent>> = HashMap::new();
+    // And what each register building on it is made of, by the same shares.
+    let mut made_of: HashMap<usize, [Vec<(f64, Option<String>)>; 2]> = HashMap::new();
     let split = if enrich {
         blocks(existing, &incoming, &index, &matches)
     } else {
@@ -866,7 +906,7 @@ fn merge(
             added += 1;
         } else {
             skipped += 1;
-            if enrich && element.tags().contains_key(EAVE_TAG) {
+            if enrich {
                 let area = shape.unsigned_area();
                 for &(i, iou) in &overlaps {
                     let Some(other) = index.shapes.get(&i).map(Area::unsigned_area) else {
@@ -875,9 +915,15 @@ fn merge(
                     // The share of the OSM building this one covers, from their overlap
                     // as a share of the two together.
                     let covered = iou * (area + other) / (1.0 + iou) / other;
-                    lent.entry(i)
-                        .or_default()
-                        .push((covered, MEASURED.map(|key| element.tags().get(key).cloned())));
+                    if element.tags().contains_key(EAVE_TAG) {
+                        lent.entry(i)
+                            .or_default()
+                            .push((covered, MEASURED.map(|key| element.tags().get(key).cloned())));
+                    }
+                    let materials = made_of.entry(i).or_default();
+                    for (shares, key) in materials.iter_mut().zip(LENT_MATERIALS) {
+                        shares.push((covered, element.tags().get(key).cloned()));
+                    }
                 }
             }
             if enrich && overlaps.len() == 1 {
@@ -946,6 +992,27 @@ fn merge(
         for (key, value) in MEASURED.into_iter().zip(measured) {
             if let Some(value) = value {
                 tags.insert(key.into(), value);
+            }
+        }
+    }
+    // So does what the building is made of, where OSM does not say.
+    for (i, materials) in made_of {
+        if split.contains_key(&i) {
+            continue;
+        }
+        let tags = match &mut existing[i] {
+            ProcessedElement::Way(w) => &mut w.tags,
+            ProcessedElement::Relation(r) => &mut r.tags,
+            _ => continue,
+        };
+        if tags.contains_key("building:part") {
+            continue;
+        }
+        for (shares, key) in materials.iter().zip(LENT_MATERIALS) {
+            if !tags.contains_key(key) {
+                if let Some(value) = most_of(shares) {
+                    tags.insert(key.into(), value);
+                }
             }
         }
     }
@@ -1248,6 +1315,24 @@ mod tests {
         assert!(!town[2].tags().contains_key(EAVE_TAG));
         assert_eq!(town[3].tags()[EAVE_TAG], "2.5", "an untyped building of 16 m2 is a shed");
         assert!(!town[4].tags().contains_key(EAVE_TAG));
+        // What a house is made of comes with it: the outline of house and carport is brick
+        // like the house, and one whose halves differ takes neither.
+        let made = |id, x, w, material: &str| {
+            let mut dk = rect(id, x, 0, w, 10);
+            if let ProcessedElement::Way(way) = &mut dk {
+                way.tags.insert("building:material".into(), material.into());
+            }
+            dk
+        };
+        let mut elements = vec![rect(1, 0, 0, 15, 10)];
+        merge(&mut elements, vec![made(2, 12, 3, "wood"), made(3, 0, 12, "brick")], true);
+        assert_eq!(elements[0].tags()["building:material"], "brick");
+        let mut elements = vec![rect(1, 0, 0, 20, 10)];
+        merge(&mut elements, vec![made(2, 0, 9, "wood"), made(3, 11, 9, "brick")], true);
+        assert!(!elements[0].tags().contains_key("building:material"));
+        let mut elements = vec![rect(1, 0, 0, 20, 10)];
+        merge(&mut elements, vec![made(2, 0, 9, "brick"), made(3, 11, 9, "brick")], true);
+        assert_eq!(elements[0].tags()["building:material"], "brick");
         // Two houses mapped as one outline, neither most of it: it takes the one in the
         // middle by height, counted by the ground each covers. (Three would split it.)
         let mut elements = vec![rect(1, 0, 0, 30, 10)];
@@ -1323,8 +1408,16 @@ mod tests {
             }
         }
         let mut elements = vec![building(1, 0, 0, 20)];
-        merge(&mut elements, vec![one, two], true);
+        merge(&mut elements, vec![one.clone(), two.clone()], true);
         assert!(!elements[0].tags().contains_key("arnis:address"));
+        // What both are made of, and half the row with them, the row is made of too.
+        assert_eq!(elements[0].tags()["building:material"], "brick");
+        // One house's material alone is not the row's.
+        if let ProcessedElement::Way(w) = &mut two {
+            w.tags.insert("building:material".into(), "wood".into());
+        }
+        let mut elements = vec![building(1, 0, 0, 20)];
+        merge(&mut elements, vec![one, two], true);
         assert!(!elements[0].tags().contains_key("building:material"));
     }
 
@@ -1432,10 +1525,24 @@ mod tests {
         // Sunlit brick reads pale: brick only where the building is known to be brick.
         assert_eq!(facade_wall((233, 204, 178), true), RedBrick);
         assert_eq!(facade_wall((233, 204, 178), false), Paint);
-        for yellow in [(220, 212, 190), (192, 166, 130), (229, 193, 136)] {
+        for yellow in [(192, 166, 130), (229, 193, 136), (230, 209, 148)] {
             assert_eq!(facade_wall(yellow, true), YellowBrick, "{yellow:?}");
             assert_eq!(facade_wall(yellow, false), Paint, "{yellow:?}");
         }
+        // Cream render is paint, not yellow brick: Nytorv's pale fronts in Slagelse.
+        for cream in [(220, 212, 190), (209, 194, 169), (222, 209, 168), (227, 227, 188)] {
+            assert_eq!(facade_wall(cream, true), Paint, "{cream:?}");
+        }
+        // Teglværksgade in Aarhus, red brick the low sun washed out: brick still.
+        for washed in [(210, 168, 154), (203, 182, 176), (195, 164, 164), (234, 199, 183)] {
+            assert_eq!(facade_wall(washed, true), RedBrick, "{washed:?}");
+        }
+        // A faint pink at full brightness is a white wall, and so is a pale blue one.
+        assert_eq!(facade_wall((224, 197, 202), true), Paint);
+        assert_eq!(facade_wall((205, 231, 237), true), Paint);
+        // A dull grey on a brick house says nothing; a bright one is render.
+        assert_eq!(facade_wall((185, 183, 179), true), Unreadable);
+        assert_eq!(facade_wall((230, 218, 211), true), Paint);
         // A grey reading of a brick house is its wall in the shade; elsewhere it is render.
         assert_eq!(facade_wall((124, 131, 132), true), Unreadable);
         assert_eq!(facade_wall((124, 131, 132), false), Paint);
