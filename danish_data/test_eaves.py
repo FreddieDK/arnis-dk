@@ -1,0 +1,98 @@
+import unittest
+
+import numpy as np
+from shapely.geometry import box
+
+import eaves
+
+
+def outline(x0, y0, x1, y1, z):
+    """A rectangular POLYGON Z as GeoDanmark sends it, its corners at `z`."""
+    ring = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+    return 'POLYGON Z((' + ', '.join(f'{x} {y} {z}' for x, y in ring) + '))'
+
+
+def row(wkt, ident='geo-1'):
+    return {'id_lokalId': ident, 'geometri': wkt}
+
+
+class Heights:
+    """Ground at 50 m; over it whatever `roof` says of each point."""
+
+    def __init__(self, roof):
+        self.roof = roof
+
+    def sample_terrain(self, xs, ys):
+        return np.full(np.asarray(xs).size, 50.0, dtype=np.float32)
+
+    def sample(self, xs, ys):
+        return np.asarray(self.roof(np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)), dtype=np.float32)
+
+
+# A house of 12 by 8 m with its eaves 3 m over the ground.
+HOUSE = row(outline(0, 0, 12, 8, 53.0))
+
+
+def gabled(xs, ys):
+    """A saddle roof: 3 m at the eaves, 6.5 m at the ridge along the middle."""
+    return 3.0 + 3.5 * (1 - np.abs(ys - 4) / 4)
+
+
+class EaveTests(unittest.TestCase):
+    def tags(self, roof, house=HOUSE, towers=()):
+        measured = eaves.measure([house], Heights(roof), towers)
+        return eaves.tags(measured['geo-1'])
+
+    def test_a_pitched_roof_gives_its_eaves_and_its_rise(self):
+        tags = self.tags(gabled)
+        self.assertEqual(tags[eaves.TAG], '3.0')
+        self.assertNotIn('roof:shape', tags, 'the shape stays the generator\'s choice')
+        # The ridge stands 3.5 m over the eaves; the top is read just under it.
+        self.assertAlmostEqual(float(tags['roof:height']), 3.3, delta=0.3)
+
+    def test_a_flat_roof_is_flat_whatever_stands_on_it(self):
+        self.assertEqual(self.tags(lambda xs, ys: np.full(xs.shape, 3.2)), {eaves.TAG: '3.0', 'roof:shape': 'flat'})
+        # A lift housing over a tenth of the roof is its top, and the roof is still flat.
+        penthouse = self.tags(lambda xs, ys: np.where(xs > 10.5, 6.0, 3.1))
+        self.assertEqual(penthouse, {eaves.TAG: '3.0', 'roof:shape': 'flat'})
+
+    def test_what_was_not_measured_at_the_roof_says_nothing(self):
+        # Corners at the ground, not at the roof.
+        self.assertEqual(self.tags(gabled, row(outline(0, 0, 12, 8, 50.3))), {})
+        # A house built after the scan: the model sees the ground where the roof should be.
+        self.assertEqual(self.tags(lambda xs, ys: np.full(xs.shape, 0.2)), {})
+        # No heights at all, and an outline too small to be more than a shed.
+        self.assertEqual(eaves.measure([row('POLYGON ((0 0, 12 0, 12 8, 0 0))')], Heights(gabled)), {})
+        self.assertEqual(eaves.measure([row(outline(0, 0, 3, 3, 53.0))], Heights(gabled)), {})
+
+    def test_a_tower_is_not_its_churchs_roof(self):
+        church = row(outline(0, 0, 30, 12, 58.0))
+
+        def roof(xs, ys):
+            nave = 8.0 + 5.0 * (1 - np.abs(ys - 6) / 6)
+            return np.where(xs < 8, 30.0, nave)
+
+        with_tower = eaves.measure([church], Heights(roof))['geo-1']
+        without = eaves.measure([church], Heights(roof), [box(0, 0, 8, 12)])['geo-1']
+        self.assertEqual(with_tower['top'], 30.0)
+        self.assertTrue(12.0 <= without['top'] <= 13.0, without)
+        self.assertEqual(without['eave'], 8.0)
+
+    def test_measurements_join_the_supplement_where_nothing_is_mapped(self):
+        def house(ident, **tags):
+            return {'type': 'way', 'id': 1, 'nodes': [], 'tags': {'building': 'house', 'arnis:geodanmark_id': ident, **tags}}
+
+        supplement = {'arnis_dk': {'counts': {}}, 'elements': [
+            house('geo-1'), house('geo-2', height='9'), house('geo-3'), {'type': 'node', 'id': 2, 'lat': 0, 'lon': 0}]}
+        measured = {'geo-1': {'eave': 3.0, 'top': 6.4, 'middle': 4.7}, 'geo-2': {'eave': 3.0, 'top': 6.4, 'middle': 4.7}}
+        self.assertEqual(eaves.apply(supplement, measured), 1)
+        first, second, third = (e['tags'] for e in supplement['elements'][:3])
+        self.assertEqual((first[eaves.TAG], first['roof:height']), ('3.0', '3.4'))
+        self.assertNotIn(eaves.TAG, second, 'a mapped height stays as mapped')
+        self.assertNotIn(eaves.TAG, third)
+        self.assertEqual(supplement['arnis_dk']['counts']['measured_heights'], 1)
+        self.assertEqual(eaves.add(supplement, [], None), 0, 'no height model, no measurement')
+
+
+if __name__ == '__main__':
+    unittest.main()

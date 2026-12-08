@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""How tall each building stands: its eaves and the rise of its roof.
+
+A GeoDanmark building is drawn at the edge of its roof, and its corners carry the height
+they were surveyed at: the eaves. The Danish height model gives the ground under the
+building and the roof above the eaves. Together they say how tall the walls are, how far
+the roof rises over them, and whether it is flat.
+
+Without this the generator counts storeys: three or four blocks each and two more for the
+ground floor, with a roof of its own on top. Set beside the height model that made the
+houses of Slagelse, Odense and Aarhus two to three metres too tall at the median.
+
+A measured building gets `arnis:eave` (its walls, in metres above the ground) and either
+`roof:height` (the rise of its roof) or `roof:shape=flat`. The generator builds the walls
+that tall and lays the storeys the register counts into them (`danish_buildings::storeys`).
+The shape of a pitched roof stays the generator's choice.
+"""
+import numpy as np
+import shapely
+
+from prepare import identity
+
+TAG = 'arnis:eave'
+# Outlines smaller than this are sheds the generator sizes as it does.
+MIN_AREA_M2 = 12.0
+# The roof is sampled this far inside the outline: clear of the neighbour's roof and of a
+# tree leaning over the eaves.
+INSET_M = 0.8
+GRID_M = 0.8
+MIN_CELLS = 12
+# Walls outside these were not surveyed at the roof, or are not a building's.
+MIN_EAVE_M = 1.8
+MAX_EAVE_M = 80.0
+# The top of the roof: nearly the highest the model saw, without a chimney or a mast.
+TOP_PERCENTILE = 95
+# A roof whose top stands less than this over its eaves is flat.
+FLAT_RISE_M = 1.0
+# So is one whose middle stands no higher than this over them: the top is then a lift
+# housing or a penthouse on a flat roof, not a ridge.
+FLAT_MIDDLE_M = 0.5
+# A roof seen this far below its own eaves is not there: built after the scan, or gone.
+MISSING_M = 1.0
+MAX_RISE_M = 25.0
+
+
+def outline(wkt):
+    """A GeoDanmark outline as (its footprint, the heights of its corners); None for
+    anything that is not a POLYGON Z."""
+    if not isinstance(wkt, str) or not wkt.lstrip().upper().startswith('POLYGON Z'):
+        return None
+    try:
+        shape = shapely.from_wkt(wkt)
+    except shapely.errors.GEOSException:
+        return None
+    if shape.is_empty or not shape.has_z:
+        return None
+    corners = shapely.get_coordinates(shape, include_z=True)
+    zs = corners[:, 2]
+    zs = zs[np.isfinite(zs)]
+    flat = shapely.force_2d(shape)
+    if not len(zs) or not flat.is_valid or flat.area < MIN_AREA_M2:
+        return None
+    return flat, zs
+
+
+def measure(geodanmark_rows, heights, towers=()):
+    """For each building, by its GeoDanmark id: its eaves and the top of its roof, in metres
+    above the ground under it, and the middle of its roof. `towers` are the footprints of
+    church towers, which do not count as their church's roof."""
+    tall = shapely.union_all(list(towers)) if len(towers) else None
+    measured = {}
+    for row in geodanmark_rows:
+        wkt = row.get('geometri')
+        read = outline(wkt.get('wkt') if isinstance(wkt, dict) else wkt)
+        if read is None:
+            continue
+        shape, zs = read
+        inner = shape.buffer(-INSET_M)
+        if inner.is_empty or inner.area < 0.3 * shape.area:
+            inner = shape
+        if tall is not None and inner.intersects(tall):
+            inner = inner.difference(tall.buffer(INSET_M))
+            if inner.is_empty:
+                continue
+        x0, y0, x1, y1 = inner.bounds
+        gx, gy = np.meshgrid(np.arange(x0 + GRID_M / 2, x1, GRID_M), np.arange(y0 + GRID_M / 2, y1, GRID_M))
+        inside = shapely.contains_xy(inner, gx, gy)
+        if inside.sum() < MIN_CELLS:
+            continue
+        ground = heights.sample_terrain(gx[inside], gy[inside])
+        roof = heights.sample(gx[inside], gy[inside])
+        ground, roof = ground[np.isfinite(ground)], roof[np.isfinite(roof)]
+        if len(ground) < MIN_CELLS or len(roof) < MIN_CELLS:
+            continue
+        # The corners of a church with a tower stand at two heights; the lower is the nave's.
+        eave = float(np.median(zs)) - float(np.median(ground))
+        measured[identity(row['id_lokalId'])] = {
+            'eave': round(eave, 1),
+            'top': round(float(np.percentile(roof, TOP_PERCENTILE)), 1),
+            'middle': round(float(np.median(roof)), 1),
+        }
+    return measured
+
+
+def tags(measure_of):
+    """The tags of a measured building; {} where the measurement says nothing."""
+    eave, top, middle = measure_of['eave'], measure_of['top'], measure_of['middle']
+    if not MIN_EAVE_M <= eave <= MAX_EAVE_M or top < eave - MISSING_M:
+        return {}
+    rise = top - eave
+    out = {TAG: f'{eave:.1f}'}
+    if rise < FLAT_RISE_M or middle - eave < FLAT_MIDDLE_M:
+        out['roof:shape'] = 'flat'
+    elif rise <= MAX_RISE_M:
+        out['roof:height'] = f'{rise:.1f}'
+    return out
+
+
+def apply(supplement, measured):
+    """Tags the supplement's buildings with what was measured of them. Returns how many."""
+    tagged = 0
+    for element in supplement['elements']:
+        own = element.get('tags') or {}
+        measure_of = measured.get(own.get('arnis:geodanmark_id'))
+        if measure_of is None or 'building' not in own:
+            continue
+        new = tags(measure_of)
+        # A mapped height or roof stays as it is mapped.
+        if not new or any(key in own for key in ('height', 'roof:height', 'roof:shape')):
+            continue
+        own.update(new)
+        tagged += 1
+    if tagged:
+        supplement['arnis_dk'].setdefault('counts', {})['measured_heights'] = tagged
+    return tagged
+
+
+def add(supplement, geodanmark_rows, heights, towers=()):
+    """Measures the buildings among `geodanmark_rows` and tags them in the supplement."""
+    if heights is None:
+        return 0
+    return apply(supplement, measure(geodanmark_rows, heights, towers))

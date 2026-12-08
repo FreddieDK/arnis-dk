@@ -234,6 +234,190 @@ pub fn calm_front(tags: &HashMap<String, String>, footprint_blocks: usize, scale
         && footprint_blocks as f64 <= CALM_MAX_FOOTPRINT_M2 * scale * scale
 }
 
+/// On a building the supplement measured: its walls, in metres from the ground to the
+/// eaves (`danish_data/eaves.py`). With it come `roof:height` or `roof:shape=flat`.
+pub const EAVE_TAG: &str = "arnis:eave";
+
+/// What was measured of a building: its eaves, and its roof's rise or that it is flat.
+const MEASURED: [&str; 3] = [EAVE_TAG, "roof:height", "roof:shape"];
+/// An OSM building drawn otherwise than the register draws it takes the measurement of the
+/// register building that covers at least this share of it: a house mapped with its
+/// carport stands as tall as the house, and a shed mapped a little off as tall as the shed.
+/// Where none does but the measured ones under it together do, as under a row mapped as
+/// one outline, it takes the one in the middle of them by height, each counted by the
+/// ground it covers.
+const COVERS_MOST: f64 = 0.5;
+
+/// What a register building measured lends the OSM building it covers `share` of.
+type Lent = (f64, [Option<String>; 3]);
+
+/// The measurement an OSM building takes from those lent to it, if they cover enough.
+fn lent_measurement(mut lent: Vec<Lent>) -> Option<[Option<String>; 3]> {
+    let eave = |l: &Lent| l.1[0].as_ref().and_then(|e| e.parse::<f64>().ok()).unwrap_or(0.0);
+    let total: f64 = lent.iter().map(|l| l.0).sum();
+    if let Some(most) = lent.iter().position(|l| l.0 >= COVERS_MOST) {
+        return Some(lent.swap_remove(most).1);
+    }
+    if total < COVERS_MOST {
+        return None;
+    }
+    lent.sort_by(|a, b| eave(a).total_cmp(&eave(b)));
+    let mut below = 0.0;
+    for l in lent {
+        below += l.0;
+        if below >= total / 2.0 {
+            return Some(l.1);
+        }
+    }
+    None
+}
+
+/// Homes whose storeys the register counts but whose roof was not measured stand at this
+/// many metres a storey, as their measured neighbours do: beside those, Arnis' own storeys
+/// and its taller ground floor would leave them two to three metres too tall.
+const STOREY_M: f64 = 3.0;
+/// An untyped building this small that nobody measured is a shed, and stands as one.
+const SHED_M2: f64 = 30.0;
+const SHED_EAVE_M: f64 = 2.5;
+const HOMES: [&str; 10] = [
+    "house",
+    "detached",
+    "semidetached_house",
+    "terrace",
+    "bungalow",
+    "apartments",
+    "residential",
+    "dormitory",
+    "farm",
+    "cabin",
+];
+
+/// Gives the homes that were not measured the eaves their storeys put them at. Returns how
+/// many buildings stand as measured, how many at their storeys, and how many are left to
+/// the generator.
+fn level_the_unmeasured(elements: &mut [ProcessedElement], scale: f64) -> (usize, usize, usize) {
+    let (mut measured, mut by_storeys, mut left) = (0, 0, 0);
+    for element in elements {
+        let area = footprint(element).map_or(f64::MAX, |shape| shape.unsigned_area() / (scale * scale));
+        let tags = match element {
+            ProcessedElement::Way(w) => &mut w.tags,
+            ProcessedElement::Relation(r) => &mut r.tags,
+            _ => continue,
+        };
+        if !tags.contains_key("building") || tags.contains_key("building:part") {
+            continue;
+        }
+        if tags.contains_key(EAVE_TAG) || tags.contains_key("height") {
+            measured += 1;
+            continue;
+        }
+        let home = tags.get("building").is_some_and(|kind| HOMES.contains(&kind.as_str()));
+        let raised = tags.contains_key("min_height") || tags.contains_key("building:min_level");
+        let shed = tags.get("building").is_some_and(|kind| kind == "yes") && area < SHED_M2;
+        match counted_levels(tags).filter(|_| home && !raised) {
+            Some(levels) => {
+                tags.insert(EAVE_TAG.into(), format!("{:.1}", levels.floor() * STOREY_M));
+                by_storeys += 1;
+            }
+            None if shed && !raised => {
+                tags.insert(EAVE_TAG.into(), format!("{SHED_EAVE_M:.1}"));
+                by_storeys += 1;
+            }
+            None => left += 1,
+        }
+    }
+    (measured, by_storeys, left)
+}
+
+/// The measured eaves of a building, in metres over the ground, where it is built as
+/// measured: not under a mapped `height`, which says more, and not for a part or a raised
+/// volume, whose place in its building the mapped levels give.
+fn measured_eave(tags: &HashMap<String, String>) -> Option<f64> {
+    if ["height", "building:part", "min_height", "building:min_level"]
+        .iter()
+        .any(|key| tags.contains_key(*key))
+    {
+        return None;
+    }
+    tags.get(EAVE_TAG)?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|m| m.is_finite() && (1.0..=200.0).contains(m))
+}
+
+fn counted_levels(tags: &HashMap<String, String>) -> Option<f64> {
+    tags.get("building:levels")
+        .and_then(|l| l.trim().parse::<f64>().ok())
+        .filter(|l| l.is_finite() && *l >= 1.0)
+}
+
+/// The rise of a measured building's roof over its eaves, in metres; None for a flat one.
+pub fn measured_rise(tags: &HashMap<String, String>) -> Option<f64> {
+    measured_eave(tags)?;
+    if tags.get("roof:shape").is_some_and(|shape| shape == "flat") {
+        return None;
+    }
+    tags.get("roof:height")?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|m| m.is_finite() && *m > 0.0)
+}
+
+/// The rows of wall a measured building is built with, at a block a metre. The eaves of a
+/// pitched roof lie on top of the walls, so the walls are as tall as the eaves stand. A
+/// flat roof's edge was measured at its top, and its deck lies on the walls, so they stop
+/// a row short of it where the storeys still fit under it.
+pub fn measured_walls(tags: &HashMap<String, String>) -> Option<i32> {
+    let rows = (measured_eave(tags)?.round() as i32).max(3);
+    let flat = tags.get("roof:shape").is_some_and(|shape| shape == "flat");
+    let needed = 3 * counted_levels(tags).map_or(1, |l| l.floor() as i32);
+    Some(if flat && rows - 1 >= needed.max(3) {
+        rows - 1
+    } else {
+        rows
+    })
+}
+
+/// The rows a measured roof rises above the row its eaves lie in, so that its top stands
+/// where it was measured.
+pub fn measured_roof_rows(tags: &HashMap<String, String>) -> Option<i32> {
+    let top = (measured_eave(tags)? + measured_rise(tags)?).round() as i32;
+    Some((top - measured_walls(tags)? - 1).max(1))
+}
+
+/// How the storeys the register counts lie in walls `walls` blocks tall: the rows of one
+/// storey and the extra rows of the ground floor. Arnis lays a storey in three to five
+/// rows and gives the ground floor two more; measured walls seldom hold that, since a
+/// Danish storey is under three metres. So the storeys are laid as low as they must be,
+/// the ground floor keeps what is left over, up to its two rows, and a storey the walls
+/// cannot hold at all is left to the roof, as the upper floor of a house of a storey and
+/// a half is.
+pub fn storeys(walls: i32, levels: Option<f64>) -> (i32, i32) {
+    let mut count = levels
+        .filter(|l| l.is_finite() && *l >= 1.0)
+        .map_or((walls / 3).max(1), |l| l.floor() as i32);
+    loop {
+        // The layout that fills the walls best; of two that fill them alike, the one with
+        // the taller ground floor, which is Arnis' own.
+        let best = (3..=5)
+            .flat_map(|cycle| (0..=2).map(move |bonus| (cycle, bonus)))
+            .filter(|(cycle, bonus)| count * cycle + bonus <= walls)
+            .max_by_key(|(cycle, bonus)| (count * cycle + bonus, *bonus));
+        match best {
+            Some(layout) => return layout,
+            None if count > 1 => count -= 1,
+            None => return (3, 0),
+        }
+    }
+}
+
+/// The storey layout of a building with measured walls: see [`storeys`].
+pub fn measured_storeys(tags: &HashMap<String, String>) -> Option<(i32, i32)> {
+    Some(storeys(measured_walls(tags)?, counted_levels(tags)))
+}
+
 /// On a church tower the supplement adds as a building part: the church's GeoDanmark id,
 /// and once the tower has found the building it stands in, that building's element id.
 pub const TOWER_TAG: &str = "arnis:tower";
@@ -627,6 +811,9 @@ fn merge(
         }
     }
     let (mut added, mut filled, mut skipped) = (0, 0, 0);
+    // For each OSM building, the register building covering most of it and what was
+    // measured of that one.
+    let mut lent: HashMap<usize, Vec<Lent>> = HashMap::new();
     let split = if enrich {
         blocks(existing, &incoming, &index, &matches)
     } else {
@@ -679,6 +866,20 @@ fn merge(
             added += 1;
         } else {
             skipped += 1;
+            if enrich && element.tags().contains_key(EAVE_TAG) {
+                let area = shape.unsigned_area();
+                for &(i, iou) in &overlaps {
+                    let Some(other) = index.shapes.get(&i).map(Area::unsigned_area) else {
+                        continue;
+                    };
+                    // The share of the OSM building this one covers, from their overlap
+                    // as a share of the two together.
+                    let covered = iou * (area + other) / (1.0 + iou) / other;
+                    lent.entry(i)
+                        .or_default()
+                        .push((covered, MEASURED.map(|key| element.tags().get(key).cloned())));
+                }
+            }
             if enrich && overlaps.len() == 1 {
                 let (i, iou) = overlaps[0];
                 if iou < 0.6 || uses[&i] != 1 || existing[i].tags().contains_key("building:part") {
@@ -719,6 +920,32 @@ fn merge(
                     }
                 }
                 filled += usize::from(changed);
+            }
+        }
+    }
+    // What was measured joins as one. A height or a roof OSM maps stays as mapped, and a
+    // part keeps its place in its building.
+    for (i, lent) in lent {
+        if split.contains_key(&i) {
+            continue;
+        }
+        let Some(measured) = lent_measurement(lent) else {
+            continue;
+        };
+        let tags = match &mut existing[i] {
+            ProcessedElement::Way(w) => &mut w.tags,
+            ProcessedElement::Relation(r) => &mut r.tags,
+            _ => continue,
+        };
+        if ["height", "roof:height", "roof:shape", "building:part", EAVE_TAG]
+            .iter()
+            .any(|key| tags.contains_key(*key))
+        {
+            continue;
+        }
+        for (key, value) in MEASURED.into_iter().zip(measured) {
+            if let Some(value) = value {
+                tags.insert(key.into(), value);
             }
         }
     }
@@ -790,6 +1017,8 @@ pub fn apply(
         .partition(|e| e.tags().contains_key(TOWER_TAG));
     let (added, filled, skipped) = merge(elements, incoming, true);
     println!("Danish buildings: {added} added, {filled} enriched, {skipped} overlapping footprints omitted");
+    let (measured, by_storeys, left) = level_the_unmeasured(elements, args.scale);
+    println!("Danish heights: {measured} buildings as measured or mapped, {by_storeys} homes and sheds by their storeys, {left} left to the generator");
     if !greenery.is_empty() {
         println!("Danish hedges and scrub: {}", greenery.len());
         elements.extend(greenery);
@@ -909,6 +1138,130 @@ mod tests {
         assert_eq!(attach_towers(&mut elements, vec![tower(9, 0, 0, 8)], 1.0), 0);
         assert_eq!(elements[1].tags()[TOWER_TAG], "a-geodanmark-id");
         assert_eq!(colour_owner(9, elements[1].tags()), 9);
+    }
+
+    #[test]
+    fn measured_walls_hold_the_storeys_the_register_counts() {
+        // Arnis' own layout where the walls hold it: three rows a storey, two more below.
+        assert_eq!(storeys(5, Some(1.0)), (3, 2));
+        assert_eq!(storeys(8, Some(2.0)), (3, 2));
+        // A Danish house: eaves at 3 m, or at 6 m over two storeys.
+        assert_eq!(storeys(3, Some(1.0)), (3, 0));
+        assert_eq!(storeys(6, Some(2.0)), (3, 0));
+        assert_eq!(storeys(7, Some(2.0)), (3, 1));
+        // Tall storeys take a taller row count before the ground floor grows.
+        assert_eq!(storeys(9, Some(2.0)), (4, 1));
+        assert_eq!(storeys(12, Some(3.0)), (4, 0));
+        // A storey and a half: the walls hold one storey, the roof the other.
+        assert_eq!(storeys(4, Some(2.0)), (3, 1));
+        assert_eq!(storeys(11, Some(4.0)), (3, 2));
+        // No count: as many three-row storeys as fit.
+        assert_eq!(storeys(9, None), (3, 0));
+        assert_eq!(storeys(3, None), (3, 0));
+
+        let tags = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        assert_eq!(measured_walls(&tags(&[(EAVE_TAG, "5.8")])), Some(6));
+        assert_eq!(measured_storeys(&tags(&[(EAVE_TAG, "5.8"), ("building:levels", "2")])), Some((3, 0)));
+        // A house with its eaves at 2.9 m and its ridge 4.6 m over them: three rows of
+        // wall, the row the eaves lie in, and four more to a top 8 blocks up.
+        let house = tags(&[(EAVE_TAG, "2.9"), ("roof:height", "4.6"), ("building:levels", "1")]);
+        assert_eq!((measured_walls(&house), measured_roof_rows(&house)), (Some(3), Some(4)));
+        assert_eq!(measured_rise(&house), Some(4.6));
+        // A flat roof's deck lies on the walls: a garage stays three rows, a block of
+        // three storeys measured at 10.2 m is nine rows and its deck.
+        let flat = |eave: &str, levels: &str| {
+            tags(&[(EAVE_TAG, eave), ("roof:shape", "flat"), ("building:levels", levels)])
+        };
+        assert_eq!(measured_walls(&flat("2.6", "1")), Some(3));
+        assert_eq!(measured_walls(&flat("10.2", "3")), Some(9));
+        assert_eq!(measured_walls(&flat("9.1", "3")), Some(9));
+        assert_eq!(measured_rise(&flat("9.1", "3")), None);
+        assert_eq!(measured_roof_rows(&flat("9.1", "3")), None);
+        // A mapped height says more than the eaves, and a part keeps its place.
+        assert_eq!(measured_walls(&tags(&[(EAVE_TAG, "5.8"), ("height", "9")])), None);
+        assert_eq!(measured_walls(&tags(&[(EAVE_TAG, "5.8"), ("building:part", "yes")])), None);
+        assert_eq!(measured_walls(&tags(&[(EAVE_TAG, "0.2")])), None);
+        assert_eq!(measured_storeys(&tags(&[("building:levels", "2")])), None);
+    }
+
+    #[test]
+    fn a_measured_height_joins_an_osm_building_unless_it_maps_its_own() {
+        let measured = |id| {
+            let mut dk = building(id, 0, 0, 10);
+            if let ProcessedElement::Way(w) = &mut dk {
+                w.tags.insert(EAVE_TAG.into(), "3.1".into());
+                w.tags.insert("roof:height".into(), "3.6".into());
+            }
+            dk
+        };
+        let mut elements = vec![building(1, 0, 0, 10)];
+        merge(&mut elements, vec![measured(2)], true);
+        assert_eq!(elements[0].tags()[EAVE_TAG], "3.1");
+        assert_eq!(elements[0].tags()["roof:height"], "3.6");
+        let mut mapped = building(1, 0, 0, 10);
+        if let ProcessedElement::Way(w) = &mut mapped {
+            w.tags.insert("roof:shape".into(), "flat".into());
+        }
+        let mut elements = vec![mapped];
+        merge(&mut elements, vec![measured(2)], true);
+        assert!(!elements[0].tags().contains_key(EAVE_TAG));
+        assert!(!elements[0].tags().contains_key("roof:height"));
+
+        // A house mapped as one outline with its carport: the house covers most of it and
+        // lends it its measurement; the carport, a fifth of it, does not.
+        let measured_rect = |id, x, w, eave: &str| {
+            let mut dk = rect(id, x, 0, w, 10);
+            if let ProcessedElement::Way(way) = &mut dk {
+                way.tags.insert(EAVE_TAG.into(), eave.into());
+            }
+            dk
+        };
+        let mut elements = vec![rect(1, 0, 0, 15, 10)];
+        merge(
+            &mut elements,
+            vec![measured_rect(2, 12, 3, "2.4"), measured_rect(3, 0, 12, "5.9")],
+            true,
+        );
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].tags()[EAVE_TAG], "5.9");
+        // A home nobody measured stands at three metres a storey, like its neighbours; a
+        // hall, whose one storey may be any height, is left to the generator.
+        let kind = |id, kind: &str, levels: &str| {
+            let mut b = building(id, 100 * id as i32, 0, 10);
+            if let ProcessedElement::Way(way) = &mut b {
+                way.tags.insert("building".into(), kind.into());
+                way.tags.insert("building:levels".into(), levels.into());
+            }
+            b
+        };
+        let mut town = vec![
+            elements.remove(0),
+            kind(7, "house", "2"),
+            kind(8, "industrial", "1"),
+            building(9, 900, 0, 4),
+            building(10, 1000, 0, 12),
+        ];
+        assert_eq!(level_the_unmeasured(&mut town, 1.0), (1, 2, 2));
+        assert_eq!(town[1].tags()[EAVE_TAG], "6.0");
+        assert!(!town[2].tags().contains_key(EAVE_TAG));
+        assert_eq!(town[3].tags()[EAVE_TAG], "2.5", "an untyped building of 16 m2 is a shed");
+        assert!(!town[4].tags().contains_key(EAVE_TAG));
+        // Two houses mapped as one outline, neither most of it: it takes the one in the
+        // middle by height, counted by the ground each covers. (Three would split it.)
+        let mut elements = vec![rect(1, 0, 0, 30, 10)];
+        merge(
+            &mut elements,
+            vec![measured_rect(2, 0, 12, "3.0"), measured_rect(3, 12, 14, "6.1")],
+            true,
+        );
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].tags()[EAVE_TAG], "6.1");
+        // Measured buildings under a fifth of an outline say nothing of the rest.
+        let mut elements = vec![rect(1, 0, 0, 30, 10)];
+        merge(&mut elements, vec![measured_rect(2, 0, 6, "3.0")], true);
+        assert!(!elements[0].tags().contains_key(EAVE_TAG));
     }
 
     #[test]

@@ -70,6 +70,7 @@ const DANISH_SUPPLEMENT_TAGS: &[&str] = &[
     "arnis:address",
     "arnis:bbr_id",
     "arnis:dar_id",
+    "arnis:eave",
     "arnis:geodanmark_id",
     "arnis:hedge",
     "arnis:tower",

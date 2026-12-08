@@ -322,14 +322,19 @@ def main():
         result = prepare(*paths, bbox=bbox, at=at)
         if args.hedges:
             from hedges import add, height_model, load_token
+            import eaves
             import towers
+            from shapely.geometry import Polygon
             token = load_token(args.credentials_file)
             if not token and not mcdk_cache.enabled():
                 print('Note: no DATAFORSYNINGEN_TOKEN; only hedges GeoDanmark types as living are added.')
             heights = height_model(token, None, key)
             add(result, bbox, outlines, key, at, token, progress=progress, heights=heights)
-            # Church towers stand in the same height model.
-            towers.add(result, outlines, bbr, at, heights)
+            # Church towers stand in the same height model, and every building's eaves and
+            # roof are measured in it; a tower is not its church's roof.
+            found = towers.find(outlines, bbr, at)
+            towers.append_elements(result, found, towers.measure(found, heights) if heights is not None else {})
+            eaves.add(result, outlines, heights, [Polygon(tower['ring']) for tower in found])
         result['arnis_dk']['download'] = {'service': 'Datafordeler GraphQL v2', 'snapshot': snapshot.name}
         atomic_json(args.output, result)
         print(json.dumps(result['arnis_dk']['counts'], indent=2))

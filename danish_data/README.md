@@ -292,6 +292,50 @@ church is a low hall.
 In Slagelse this gives Sankt Mikkels Kirke a tower of 10 by 10 m and 45.7 m to the top
 of its spire, and Sankt Peders Kirke one 6.9 m wide and 28.6 m tall.
 
+## Measured heights
+
+`eaves.py` measures how tall each building stands, and the generator builds it that tall.
+Without it Arnis counts storeys: three or four blocks each, two more for the ground floor,
+and a roof of its own on top. Set beside the height model that left the houses of
+Slagelse, Odense and Aarhus two to three metres too tall at the median.
+
+- **Eaves:** a GeoDanmark outline is drawn at the edge of the roof, and its corners carry
+  the height they were surveyed at. The middle corner, less the ground under the
+  building, is the height of the walls (`arnis:eave`, in metres).
+- **Roof:** the height model inside the outline gives the top of the roof (its 95th
+  percentile, so a chimney does not count) and its middle. The top less the eaves is the
+  rise (`roof:height`). A roof rising under 1 m, or whose middle stands under 0.5 m over
+  the eaves, is flat (`roof:shape=flat`): the top is then a lift housing, not a ridge.
+- **Left alone:** outlines under 12 m², corners that were not surveyed at a roof (eaves
+  under 1.8 m), a roof the model saw a metre or more below its own eaves (built after the
+  scan), and any building that already maps a `height`, `roof:height` or `roof:shape`.
+- **A church's tower** is not its church's roof: the tower's footprint is left out.
+- **Needs the height model,** like hedges and towers. The tile store measures when it
+  fetches a tile; a tile kept from before has none until it is fetched again.
+
+In the generator (`danish_buildings`):
+
+- **Walls** are as many blocks as the eaves stand metres, three at least. A flat roof's
+  deck lies on the walls, so they stop a block short where the storeys still fit.
+- **Storeys** the register counts are laid into the measured walls (`storeys`): three to
+  five blocks each, and the ground floor keeps up to two more only where there is room.
+  A storey the walls cannot hold is left to the roof, as in a house of a storey and a
+  half.
+- **The roof** tops out where it was measured, and one measured to rise is never built
+  flat. Its shape stays the generator's choice.
+- **An OpenStreetMap building** takes the measurement of the register building covering
+  at least half of it. Where none does but the measured ones under it together do, as
+  under two houses mapped as one outline, it takes the one in the middle by height.
+- **What nobody measured** follows the same scale, so it does not stand over its
+  neighbours: a home with a storey count stands at 3 m a storey, and an untyped building
+  under 30 m² at 2.5 m, as a shed. Anything else is left to the generator.
+
+Slagelse, 1,271 buildings against the height model: the top of the median building was
+2.3 m too tall and is now 1.4 m; within 2 m went from 40 to 67 per cent, and more than
+3 m too tall from 37 to 14. What is left is mostly the block the roof's eaves take on top
+of the walls, the three blocks a shed's walls need for its door, and a building's floor
+standing at the highest ground under it.
+
 ## Facade colours from oblique photos
 
 `skraafoto_facades.py` measures facade and roof colours in the Danish oblique
@@ -371,7 +415,7 @@ SHA-256 hashes, snapshot time, counts and attribution. Preserve this metadata
 when distributing a world and follow the source datasets' terms. Raw register
 extracts and credentials are not included in the repository.
 
-Implementation entry points: `fetch.py`, `prepare.py`, `hedges.py`, `towers.py`,
+Implementation entry points: `fetch.py`, `prepare.py`, `hedges.py`, `towers.py`, `eaves.py`,
 `skraafoto_facades.py`, [`src/danish_buildings.rs`](../src/danish_buildings.rs),
 [`src/mapillary/facades.rs`](../src/mapillary/facades.rs),
 [`src/element_processing/barriers.rs`](../src/element_processing/barriers.rs) and

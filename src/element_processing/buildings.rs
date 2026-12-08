@@ -3124,6 +3124,17 @@ impl BuildingStyle {
             Some(choice) if defaulted && roof_type == RoofType::Flat => choice,
             _ => (roof_type, generate_roof),
         };
+        // Arnis-DK: a roof measured to rise over its eaves is not a flat lid. A building
+        // closed in by others keeps the lid, as it does whatever a laser saw.
+        let (roof_type, generate_roof) = if roof_type == RoofType::Flat
+            && !element.tags.contains_key("roof:shape")
+            && !roof_ctx.enclosed
+            && crate::danish_buildings::measured_rise(&element.tags).is_some()
+        {
+            (RoofType::Gabled, true)
+        } else {
+            (roof_type, generate_roof)
+        };
 
         // downgrade only truly rotated shapes, not concave axis-aligned ones
         let has_explicit_roof_shape = element.tags.contains_key("roof:shape");
@@ -3354,6 +3365,9 @@ struct BuildingConfig {
     /// True when the building starts at ground level (no min_height / min_level offset).
     /// When false, foundation pillars should not be generated.
     is_ground_level: bool,
+    /// Arnis-DK: the extra rows of the ground floor, `GROUND_FLOOR_BONUS` unless the
+    /// walls were measured (`danish_buildings::storeys`).
+    ground_bonus: i32,
     /// Most storeys below the floor a slope may show glazed.
     basement_storeys: i32,
     building_height: i32,
@@ -3796,7 +3810,7 @@ impl BuildingConfig {
     #[inline]
     fn grammar_anchor(&self) -> i32 {
         if self.is_ground_level {
-            GROUND_FLOOR_BONUS
+            self.ground_bonus
         } else {
             0
         }
@@ -6948,6 +6962,10 @@ fn floor_cycle_for(
         // commercial default.
         return if housing_group { 3 } else { 4 };
     }
+    // Arnis-DK: measured walls say how tall their storeys are.
+    if let Some((cycle, _)) = crate::danish_buildings::measured_storeys(tags) {
+        return cycle;
+    }
     // Both mapped: the storeys are as tall as the building says. Under the
     // usual 3 a 25 m five-storey office would show seven rows of windows.
     let levels = tags
@@ -8015,6 +8033,15 @@ fn mapped_parts(tags: &HashMap<String, String>, hint: HeightHint) -> Option<(f64
         .or_else(|| tags.get("building:part"))
         .map(String::as_str)
         .unwrap_or("yes");
+    // Arnis-DK: measured walls, with the roof measured or chosen above them.
+    if let Some(walls) = crate::danish_buildings::measured_walls(tags) {
+        let above = match (shape, roof_height) {
+            (Some(RoofType::Flat), _) => RoofAbove::None,
+            (_, Some(rise)) => RoofAbove::Mapped(rise),
+            (roof, None) => RoofAbove::Free(roof),
+        };
+        return Some((f64::from(walls), above));
+    }
     let height = if own {
         parse_building_height_tag(tags)
     } else {
@@ -8320,6 +8347,17 @@ fn calculate_building_height(
         if height > 28.0 {
             is_tall_building = true;
         }
+    }
+
+    // Arnis-DK: walls measured at the eaves stand as tall as they were measured, whatever
+    // the storeys count; the roof rises above them.
+    if let Some(walls) =
+        crate::danish_buildings::measured_walls(&element.tags).filter(|_| min_level == 0)
+    {
+        building_height = multiply_scale(walls, scale_factor).max(3);
+        has_explicit_height = true;
+        has_source = true;
+        is_tall_building = walls > 28;
     }
 
     // Relation levels only estimate the height, an explicit height tag wins
@@ -17248,6 +17286,8 @@ pub fn generate_buildings(
     // Create config struct for cleaner function calls
     let config = BuildingConfig {
         is_ground_level: min_level_offset == 0,
+        ground_bonus: crate::danish_buildings::measured_storeys(&element.tags)
+            .map_or(GROUND_FLOOR_BONUS, |(_, bonus)| bonus),
         basement_storeys: element
             .tags
             .get("building:levels:underground")
@@ -23129,6 +23169,10 @@ fn roof_peak_cap(
     ridge: &RidgeFrame,
     scale_factor: f64,
 ) -> Option<i32> {
+    // Arnis-DK: a measured roof tops out where it was measured.
+    if let Some(rows) = crate::danish_buildings::measured_roof_rows(tags) {
+        return Some(multiply_scale(rows, scale_factor).max(1));
+    }
     if let Some(m) = tags
         .get("roof:height")
         .and_then(|v| v.trim_end_matches('m').trim().parse::<f64>().ok())
@@ -27700,6 +27744,7 @@ mod style_tests {
     pub(super) fn test_config(height: i32, attic: bool, top: bool) -> BuildingConfig {
         BuildingConfig {
             is_ground_level: true,
+            ground_bonus: GROUND_FLOOR_BONUS,
             basement_storeys: UNMAPPED_BASEMENT_STOREYS,
             building_height: height,
             floor_cycle: 4,
