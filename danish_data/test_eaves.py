@@ -65,6 +65,25 @@ class EaveTests(unittest.TestCase):
         self.assertEqual(eaves.measure([row('POLYGON ((0 0, 12 0, 12 8, 0 0))')], Heights(gabled)), {})
         self.assertEqual(eaves.measure([row(outline(0, 0, 3, 3, 53.0))], Heights(gabled)), {})
 
+    def test_corners_shared_with_a_taller_neighbour_are_not_the_eaves(self):
+        # A low house against a tall one: two of its corners at its own eaves, 3 m, and
+        # the rest at the neighbour's, 9 m.
+        ring = [(0, 0, 53.0), (12, 0, 53.0), (12, 8, 59.0), (8, 8, 59.0), (4, 8, 59.0), (0, 8, 59.0), (0, 0, 53.0)]
+        low_house = row('POLYGON Z((' + ', '.join(f'{x} {y} {z}' for x, y, z in ring) + '))')
+        measured = eaves.measure([low_house], Heights(gabled))['geo-1']
+        self.assertEqual(measured['eave'], 9.0)
+        # Under tiles the roof decides: its low end is read at 4.1 m, a metre inside the outline.
+        tags = eaves.tags(measured, 'roof_tiles')
+        self.assertAlmostEqual(float(tags[eaves.TAG]), 3.0, delta=0.6)
+        self.assertAlmostEqual(float(tags[eaves.TAG]) + float(tags['roof:height']), 6.4, delta=0.3)
+        # Tar paper lies flat, so a roof at several heights under it is not a slope.
+        self.assertEqual(eaves.tags(measured, 'tar_paper'), {})
+        # A garage against the same neighbour: its flat roof at 2.6 m is its height.
+        garage = eaves.measure([low_house], Heights(lambda xs, ys: np.full(xs.shape, 2.6)))['geo-1']
+        self.assertEqual(eaves.tags(garage), {eaves.TAG: '2.6', 'roof:shape': 'flat'})
+        # A measurement kept from before the low end was stored reads as it did.
+        self.assertEqual(eaves.tags({'eave': 9.0, 'top': 6.4, 'middle': 4.7}, 'roof_tiles'), {})
+
     def test_a_tower_is_not_its_churchs_roof(self):
         church = row(outline(0, 0, 30, 12, 58.0))
 

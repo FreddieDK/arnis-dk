@@ -34,6 +34,7 @@ from shapely.geometry import Polygon, box
 
 from fetch import AREA_KM2, atomic_json, bounds, fetch, load_key, progress_printer, request_page
 from prepare import identity, prepare
+import canopies
 import eaves
 import hedges
 import mcdk_cache
@@ -234,6 +235,7 @@ def supplement(store, bbox, output, fetch_missing=None, workers=4, progress=None
     towers.append_elements(result, towers.find(near(merged['geodanmark'], key=lambda row: row['geometri']),
                                                merged['bbr'].values(), at), measured)
     eaves.apply(result, stands)
+    canopies.apply(result)
     meta = result['arnis_dk']
     meta['hedges'] = {'height_model': all(doc['height_model'] for doc in docs), 'counts': counts}
     if any(doc['height_model'] for doc in docs):

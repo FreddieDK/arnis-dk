@@ -322,6 +322,7 @@ def main():
         result = prepare(*paths, bbox=bbox, at=at)
         if args.hedges:
             from hedges import add, height_model, load_token
+            import canopies
             import eaves
             import towers
             from shapely.geometry import Polygon
@@ -335,6 +336,8 @@ def main():
             found = towers.find(outlines, bbr, at)
             towers.append_elements(result, found, towers.measure(found, heights) if heights is not None else {})
             eaves.add(result, outlines, heights, [Polygon(tower['ring']) for tower in found])
+            # After the eaves: a canopy's height is the one measured at its edge.
+            canopies.apply(result)
         result['arnis_dk']['download'] = {'service': 'Datafordeler GraphQL v2', 'snapshot': snapshot.name}
         atomic_json(args.output, result)
         print(json.dumps(result['arnis_dk']['counts'], indent=2))

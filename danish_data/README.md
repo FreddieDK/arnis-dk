@@ -183,6 +183,12 @@ Doors are placed as Arnis itself places them, and each doorway is then finished
   touches the wall at its corners only. The gaps beside and over the door are closed in
   the material of the wall next to them. A sill's carpet, a head plate or a lantern is
   not wall: it is no jamb, and no jamb is made of it.
+  - A jamb is built only where the way round the door is open: the cell beside the door
+    and the one behind that. Where the wall steps back behind the cell beside the door,
+    a jamb stood alone before the front as a post.
+  - None is built in a passage.
+- **Beside a gateway** no door is planned (`beside_a_passage`): the gateway's side wall
+  stands behind the column next to it, and the door led into that wall.
 - **Garage and shed doors** face out of their wall. Arnis sets them without a direction,
   which faces them north whatever wall they stand in.
 - **A door shut in by one block** is opened where the way is clear past it: the inner
@@ -337,6 +343,16 @@ Slagelse, Odense and Aarhus two to three metres too tall at the median.
   percentile, so a chimney does not count) and its middle. The top less the eaves is the
   rise (`roof:height`). A roof rising under 1 m, or whose middle stands under 0.5 m over
   the eaves, is flat (`roof:shape=flat`): the top is then a lift housing, not a ridge.
+- **Corners that are not the building's own:** a house built against a taller one shares
+  corners with it, and those carry the neighbour's eaves (`own_eave`).
+  - Under tiles, thatch, slate or fibre cement, with a roof the model shows climbing
+    1.5 m and the corners above half of it: the eaves lie 0.6 m under the roof's low end
+    (its 5th percentile). A low house of 1887 with a tall tiled roof was built as a flat
+    box of seven metres before.
+  - A flat roof a metre or more under its corners is itself the height: a garage or a
+    shed against a taller house.
+  - In the test squares that changed 49 buildings in Slagelse, 82 in Aarhus and 34 in
+    Odense.
 - **Left alone:** outlines under 12 m², corners that were not surveyed at a roof (eaves
   under 1.8 m), a roof the model saw a metre or more below its own eaves (built after the
   scan), and any building that already maps a `height`, `roof:height` or `roof:shape`.
@@ -370,6 +386,21 @@ Slagelse, 1,271 buildings against the height model: the top of the median buildi
 3 m too tall from 37 to 14. What is left is mostly the block the roof's eaves take on top
 of the walls, the three blocks a shed's walls need for its door, and a building's floor
 standing at the highest ground under it.
+
+## Canopies
+
+`canopies.py` tags a building `building=roof`, which the generator builds as a roof on
+posts, when
+
+- the register has no record of it (GeoDanmark only),
+- it is narrower than 3 m, too narrow to hold a room in blocks, and
+- it stands against a building the register does know.
+
+GeoDanmark draws everything with a roof as a building: the awning over a café's tables,
+the lean-to over the bicycles, the porch roof over a back door. Built as a house, a strip
+of 2.3 m on a square in Slagelse became a wall with windows in front of the café's own
+wall, its windows and its name plate. The canopy stands as tall as its edge was measured,
+3 m at least. The test squares hold 29 in Slagelse, 39 in Aarhus and 24 in Odense.
 
 ## Facade colours from oblique photos
 
