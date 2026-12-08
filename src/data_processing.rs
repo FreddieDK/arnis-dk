@@ -1549,12 +1549,11 @@ pub fn generate_world_with_options(
     let (building_footprints, wall_footprints) =
         flood_fill_cache.collect_building_and_wall_footprints(&elements, &clip_bbox);
 
-    // Tenants and surrounding areas per building, for interiors furnished by use.
-    let interior_uses = if args.interior {
-        InteriorUseIndex::build(&elements, &clip_bbox)
-    } else {
-        InteriorUseIndex::default()
-    };
+    // Tenants and surrounding areas per building, for interiors furnished by use. Arnis-DK:
+    // built without interiors too, as a shop or café mapped in a building gives it a
+    // shopfront (`pick_ground_floor`); the furnishing that reads the rest stays behind
+    // `args.interior`.
+    let interior_uses = InteriorUseIndex::build(&elements, &clip_bbox);
 
     // Collect coordinates covered by tunnel=building_passage highways so that
     // building generation can cut ground-level openings through walls and floors.

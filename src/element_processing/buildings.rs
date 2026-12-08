@@ -4207,6 +4207,11 @@ enum GroundFloor {
 /// the building's own tags or category, or, for unlabelled multi-storey
 /// fabric in a built-up row or on a street corner, from how often city blocks
 /// of the region keep shops at street level. Towers get a glazed lobby.
+///
+/// Arnis-DK: a shop, café or the like mapped inside the building at street level
+/// (`street_tenant`) gives it a shopfront too: OSM maps them as points, and the Danish
+/// register's houses, which carry no shop tag, stood with plain windows under a café's
+/// name. A register house with none gets no shopfront by chance: the map knows its shops.
 #[allow(clippy::too_many_arguments)]
 fn pick_ground_floor(
     element: &ProcessedWay,
@@ -4217,6 +4222,7 @@ fn pick_ground_floor(
     facade: &FacadePlan,
     scale: f64,
     group_seed: u64,
+    street_tenant: bool,
 ) -> GroundFloor {
     if matches!(
         category,
@@ -4241,8 +4247,11 @@ fn pick_ground_floor(
                 "restaurant" | "cafe" | "bar" | "pub" | "fast_food" | "bank" | "pharmacy"
             )
         });
-    if tagged_shop {
+    if tagged_shop || street_tenant {
         return GroundFloor::Shopfront;
+    }
+    if crate::danish_buildings::is_register_house(tags) {
+        return GroundFloor::Plain;
     }
     let corner = facade.corner.is_some();
     let chance = match category {
@@ -17425,6 +17434,10 @@ pub fn generate_buildings(
             &facade,
             scale_factor,
             group_seed,
+            ctx.interior_uses
+                .tenants(element.id)
+                .iter()
+                .any(|t| t.use_.is_street_tenant() && t.level.is_none_or(|l| l <= 0)),
         )
     } else {
         GroundFloor::Plain

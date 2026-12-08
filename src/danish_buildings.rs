@@ -215,6 +215,11 @@ const PITCHED_ROOF_MATERIALS: [&str; 4] = ["roof_tiles", "concrete", "fibercemen
 /// Whether a building keeps a calm front: its material, windows, doors and roof, and none
 /// of the dressing a narrow front has no room for. A house cut out of a block always
 /// does; so does a small house the registers know, unless OSM marks it as a sight.
+/// Whether a building comes from the Danish register (BBR or GeoDanmark).
+pub fn is_register_house(tags: &HashMap<String, String>) -> bool {
+    tags.contains_key("arnis:bbr_id") || tags.contains_key("arnis:geodanmark_id")
+}
+
 pub fn calm_front(tags: &HashMap<String, String>, footprint_blocks: usize, scale: f64) -> bool {
     if tags.contains_key(BLOCK_HOUSE_TAG) {
         return true;
@@ -1844,6 +1849,16 @@ mod tests {
         assert_eq!(hint(2).as_deref(), Some("gabled"));
         assert_eq!(hint(3), None, "felt covers flat roofs too");
         assert_eq!(hint(4), None, "a mapped shape stands");
+    }
+
+    #[test]
+    fn a_register_house_is_known_by_its_ids() {
+        let tags = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        assert!(is_register_house(&tags(&[("building", "apartments"), ("arnis:bbr_id", "b")])));
+        assert!(is_register_house(&tags(&[("building", "yes"), ("arnis:geodanmark_id", "g")])));
+        assert!(!is_register_house(&tags(&[("building", "apartments")])));
     }
 
     #[test]
