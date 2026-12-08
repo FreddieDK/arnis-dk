@@ -9856,6 +9856,7 @@ fn build_wall_ring(
     let columns = facade_columns(nodes, config);
     let ring_cells: FnvHashSet<(i32, i32)> = columns.iter().map(|c| (c.x, c.z)).collect();
     let footings = plan_footings(editor, &columns, config, args, building_passages);
+    let mut reveals: Vec<Reveal> = Vec::new();
 
     for (wc, footing) in columns.iter().zip(&footings) {
         let (bx, bz) = (wc.x, wc.z);
@@ -10009,6 +10010,14 @@ fn build_wall_ring(
                         None,
                         None,
                     );
+                } else {
+                    reveals.push(Reveal {
+                        wall: (bx, bz),
+                        inner,
+                        normal: wc.normal,
+                        h,
+                        block,
+                    });
                 }
             }
             // Only behind the shop or lobby glass: the floors above can glaze
@@ -10085,6 +10094,14 @@ fn build_wall_ring(
         corner_count += 1;
     }
 
+    close_open_reveals(
+        editor,
+        config.abs_terrain_offset,
+        floor_cells,
+        &ring_cells,
+        &reveals,
+    );
+
     // Photo panels are recorded once the wall exists, since how tall it was
     // built decides the panel. They are placed at the end of the run, once
     // every later block is in and the finished world can be checked.
@@ -10102,6 +10119,83 @@ fn build_wall_ring(
     // shell, and this function has already built them by now.
 
     (current_building, corner_count, segments)
+}
+
+/// Arnis-DK: a block of a window set a block behind the wall face, and the wall cell it
+/// left open before it.
+struct Reveal {
+    wall: (i32, i32),
+    inner: (i32, i32),
+    normal: (i32, i32),
+    /// Row above the building's ground.
+    h: i32,
+    block: Block,
+}
+
+/// Arnis-DK: brings glass back into the wall where the opening before it stands open into
+/// the room.
+///
+/// Glass set back leaves the wall's own cell open as the window's reveal. A wall that runs
+/// askew is drawn in steps, and at a step the room lies beside that cell as well as behind
+/// it. The next column's glass, set back into that very cell, closes it. A pier, a door or
+/// a row of wall there does not, and one looked past the pane into the room: a shop on
+/// Nytorv in Slagelse. Such a pane goes back into the wall, and with it the next one along
+/// whose side it had closed.
+fn close_open_reveals(
+    editor: &mut WorldEditor,
+    abs: i32,
+    floor_cells: Option<&FnvHashSet<(i32, i32)>>,
+    ring_cells: &FnvHashSet<(i32, i32)>,
+    reveals: &[Reveal],
+) {
+    let Some(floor) = floor_cells else {
+        return;
+    };
+    // Panes standing in a cell: at a corner two columns set theirs back into the same one.
+    let mut standing: FnvHashMap<((i32, i32), i32), u32> = FnvHashMap::default();
+    for r in reveals {
+        *standing.entry((r.inner, r.h)).or_default() += 1;
+    }
+    let mut back = vec![false; reveals.len()];
+    loop {
+        let mut changed = false;
+        for (i, r) in reveals.iter().enumerate() {
+            if back[i] {
+                continue;
+            }
+            let open = [-1, 1].into_iter().any(|side| {
+                let beside = (r.wall.0 + side * r.normal.1, r.wall.1 - side * r.normal.0);
+                if !floor.contains(&beside) || ring_cells.contains(&beside) {
+                    return false;
+                }
+                match standing.get(&(beside, r.h)) {
+                    Some(&panes) => panes == 0,
+                    None => editor
+                        .get_block_absolute(beside.0, r.h + abs, beside.1)
+                        .is_none_or(|b| b == AIR),
+                }
+            });
+            if open {
+                back[i] = true;
+                if let Some(panes) = standing.get_mut(&(r.inner, r.h)) {
+                    *panes -= 1;
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (r, _) in reveals.iter().zip(&back).filter(|(_, &back)| back) {
+        let y = r.h + abs;
+        if standing.get(&(r.inner, r.h)) == Some(&0)
+            && editor.get_block_absolute(r.inner.0, y, r.inner.1) == Some(r.block)
+        {
+            editor.set_block_absolute(AIR, r.inner.0, y, r.inner.1, None, Some(&[]));
+        }
+        editor.set_block_absolute(r.block, r.wall.0, y, r.wall.1, None, None);
+    }
 }
 
 /// What of a wall column stands below its floor, where the ground falls away.
@@ -18541,6 +18635,26 @@ pub fn generate_buildings(
     facade_anchor(element, &facade, &config, &entrance_plans)
 }
 
+/// Arnis-DK: what lies on a wall or against it without being wall: the carpet on a sill,
+/// a head plate, a plant. No jamb, and nothing to build one of.
+fn lies_on_a_wall(block: Block) -> bool {
+    let name = block.name();
+    [
+        "_carpet",
+        "_trapdoor",
+        "_button",
+        "_pressure_plate",
+        "torch",
+        "lantern",
+        "short_grass",
+        "tall_grass",
+        "fern",
+        "snow",
+    ]
+    .iter()
+    .any(|part| name.ends_with(part))
+}
+
 /// Arnis-DK: closes the gaps beside every rendered entrance and over it, keeping both door
 /// leaves. A wall that runs askew is drawn in steps, and a door set in it touches the wall
 /// at its corners only: one walked round the door, and in central Aarhus one door in six
@@ -18567,8 +18681,14 @@ fn finish_doorway(editor: &mut WorldEditor, plan: &EntrancePlan, base: i32, wall
                 continue;
             }
             for y in base..=base + 1 {
-                // Keep the original facade, including its plinth and decoration.
-                if editor.get_block_absolute(x, y, z).is_some_and(|b| b != AIR) {
+                // Keep the original facade, including its plinth and decoration. A
+                // carpet on a shop counter's sill, a trapdoor or a plant is no jamb: on
+                // Nytorv in Slagelse a door stood beside a counter with the wall open
+                // over it, and read as a door behind the shop window.
+                if editor
+                    .get_block_absolute(x, y, z)
+                    .is_some_and(|b| b != AIR && !lies_on_a_wall(b))
+                {
                     continue;
                 }
                 // Follow the material of the adjoining wall at this height instead
@@ -18579,6 +18699,7 @@ fn finish_doorway(editor: &mut WorldEditor, plan: &EntrancePlan, base: i32, wall
                     .find(|b| {
                         let name = b.name();
                         *b != AIR
+                            && !lies_on_a_wall(*b)
                             && !name.contains("glass")
                             && !name.contains("sign")
                             && ![
@@ -32498,6 +32619,102 @@ mod facade_integration_tests {
         }
     }
 
+    /// Arnis-DK: no window of a wall that runs askew stands open into the room beside
+    /// its glass.
+    #[test]
+    fn glass_set_back_in_a_slanted_wall_leaves_no_hole_into_the_room() {
+        let _guard = crate::mapillary::facades::TEST_GLOBALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let xz = XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap();
+        // A square on its corner, every wall at 45 degrees, and a block whose long walls
+        // step once in three.
+        let shapes: [&[(i32, i32)]; 2] = [
+            &[(30, 10), (50, 30), (30, 50), (10, 30)],
+            &[(8, 12), (44, 24), (44, 46), (8, 34)],
+        ];
+        let kinds: [&[(&str, &str)]; 3] = [
+            &[("building", "apartments"), ("building:levels", "3")],
+            &[("building", "retail"), ("building:levels", "2")],
+            &[("building", "office"), ("building:levels", "6")],
+        ];
+        let open = |b: Option<Block>| b.is_none_or(|b| b == AIR || lies_on_a_wall(b));
+        let (mut set_back, mut windows) = (0, 0);
+        for shape in shapes {
+            let corners: Vec<(f64, f64)> =
+                shape.iter().map(|&(x, z)| (x as f64, z as f64)).collect();
+            let mut nodes: Vec<ProcessedNode> = shape
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, z))| ProcessedNode {
+                    id: 9000 + i as u64,
+                    tags: HashMap::new(),
+                    x,
+                    z,
+                })
+                .collect();
+            nodes.push(nodes[0].clone());
+            let ring: FnvHashSet<(i32, i32)> = nodes
+                .windows(2)
+                .flat_map(|p| bresenham_line(p[0].x, 0, p[0].z, p[1].x, 0, p[1].z))
+                .map(|(x, _, z)| (x, z))
+                .collect();
+            let room = |x: i32, z: i32| {
+                !ring.contains(&(x, z)) && polygon_contains(&corners, x as f64, z as f64)
+            };
+            let mut footprints = CoordinateBitmap::new(&xz);
+            for x in 0..60 {
+                for z in 0..60 {
+                    if ring.contains(&(x, z)) || room(x, z) {
+                        footprints.set(x, z);
+                    }
+                }
+            }
+            let road = bitmap_with_rect(&xz, 0, 0, 59, 3);
+            for tags in kinds {
+                for id in 700..712u64 {
+                    let way = ProcessedWay {
+                        id,
+                        nodes: nodes.clone(),
+                        tags: tags
+                            .iter()
+                            .map(|&(k, v)| (k.to_string(), v.to_string()))
+                            .collect(),
+                    };
+                    let mut editor = test_editor(&xz);
+                    run_building(&mut editor, &way, &road, &footprints);
+                    for &(x, z) in &ring {
+                        for y in 1..=9 {
+                            let here = editor.get_block_absolute(x, y, z);
+                            windows += here.is_some_and(is_glass) as i32;
+                            if !open(here) {
+                                continue;
+                            }
+                            for (dx, dz) in ROOF_SIDES {
+                                let (rx, rz) = (x + dx, z + dz);
+                                if !room(rx, rz) {
+                                    continue;
+                                }
+                                let behind = editor.get_block_absolute(rx, y, rz);
+                                set_back += behind.is_some_and(is_glass) as i32;
+                                assert!(
+                                    !open(behind),
+                                    "way {id} {tags:?}: the wall at {x},{y},{z} stands open \
+                                     into the room at {rx},{rz}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(windows > 500, "{windows} panes in the slanted walls");
+        assert!(
+            set_back > 0,
+            "no glass was set back where the wall closes round it"
+        );
+    }
+
     #[test]
     fn a_door_shut_in_by_one_block_is_opened_and_a_deeper_wall_is_left() {
         let xz = XZBBox::rect_from_xz_lengths(50.0, 50.0).unwrap();
@@ -32525,6 +32742,13 @@ mod facade_integration_tests {
             editor.set_block_absolute(STONE_BRICKS, 30, y, 22, None, None);
         }
         editor.set_block_absolute(STONE_BRICKS, 10, 1, 19, None, None);
+        // Beside the first door a shop counter: a sill with a carpet on it. The sill stays
+        // and the carpet gives way to a jamb.
+        // The counter runs on a block further; the jamb is not made of its carpet either.
+        for x in 11..=12 {
+            editor.set_block_absolute(STONE_BRICKS, x, 1, 20, None, None);
+            editor.set_block_absolute(LIGHT_GRAY_CARPET, x, 2, 20, None, None);
+        }
         // And a third door with two more standing behind it, as at a bank in Aarhus.
         for z in 20..=22 {
             for y in 1..=2 {
@@ -32541,6 +32765,12 @@ mod facade_integration_tests {
         let mut inner = plan(40);
         inner.z = 21;
         finish_doorway(&mut editor, &inner, 1, OAK_PLANKS);
+        assert_eq!(editor.get_block_absolute(11, 1, 20), Some(STONE_BRICKS));
+        assert_eq!(
+            editor.get_block_absolute(11, 2, 20),
+            Some(OAK_PLANKS),
+            "a carpet is no jamb, and no jamb is made of one"
+        );
         for y in 1..=2 {
             assert_eq!(
                 editor.get_block_absolute(40, y, 20),

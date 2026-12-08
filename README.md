@@ -27,6 +27,7 @@ integration focuses on buildings and addresses.
 - Leaves out the sign frames that cannot hang: one whose wall was cut away for a doorway or a shop window after it was hung, one with a block in its own cell, one on a street lamp's lantern. In the game they fall off as the world loads and lie in the street as items. A sign of several tiles goes whole.
 - Adds full addresses on ordinary Minecraft signs.
 - Finishes every doorway Arnis places: jambs and a lintel where the wall runs askew, garage and shed doors facing out of their wall, a door shut in by one block opened, and a door behind a door taken away.
+- Closes the holes beside window glass in walls that run askew. Arnis sets glass a block behind the wall face, and at a step of such a wall the opening before the pane stood open into the room at its side. Such a pane is put back into the wall.
 - Draws a sign whose image is the same everywhere (street names, speed limits, stop signs) once for a whole One World, not once for every area generated.
 - Keeps downloaded Danish data in a [local store](danish_data/README.md#local-store) of 3 × 3 km tiles that later worlds reuse.
 - Reduces generated trees in urban areas while preserving forest density.

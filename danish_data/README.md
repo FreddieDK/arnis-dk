@@ -181,7 +181,8 @@ Doors are placed as Arnis itself places them, and each doorway is then finished
 
 - **Jambs and lintel:** a wall that runs askew is drawn in steps, and a door set in it
   touches the wall at its corners only. The gaps beside and over the door are closed in
-  the material of the wall next to them.
+  the material of the wall next to them. A sill's carpet, a head plate or a lantern is
+  not wall: it is no jamb, and no jamb is made of it.
 - **Garage and shed doors** face out of their wall. Arnis sets them without a direction,
   which faces them north whatever wall they stand in.
 - **A door shut in by one block** is opened where the way is clear past it: the inner
@@ -191,6 +192,22 @@ Doors are placed as Arnis itself places them, and each doorway is then finished
 
 Counted over the middle of each test square, doors that can be walked through with a wall
 on both sides: 79 to 96 per cent in Slagelse, 76 to 91 in Odense, 75 to 93 in Aarhus.
+
+Windows in such a wall can stand open at the side (`close_open_reveals`). Arnis sets
+window glass a block behind the wall face, into the room, and leaves the wall's own cell
+open before it. At a step of a wall that runs askew the room also lies beside that cell:
+
+- **Closed:** the next column's glass is set back into that very cell, and the two panes
+  meet at a corner.
+- **Open:** a pier, a door or a row of wall stands there instead. One looked past the
+  pane into the room, as into a shop on Nytorv in Slagelse.
+
+An open pane is put back into the wall plane, and with it the next one along whose side
+it had closed. Counted in the middle of each test square at the sill row, openings into a
+room went from 87 to 6 in Slagelse and from 225 to 6 in Aarhus; those left are cracks
+between two neighbouring houses, not rooms (`holes.py` in the review scripts). It moved
+157 of 3,603 window columns in Slagelse and 408 of 2,028 in Aarhus, where few streets
+follow the grid.
 
 Until December 2026 Arnis-DK also put a door at each DAR access point and gave doors
 stairs along the facade. That was taken out and stays out.
