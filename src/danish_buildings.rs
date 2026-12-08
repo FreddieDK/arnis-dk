@@ -516,10 +516,26 @@ const TOWER_INHERITS: [&str; 6] = [
     "start_date",
 ];
 
+/// On a taller block the supplement measured in a lower building (`danish_data/eaves.py`,
+/// `high_part`) and adds as a part of it: the building's GeoDanmark id, and once the part has
+/// found the building it stands in, that building's element id.
+pub const HIGH_PART_TAG: &str = "arnis:high_part";
+/// What a building hands its high part: what its walls are made of, when it was built, and
+/// the block it was cut out of, which keeps its front calm. Not its roof covering, which the
+/// register gives for the whole building, nor its storeys.
+const HIGH_PART_INHERITS: [&str; 5] = [
+    "building:material",
+    "building:colour",
+    "building:facade:material",
+    "start_date",
+    BLOCK_HOUSE_TAG,
+];
+
 /// The element whose measured wall and roof colours `element_id` wears: a church tower wears
-/// its church's, any other building its own.
+/// its church's, a high part its building's, any other building its own.
 pub fn colour_owner(element_id: u64, tags: &HashMap<String, String>) -> u64 {
     tags.get(TOWER_TAG)
+        .or_else(|| tags.get(HIGH_PART_TAG))
         .and_then(|host| host.parse().ok())
         .unwrap_or(element_id)
 }
@@ -805,6 +821,26 @@ fn one_piece(shape: MultiPolygon<f64>, sliver: f64) -> Option<Polygon<f64>> {
 /// and does not run through it. Each tower is drawn right after its church. Returns how many
 /// churches stepped aside.
 fn attach_towers(elements: &mut Vec<ProcessedElement>, towers: Vec<ProcessedElement>, scale: f64) -> usize {
+    attach_parts(elements, towers, scale, TOWER_TAG, &TOWER_INHERITS, true)
+}
+
+/// Arnis-DK: as `attach_towers`, for the high parts the supplement measured in lower
+/// buildings. A high part with no building under it is left out: it is a piece of one.
+fn attach_high_parts(elements: &mut Vec<ProcessedElement>, parts: Vec<ProcessedElement>, scale: f64) -> usize {
+    attach_parts(elements, parts, scale, HIGH_PART_TAG, &HIGH_PART_INHERITS, false)
+}
+
+/// Puts each part (a church tower, a high part) beside the building it stands in, with
+/// `tag` naming that building, the `inherits` the building hands it, and the building's
+/// outline stepping aside for it. Returns how many outlines stepped aside.
+fn attach_parts(
+    elements: &mut Vec<ProcessedElement>,
+    towers: Vec<ProcessedElement>,
+    scale: f64,
+    tag: &str,
+    inherits: &[&str],
+    keep_hostless: bool,
+) -> usize {
     let mut stepped_aside = 0;
     let mut placed: Vec<(usize, ProcessedElement)> = Vec::new();
     for tower in towers {
@@ -846,17 +882,19 @@ fn attach_towers(elements: &mut Vec<ProcessedElement>, towers: Vec<ProcessedElem
         }
         let Some((at, _)) = host else {
             // A tower with no church under it stands as it was surveyed.
-            placed.push((elements.len().saturating_sub(1), ProcessedElement::Way(tower)));
+            if keep_hostless {
+                placed.push((elements.len().saturating_sub(1), ProcessedElement::Way(tower)));
+            }
             continue;
         };
         let church = elements[at].tags();
-        tower.tags.insert(TOWER_TAG.into(), elements[at].id().to_string());
+        tower.tags.insert(tag.into(), elements[at].id().to_string());
         for key in ["building", "amenity", "historic", "heritage"] {
             if let Some(value) = church.get(key) {
                 tower.tags.insert(format!("{}{key}", osm_parser::OUTLINE_PREFIX), value.clone());
             }
         }
-        for key in TOWER_INHERITS {
+        for &key in inherits {
             if let (Some(value), false) = (church.get(key), tower.tags.contains_key(key)) {
                 tower.tags.insert(key.into(), value.clone());
             }
@@ -1354,6 +1392,10 @@ pub fn apply(
     let (towers, incoming): (Vec<_>, Vec<_>) = incoming
         .into_iter()
         .partition(|e| e.tags().contains_key(TOWER_TAG));
+    // And the high blocks measured in lower buildings, for the same reason.
+    let (high_parts, incoming): (Vec<_>, Vec<_>) = incoming
+        .into_iter()
+        .partition(|e| e.tags().contains_key(HIGH_PART_TAG));
     let (added, filled, skipped) = merge(elements, incoming, true);
     println!("Danish buildings: {added} added, {filled} enriched, {skipped} overlapping footprints omitted");
     let (measured, by_storeys, left) = level_the_unmeasured(elements, args.scale);
@@ -1366,6 +1408,11 @@ pub fn apply(
         let count = towers.len();
         let stepped_aside = attach_towers(elements, towers, args.scale);
         println!("Danish church towers: {count}, {stepped_aside} with the church's outline stepping aside");
+    }
+    if !high_parts.is_empty() {
+        let count = high_parts.len();
+        let stepped_aside = attach_high_parts(elements, high_parts, args.scale);
+        println!("Danish high parts: {count}, {stepped_aside} with the building's outline stepping aside");
     }
     Ok(())
 }
@@ -1477,6 +1524,46 @@ mod tests {
         assert_eq!(attach_towers(&mut elements, vec![tower(9, 0, 0, 8)], 1.0), 0);
         assert_eq!(elements[1].tags()[TOWER_TAG], "a-geodanmark-id");
         assert_eq!(colour_owner(9, elements[1].tags()), 9);
+    }
+
+    /// Nytorv 9A, Slagelse: a front of four storeys at 14 m along the square, measured in a
+    /// hall of shops at 8 m.
+    #[test]
+    fn a_hall_steps_aside_for_its_high_front() {
+        let mut hall = rect(1, 0, 0, 40, 30);
+        if let ProcessedElement::Way(w) = &mut hall {
+            w.tags = tags_of(&[
+                ("building", "retail"),
+                ("building:material", "concrete"),
+                ("roof:material", "roof_tiles"),
+                ("building:levels", "4"),
+                (BLOCK_HOUSE_TAG, "77"),
+            ]);
+        }
+        let mut front = rect(9, 0, 20, 40, 10);
+        if let ProcessedElement::Way(w) = &mut front {
+            w.tags = tags_of(&[
+                ("building:part", "retail"),
+                (HIGH_PART_TAG, "1201222584"),
+                ("height", "20.2"),
+                ("roof:shape", "mansard"),
+                ("roof:height", "6.4"),
+            ]);
+        }
+        let mut elements = vec![hall];
+        assert_eq!(attach_high_parts(&mut elements, vec![front.clone()], 1.0), 1);
+        assert_eq!(bounds(&elements[0]), (0, 0, 40, 20));
+        assert_eq!(bounds(&elements[1]), (0, 20, 40, 30));
+        let part = elements[1].tags();
+        assert_eq!(part[HIGH_PART_TAG], "1");
+        assert_eq!(part["building:material"], "concrete");
+        assert_eq!(part[BLOCK_HOUSE_TAG], "77");
+        assert!(!part.contains_key("roof:material") && !part.contains_key("building:levels"));
+        assert_eq!(colour_owner(9, part), 1);
+        // One with no building under it is left out.
+        let mut elements = vec![building(5, 100, 100, 10)];
+        assert_eq!(attach_high_parts(&mut elements, vec![front], 1.0), 0);
+        assert_eq!(elements.len(), 1);
     }
 
     fn tags_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {

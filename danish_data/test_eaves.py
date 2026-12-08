@@ -100,6 +100,31 @@ class EaveTests(unittest.TestCase):
         mostly_shops = eaves.measure([shops], Heights(lambda xs, ys: np.where(ys > 10, 13.0, 3.6)))['geo-1']
         self.assertEqual(eaves.tags(mostly_shops, 'tar_paper'), {eaves.TAG: '3.5', 'roof:shape': 'flat'})
 
+    def test_a_high_front_over_a_hall_stands_as_a_part_of_its_own(self):
+        # A hall of shops 40 by 40 m at 7 m, and along its south side a front 40 by 5 m
+        # (an eighth of it) with its eaves at 14 m and a roof to 18 m: Nytorv 9A, Slagelse.
+        corners = [(0, 0, 64.0), (20, 0, 64.0), (40, 0, 64.0), (40, 5, 64.0), (40, 40, 57.0),
+                   (0, 40, 57.0), (0, 5, 64.0)]
+        hall = row('POLYGON Z((' + ', '.join(f'{x} {y} {z}' for x, y, z in corners + corners[:1]) + '))')
+        model = Heights(lambda xs, ys: np.where(ys < 5, 14.0 + 4.0 * (ys / 5), 7.0))
+        measured = eaves.measure([hall], model)['geo-1']
+        part = measured['high_part']
+        self.assertEqual(part['eave'], 14.0)
+        self.assertGreater(part['top'], 17.0)
+        xs, ys = zip(*part['ring'])
+        self.assertLess(max(ys), 7.0, 'the front only')
+        self.assertGreater(max(xs) - min(xs), 38.0)
+        # The hall is measured without it: flat at its own eaves.
+        self.assertEqual(eaves.tags(measured), {eaves.TAG: '7.0', 'roof:shape': 'flat'})
+        tags = eaves.high_part_tags('retail', 'geo-1', part)
+        self.assertEqual(tags['building:part'], 'retail')
+        self.assertEqual(tags['roof:shape'], 'mansard')
+        self.assertEqual(tags['height'], f"{part['top']:.1f}")
+        # A tall saddle roof's ridge has no corners up there, and is no part.
+        barn = row(outline(0, 0, 40, 16, 54.0))
+        ridge = eaves.measure([barn], Heights(lambda xs, ys: 4.0 + 10.0 * (1 - np.abs(ys - 8) / 8)))['geo-1']
+        self.assertNotIn('high_part', ridge)
+
     def test_a_low_porch_or_a_high_chimney_is_no_second_height(self):
         # Corners at two heights, but the model shows the higher one over a sliver only.
         ring = [(0, 0, 53.5), (20, 0, 53.5), (20, 14, 63.0), (0, 14, 63.0), (0, 0, 53.5)]

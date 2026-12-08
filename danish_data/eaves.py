@@ -24,6 +24,9 @@ A measured building gets `arnis:eave` (its walls, in metres above the ground) an
 that tall and lays the storeys the register counts into them (`danish_buildings::storeys`).
 The shape of a pitched roof stays the generator's choice.
 """
+import hashlib
+import math
+
 import numpy as np
 import shapely
 
@@ -65,6 +68,21 @@ SLOPING_ROOFS = ('roof_tiles', 'thatch', 'slate', 'fibercement')
 # Slagelse, that the register calls tiled has its flat roofs at two heights, and its eaves
 # were read at four metres.
 MIN_STOREY_M = 2.5
+# A taller block in one outline with a much lower one, too small a share of it for two
+# heights: at Nytorv, Slagelse, a front of four storeys at 15 m over a hall of shops at
+# 7 m, under 15 % of the outline. It stands this far over the middle of the roof,
+HIGH_RISE_M = 4.0
+# covers at least this much ground, and at most this share of the outline,
+HIGH_MIN_AREA_M2 = 60.0
+HIGH_MAX_SHARE = 0.5
+# is this wide at its narrowest, and has corners of the outline at its own height round
+# it: a ridge of a tall roof has none, its corners lie at the eaves.
+HIGH_MIN_SIDE_M = 4.0
+HIGH_MIN_CORNERS = 2
+HIGH_CORNER_REACH_M = 1.5
+# The high part's roof rises this much over its eaves or it is flat.
+HIGH_MIN_ROOF_M = 1.5
+HIGH_TAG = 'arnis:high_part'
 # A building's corners standing in two groups this far apart are two heights in one outline.
 SPLIT_GAP_M = 3.0
 # Each height takes at least this share of the roof, or it is a chimney, a dormer, a lift
@@ -129,6 +147,44 @@ def two_heights(corners, roof):
     return (upper, high) if upper.mean() >= 0.5 else (~upper, low)
 
 
+def high_part(shape, xs, ys, roof, corners):
+    """A taller block standing in a much lower building, or None: its ring (UTM), its eaves
+    and the top of its roof over the ground, and which of the roof cells are its. `xs`, `ys`
+    and `roof` are the cells the height model saw inside the outline, `corners` the outline's
+    corners as (x, y, height over the ground)."""
+    main = float(np.median(roof))
+    high = roof > main + HIGH_RISE_M
+    if high.sum() * GRID_M * GRID_M < HIGH_MIN_AREA_M2:
+        return None
+    half = GRID_M / 2
+    squares = shapely.box(xs[high] - half, ys[high] - half, xs[high] + half, ys[high] + half)
+    # One cell's gap closed, crumbs left.
+    cells = shapely.union_all(squares).buffer(GRID_M, join_style='mitre').buffer(-GRID_M, join_style='mitre')
+    pieces = [g for g in getattr(cells, 'geoms', [cells]) if g.area >= HIGH_MIN_AREA_M2]
+    if not pieces:
+        return None
+    # Out to the edge of the roof, which the cells keep INSET_M from.
+    part = max(pieces, key=lambda g: g.area).buffer(INSET_M + half, join_style='mitre').intersection(shape)
+    part = max(getattr(part, 'geoms', [part]), key=lambda g: g.area)
+    if part.geom_type != 'Polygon' or part.area > HIGH_MAX_SHARE * shape.area:
+        return None
+    box = part.minimum_rotated_rectangle
+    edges = list(zip(box.exterior.coords[:-1], box.exterior.coords[1:]))
+    if min(math.dist(a, b) for a, b in edges[:2]) < HIGH_MIN_SIDE_M:
+        return None
+    reach = part.buffer(HIGH_CORNER_REACH_M)
+    own = [z for x, y, z in corners
+           if z >= main + HIGH_RISE_M - 1.0 and shapely.contains_xy(reach, x, y)]
+    if len(own) < HIGH_MIN_CORNERS:
+        return None
+    mine = shapely.contains_xy(part, xs, ys)
+    ring = part.simplify(0.3).exterior.coords[:-1]
+    return {'ring': [[round(x, 2), round(y, 2)] for x, y in ring],
+            'eave': round(float(np.median(own)), 1),
+            'top': round(float(np.percentile(roof[mine & high], TOP_PERCENTILE)), 1),
+            'cells': mine}
+
+
 def measure(geodanmark_rows, heights, towers=()):
     """For each building, by its GeoDanmark id: its eaves and the top of its roof, in metres
     above the ground under it, and the middle of its roof. `towers` are the footprints of
@@ -163,13 +219,34 @@ def measure(geodanmark_rows, heights, towers=()):
         base = float(np.median(ground))
         eave = float(np.median(zs)) - base
         roof = roof[seen]
-        level = two_heights(zs - base, roof) if tall is None or not inner.intersects(tall) else None
+        alone = tall is None or not inner.intersects(tall)
+        level = two_heights(zs - base, roof) if alone else None
+        higher = None
         if level is not None:
             cells, eave = level
             roof = roof[cells]
+        elif alone:
+            # Arnis-DK: a taller block too small for two heights stands as a part of its own,
+            # and the rest is measured without it.
+            text = wkt.get('wkt') if isinstance(wkt, dict) else wkt
+            ring_z = [(x, y, z - base) for x, y, z in shapely.get_coordinates(shapely.from_wkt(text), include_z=True)
+                      if np.isfinite(z)]
+            higher = high_part(shape, gx[inside][seen], gy[inside][seen], roof, ring_z) if ring_z else None
+            if higher is not None:
+                rest = ~higher['cells']
+                low_corners = [z for x, y, z in ring_z
+                               if not shapely.contains_xy(shapely.Polygon(higher['ring']).buffer(HIGH_CORNER_REACH_M), x, y)]
+                if rest.sum() >= MIN_CELLS and low_corners:
+                    roof = roof[rest]
+                    eave = float(np.median(low_corners))
+                else:
+                    higher = None
         measured[identity(row['id_lokalId'])] = {'eave': round(eave, 1), **roof_of(roof)}
         if level is not None:
             measured[identity(row['id_lokalId'])]['two_heights'] = True
+        if higher is not None:
+            measured[identity(row['id_lokalId'])]['high_part'] = {
+                key: higher[key] for key in ('ring', 'eave', 'top')}
     return measured
 
 
@@ -214,6 +291,11 @@ def tags(measure_of, roof_material=None, levels=None):
     top, middle = measure_of['top'], measure_of['middle']
     if not MIN_EAVE_M <= eave <= MAX_EAVE_M or top < eave - MISSING_M:
         return {}
+    # A building with a high part is the low roofs round it: flat, at the height most of
+    # them stand at. At Nytorv the hall's roofs stand at several heights, which read as a
+    # slope, and the register's tile, the front's, laid it in tile.
+    if measure_of.get('high_part'):
+        return {TAG: f'{max(eave, middle):.1f}', 'roof:shape': 'flat'}
     rise = top - eave
     out = {TAG: f'{eave:.1f}'}
     if rise < FLAT_RISE_M or middle - eave < FLAT_MIDDLE_M:
@@ -223,9 +305,61 @@ def tags(measure_of, roof_material=None, levels=None):
     return out
 
 
+def high_part_tags(building, geodanmark_id, part):
+    """The tags of a building's high part, or None when its heights make none: what the
+    building is, which building it stands in, and how tall it and its roof stand. Its roof
+    is a mansard, as on the town blocks round a square; its covering is left to the
+    generator, as the register's is the whole building's."""
+    eave, top = part['eave'], part['top']
+    if not MIN_EAVE_M <= eave <= MAX_EAVE_M or top < eave - MISSING_M:
+        return None
+    out = {'building:part': building or 'yes', HIGH_TAG: geodanmark_id}
+    roof = top - eave
+    if HIGH_MIN_ROOF_M <= roof <= MAX_RISE_M:
+        out['roof:shape'] = 'mansard'
+        out['roof:height'] = f'{roof:.1f}'
+        out['height'] = f'{top:.1f}'
+    else:
+        out['roof:shape'] = 'flat'
+        out['height'] = f'{eave:.1f}'
+    return out
+
+
+def append_high_parts(supplement, parts):
+    """Adds each (tags, ring in UTM) as a building part way. Returns how many."""
+    if not parts:
+        return 0
+    from pyproj import Transformer
+    to_ll = Transformer.from_crs(25832, 4326, always_xy=True)
+    ids = {e['id'] for e in supplement['elements']}
+
+    def osm_id(key):
+        value = (1 << 60) | (int.from_bytes(hashlib.sha256(('high:' + key).encode()).digest()[:8], 'big')
+                             & ((1 << 60) - 1))
+        if value in ids:
+            raise ValueError('Synthetic ID collision')
+        ids.add(value)
+        return value
+
+    for part_tags, ring in parts:
+        key = part_tags[HIGH_TAG]
+        nodes = []
+        for index, (x, y) in enumerate(ring):
+            lon, lat = to_ll.transform(x, y)
+            node = osm_id(f'{key}/node/{index}')
+            nodes.append(node)
+            supplement['elements'].append({'type': 'node', 'id': node, 'lon': lon, 'lat': lat})
+        nodes.append(nodes[0])
+        supplement['elements'].append({'type': 'way', 'id': osm_id(key), 'nodes': nodes, 'tags': part_tags})
+    supplement['arnis_dk'].setdefault('counts', {})['high_parts'] = len(parts)
+    return len(parts)
+
+
 def apply(supplement, measured):
-    """Tags the supplement's buildings with what was measured of them. Returns how many."""
+    """Tags the supplement's buildings with what was measured of them, and adds the high
+    parts measured in them. Returns how many buildings were tagged."""
     tagged = two = 0
+    parts = []
     for element in supplement['elements']:
         own = element.get('tags') or {}
         measure_of = measured.get(own.get('arnis:geodanmark_id'))
@@ -238,10 +372,15 @@ def apply(supplement, measured):
         own.update(new)
         tagged += 1
         two += bool(measure_of.get('two_heights'))
+        high = measure_of.get('high_part')
+        part_tags = high and high_part_tags(own.get('building'), own['arnis:geodanmark_id'], high)
+        if part_tags:
+            parts.append((part_tags, high['ring']))
     if tagged:
         supplement['arnis_dk'].setdefault('counts', {})['measured_heights'] = tagged
     if two:
         supplement['arnis_dk']['counts']['two_heights'] = two
+    append_high_parts(supplement, parts)
     return tagged
 
 
