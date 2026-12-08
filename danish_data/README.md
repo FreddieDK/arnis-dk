@@ -353,6 +353,11 @@ Slagelse, Odense and Aarhus two to three metres too tall at the median.
     shed against a taller house.
   - In the test squares that changed 49 buildings in Slagelse, 82 in Aarhus and 34 in
     Odense.
+  - Not where the eaves so read cannot hold the storeys the register counts, all but the
+    top one at 2.5 m each (`holds_storeys`): then the corners stand. The register calls
+    the roof of a block of shops at Nytorv, Slagelse, tiled, and four storeys came out as
+    eaves at 4 m under a 14 m roof; two-storey flats had eaves at 1.8 m. This changed 3
+    buildings in Slagelse, 15 in Aarhus and 5 in Odense.
 - **Two heights in one outline:** a row of shops with a block of flats over part of it
   is surveyed as one building, with its corners at both heights. Measured as one it
   stood at the shops' eaves under a roof that rose to the top of the flats, ten metres
@@ -368,6 +373,26 @@ Slagelse, Odense and Aarhus two to three metres too tall at the median.
   - Cutting them in two along the step was tried. The parts are new outlines, and a part
     an OSM building or a neighbour overlapped by a hair was dropped: a third of the
     higher parts in Slagelse went missing, Rådhuspladsen's among them.
+- **A taller block too small for two heights** stands as a part of its own (`high_part`):
+  at Nytorv, Slagelse, a front of four storeys with its eaves at 14 m and a mansard to
+  20 m, over an eighth of an outline whose hall of shops stands at 7 m. Measured as one
+  the whole stood at the hall's height and the front lost two storeys.
+  - The block stands 4 m or more over the middle of the roof in the height model, on at
+    least 60 m², at least 4 m wide, on at most half the outline, and has two or more of the
+    outline's corners at its own height round it. A tall roof's ridge has none: its
+    corners lie at the eaves.
+  - It becomes a `building:part` with `arnis:high_part` (the building's GeoDanmark id): the
+    building's own type, its eaves from those corners, its top from the model, a mansard
+    where its roof rises 1.5 m or more, else flat. Its covering is left to the generator,
+    as the register's is the whole building's.
+  - The rest is measured without it and stands flat at the height most of it has. The
+    hall's roofs at several heights otherwise read as a slope, which the register's tile,
+    the front's, laid in tile.
+  - The generator joins it as it joins a church tower: the building's outline steps aside,
+    and the part takes the building's measured colours, wall material, year and block,
+    not its roof covering or storeys. One with no building under it is left out.
+  - In Slagelse: two, the front at Nytorv and the tall brick block of the old works on
+    Sdr. Stationsvej.
 - **Left alone:** outlines under 12 m², corners that were not surveyed at a roof (eaves
   under 1.8 m), a roof the model saw a metre or more below its own eaves (built after the
   scan), and any building that already maps a `height`, `roof:height` or `roof:shape`.
@@ -388,7 +413,11 @@ In the generator (`danish_buildings`):
     not hold them all: a shop's floor is the tall one in the street too, and its
     windows, door and sign are drawn for it.
 - **The roof** tops out where it was measured, and one measured to rise is never built
-  flat. Its shape stays the generator's choice.
+  flat. Its shape stays the generator's choice. It rises no more than it spans, about
+  63 degrees: a narrow house beside a taller one was measured to the neighbour's top.
+- **A flat roof under tile or thatch,** measured or mapped, takes the colour measured on
+  it, else the plain flat roof (`flat_under_a_pitched_covering`). The register's covering
+  belongs to a pitched roof the building may not have.
 - **A low house** (walls of five rows or fewer under a measured pitched roof) keeps the
   measured walls and gets a flat roof, as plain Arnis builds most houses (`low_house`). A
   house of one storey has a roof as tall as its walls; built a block a metre that read as
