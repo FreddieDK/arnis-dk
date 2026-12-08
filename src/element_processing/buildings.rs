@@ -10001,7 +10001,7 @@ fn build_wall_ring(
                 &[("east", x), ("west", x), ("north", z), ("south", z)],
             )
         });
-        let backdrop = (shop && door_top == i32::MIN && !flat && !is_passage)
+        let backdrop = (SHOP_BACKDROPS && shop && door_top == i32::MIN && !flat && !is_passage)
             .then(|| shop_backdrop_cell(config, wc, floor_cells, &ring_cells))
             .flatten();
         let mut backdrop_used = false;
@@ -10457,6 +10457,12 @@ fn glass_backing_cells(
 /// shops and halls look from a sunlit street, rather than daylight through
 /// the building's other side.
 const SHOP_BACKDROP: Block = GRAY_CONCRETE;
+
+/// Arnis-DK: whether shop windows get their backdrop. Off: it stands only behind the
+/// columns of display glass, so between the doors and piers of a shopfront it was a row of
+/// loose dark pillars, and seen through the glass beside them the empty shop: Matas on
+/// Nytorv, Slagelse, had its name plate hung before one. The window shows the room.
+const SHOP_BACKDROPS: bool = false;
 
 /// The cell a shopfront column's backdrop stands in: three blocks in, so a
 /// shallow room shows behind the glass set back into the first. None with
@@ -34255,8 +34261,9 @@ mod facade_integration_tests {
         }
     }
 
-    /// A shop window is tinted glass over a riser, with a dark room behind
-    /// it, not clear glass the street sees straight through.
+    /// A shop window is tinted glass over a riser, not clear glass the street
+    /// sees straight through. Arnis-DK: and no backdrop stands behind it
+    /// (`SHOP_BACKDROPS`).
     #[test]
     fn shop_windows_are_tinted_over_a_dark_room() {
         let world = dwelling_world(
@@ -34286,25 +34293,9 @@ mod facade_integration_tests {
             }
         }
         assert!(
-            display
-                .iter()
-                .any(|&(x, y)| world.get(&(x, y, 23)) == Some(&SHOP_BACKDROP)),
-            "a dark room stands behind the display glass"
+            (12..=43).all(|x| (1..=8).all(|y| world.get(&(x, y, 23)) != Some(&SHOP_BACKDROP))),
+            "no dark pillars behind the display glass"
         );
-        // From the floor up, with no gap: walked into, it hangs in the shop nowhere.
-        for x in 12..=43 {
-            let rows: Vec<i32> = (1..=8)
-                .filter(|&y| world.get(&(x, y, 23)) == Some(&SHOP_BACKDROP))
-                .collect();
-            if let (Some(&low), Some(&high)) = (rows.first(), rows.last()) {
-                assert_eq!(low, 1, "the backdrop at x {x} stands on the floor");
-                assert_eq!(
-                    rows.len() as i32,
-                    high - low + 1,
-                    "a gap in the backdrop at x {x}"
-                );
-            }
-        }
     }
 
     /// A sill, hood, string course or cornice: a slab or a stair.
