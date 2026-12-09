@@ -125,6 +125,53 @@ class EaveTests(unittest.TestCase):
         ridge = eaves.measure([barn], Heights(lambda xs, ys: 4.0 + 10.0 * (1 - np.abs(ys - 8) / 8)))['geo-1']
         self.assertNotIn('high_part', ridge)
 
+    def test_a_low_wing_of_a_tall_building_stands_as_a_part_of_its_own(self):
+        # A town hall 40 by 30 m at 15 m with a wing of 12 by 8 m at 5 m in its corner,
+        # under a tenth of it: Slagelse Rådhus. The wing stood 15 m tall.
+        corners = [(0, 0, 55.0), (12, 0, 55.0), (12, 8, 65.0), (40, 8, 65.0), (40, 30, 65.0),
+                   (0, 30, 65.0), (0, 8, 55.0)]
+        hall = row('POLYGON Z((' + ', '.join(f'{x} {y} {z}' for x, y, z in corners + corners[:1]) + '))')
+        # The model climbs the hall's wall along the wing's edge.
+        def model_of(xs, ys):
+            wing = (xs < 12) & (ys < 8)
+            step = wing & ((xs > 10.5) | (ys > 6.5))
+            return np.where(step, 10.0, np.where(wing, 5.2, 15.5))
+        model = Heights(model_of)
+        measured = eaves.measure([hall], model)['geo-1']
+        part = measured['high_part']
+        self.assertFalse(part['higher'])
+        self.assertEqual(part['eave'], 5.0)
+        xs, ys = zip(*part['ring'])
+        # The wing only, give or take a cell's width where its edge meets the outline.
+        self.assertLess(max(xs), 13.5)
+        self.assertLess(max(ys), 9.5)
+        # The hall keeps its own eaves and roof, and holds its five storeys.
+        self.assertEqual(eaves.tags(measured, 'roof_tiles', '5'), {eaves.TAG: '15.0', 'roof:shape': 'flat'})
+        tags = eaves.high_part_tags('office', 'geo-1', part)
+        self.assertEqual((tags['roof:shape'], tags['height']), ('flat', '5.0'), 'not the wall beside it')
+        # The lower half of a building of two heights is a part the same way.
+        corners = [(0, 0, 53.5), (20, 0, 53.5), (20, 6, 53.5), (20, 14, 63.0), (0, 14, 63.0), (0, 6, 53.5)]
+        shops = row('POLYGON Z((' + ', '.join(f'{x} {y} {z}' for x, y, z in corners + corners[:1]) + '))')
+        flats = eaves.measure([shops], Heights(lambda xs, ys: np.where(ys > 6, 13.0, 3.6)))['geo-1']
+        self.assertEqual((flats['high_part']['eave'], flats['high_part']['higher']), (3.5, False))
+
+    def test_eaves_that_cannot_hold_the_storeys_are_not_used(self):
+        # Ryesgade, Aarhus: a street front of three storeys read at its low back buildings.
+        low = {'eave': 2.8, 'top': 3.2, 'middle': 3.0, 'low': 2.9, 'upper': 3.1}
+        self.assertEqual(eaves.tags(low, 'roof_tiles', '3'), {})
+        # A house of one or two storeys read a little low stays as measured.
+        for levels in ('1', '2'):
+            self.assertEqual(eaves.tags(low, 'roof_tiles', levels), {eaves.TAG: '2.8', 'roof:shape': 'flat'})
+        # Under a flat roof every storey counts; under a pitched one the top may lie in the roof.
+        flat = {'eave': 6.0, 'top': 6.3, 'middle': 6.1, 'low': 6.0, 'upper': 6.2}
+        self.assertEqual(eaves.tags(flat, None, '3'), {})
+        self.assertEqual(eaves.tags(flat, None, '2'), {eaves.TAG: '6.0', 'roof:shape': 'flat'})
+        pitched = {'eave': 5.2, 'top': 10.0, 'middle': 8.0, 'low': 6.0, 'upper': 9.0}
+        self.assertIn(eaves.TAG, eaves.tags(pitched, 'tar_paper', '3'))
+        self.assertEqual(eaves.tags(pitched, 'tar_paper', '4'), {})
+        # Without a count, the measurement stands.
+        self.assertEqual(eaves.tags(low, 'roof_tiles'), {eaves.TAG: '2.8', 'roof:shape': 'flat'})
+
     def test_a_low_porch_or_a_high_chimney_is_no_second_height(self):
         # Corners at two heights, but the model shows the higher one over a sliver only.
         ring = [(0, 0, 53.5), (20, 0, 53.5), (20, 14, 63.0), (0, 14, 63.0), (0, 0, 53.5)]

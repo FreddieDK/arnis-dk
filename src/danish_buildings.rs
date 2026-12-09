@@ -279,6 +279,14 @@ const LENT_MATERIALS: [&str; 4] = [
     "building:levels",
 ];
 
+/// Whether an OSM building takes `key` from the register. Not the wall material where OSM
+/// maps the wall's colour: the register calls a plastered house brick, and the brick then
+/// turned the mapped colour into brick. Thorvaldsens Museum, Copenhagen, mapped ochre, stood
+/// in red brick.
+fn takes_from_register(osm: &HashMap<String, String>, key: &str) -> bool {
+    !osm.contains_key(key) && !(key == "building:material" && osm.contains_key("building:colour"))
+}
+
 /// The value most of an outline's ground has, counted by the share each register building
 /// covers: at least `COVERS_MOST` of the outline, and more than half of what the register
 /// has on it at all. Two register buildings on the same ground, one saying a thing and
@@ -1259,7 +1267,7 @@ fn merge(
                     "arnis:address",
                 ] {
                     if let Some(value) = element.tags().get(key) {
-                        if !tags.contains_key(key) {
+                        if takes_from_register(tags, key) {
                             tags.insert(key.into(), value.clone());
                             changed = true;
                         }
@@ -1319,7 +1327,7 @@ fn merge(
             continue;
         }
         for (shares, key) in materials.iter().zip(LENT_MATERIALS) {
-            if !tags.contains_key(key) {
+            if takes_from_register(tags, key) {
                 if let Some(value) = most_of(shares) {
                     tags.insert(key.into(), value);
                 }
@@ -1800,6 +1808,25 @@ mod tests {
         assert_eq!(elements[0].tags()["building:material"], "wood");
         assert_eq!(elements[0].tags()["building:levels"], "2");
         assert_eq!(elements.len(), 1);
+    }
+
+    /// Thorvaldsens Museum, Copenhagen: mapped ochre, brick in the register.
+    #[test]
+    fn a_mapped_wall_colour_takes_no_brick_from_the_register() {
+        let museum = tag(building(1, 0, 0, 10), "building:colour", "#cb976e");
+        let mut dk = building(2, 0, 0, 10);
+        if let ProcessedElement::Way(w) = &mut dk {
+            w.tags.insert("building:material".into(), "brick".into());
+            w.tags.insert("start_date".into(), "1848".into());
+        }
+        let mut elements = vec![museum];
+        merge(&mut elements, vec![dk.clone()], true);
+        assert!(!elements[0].tags().contains_key("building:material"));
+        assert_eq!(elements[0].tags()["start_date"], "1848");
+        // Half of it covered, as by a row of register houses: the same.
+        let mut elements = vec![tag(rect(1, 0, 0, 20, 10), "building:colour", "#cb976e")];
+        merge(&mut elements, vec![dk], true);
+        assert!(!elements[0].tags().contains_key("building:material"));
     }
 
     #[test]

@@ -370,29 +370,49 @@ Slagelse, Odense and Aarhus two to three metres too tall at the median.
     a ramp from one height to the other lies halfway between them all along (in
     Slagelse 28 per cent of their ground within 2 m of the model, against 38). A flat
     block at one height is what a building there could look like; the ramp is not.
-  - Cutting them in two along the step was tried. The parts are new outlines, and a part
-    an OSM building or a neighbour overlapped by a hair was dropped: a third of the
-    higher parts in Slagelse went missing, Rådhuspladsen's among them.
-- **A taller block too small for two heights** stands as a part of its own (`high_part`):
-  at Nytorv, Slagelse, a front of four storeys with its eaves at 14 m and a mansard to
-  20 m, over an eighth of an outline whose hall of shops stands at 7 m. Measured as one
-  the whole stood at the hall's height and the front lost two storeys.
-  - The block stands 4 m or more over the middle of the roof in the height model, on at
-    least 60 m², at least 4 m wide, on at most half the outline, and has two or more of the
-    outline's corners at its own height round it. A tall roof's ridge has none: its
-    corners lie at the eaves.
+  - The other height stands as a part of its own, as a high part below does, where it
+    makes one block of at least 60 m², at least 4 m wide, at its own corners' eaves. In
+    Ryesgade, Aarhus, the street fronts of three storeys stood at the height of the low
+    back buildings drawn in the same outlines, 2.8 and 6.2 m; their fronts now stand at
+    11.7 and 15.5 m. Cut in two along the step as new outlines, an earlier try, a part
+    an OSM building or a neighbour overlapped by a hair was dropped; joined as parts, the
+    building's own outline steps aside instead.
+- **A block too small for two heights,** far over or under the rest, stands as a part of
+  its own (`high_part`): at Nytorv, Slagelse, a front of four storeys with its eaves at
+  14 m and a mansard to 20 m, over an eighth of an outline whose hall of shops stands at
+  7 m. Measured as one the whole stood at the hall's height and the front lost two
+  storeys. Slagelse town hall, 15 m, has a wing of 5 m onto Rådhuspladsen, under a tenth
+  of its outline, and the wing stood 15 m tall.
+  - The block stands 4 m or more over or under the middle of the roof in the height
+    model, on at least 60 m², at least 4 m wide, on at most half the outline, and has two
+    or more of the outline's corners at its own height round it. A tall roof's ridge has
+    none: its corners lie at the eaves. Nor has a courtyard.
   - It becomes a `building:part` with `arnis:high_part` (the building's GeoDanmark id): the
     building's own type, its eaves from those corners, its top from the model, a mansard
-    where its roof rises 1.5 m or more, else flat. Its covering is left to the generator,
-    as the register's is the whole building's.
-  - The rest is measured without it and stands flat at the height most of it has. The
-    hall's roofs at several heights otherwise read as a slope, which the register's tile,
-    the front's, laid in tile.
+    (a low wing: a saddle roof) where its roof rises 1.5 m or more, else flat. A low
+    wing's top is read 1.6 m inside its edge, where the model no longer climbs the tall
+    wall beside it. Its covering is left to the generator, as the register's is the whole
+    building's.
+  - The rest is measured without it. Under a high block it stands flat at the height
+    most of it has: the hall's roofs at several heights otherwise read as a slope, which
+    the register's tile, the front's, laid in tile.
   - The generator joins it as it joins a church tower: the building's outline steps aside,
     and the part takes the building's measured colours, wall material, year and block,
-    not its roof covering or storeys. One with no building under it is left out.
-  - In Slagelse: two, the front at Nytorv and the tall brick block of the old works on
-    Sdr. Stationsvej.
+    not its roof covering or storeys. One with no building under it is left out. Where
+    the outline cannot step aside (it would fall in two), a low part stands hidden in the
+    building, as before.
+  - In the test squares, with the halves of buildings of two heights: 30 parts in
+    Slagelse (26 lower than their building), 86 in Aarhus (76), 91 in Copenhagen (80) and
+    27 in Ringsted (17). Slagelse's two before were the front at Nytorv and the tall
+    brick block of the old works on Sdr. Stationsvej. The outline stepped aside for 23 of
+    30 in Slagelse, 38 of 86 in Aarhus, 36 of 87 in Copenhagen and 18 of 26 in Ringsted.
+- **Eaves that cannot hold the storeys** the register counts were read off the wrong roof,
+  and the building stands at its storeys instead (`tags`): from three storeys, 2.4 m each
+  under a flat roof, and all but the top one at 2.5 m under a pitched one. Not a building
+  with a higher part, whose storeys are the part's. Three storeys in Aarhus came out as
+  eaves of 3 to 6 m, low boxes along a shopping street. In the test squares 6 buildings
+  in Slagelse, 28 in Aarhus, 30 in Copenhagen and 6 in Ringsted. A house of one or two
+  storeys read a little low is still a low house.
 - **Left alone:** outlines under 12 m², corners that were not surveyed at a roof (eaves
   under 1.8 m), a roof the model saw a metre or more below its own eaves (built after the
   scan), and any building that already maps a `height`, `roof:height` or `roof:shape`.
@@ -508,7 +528,11 @@ arnis --bbox 55.677,12.585,55.681,12.595 --danish-buildings buildings.json \
     the sun washed out: Teglværksgade in Aarhus, red brick, reads the same as white
     rendered houses in Slagelse. A brick-built house that reads so stays brick.
   - An OSM building knows what it is made of, when it was built and how many storeys it
-    has from the register buildings covering most of it, as it knows its height.
+    has from the register buildings covering most of it, as it knows its height. Not
+    what its walls are made of where OSM maps their colour: the register calls a
+    plastered house brick, and the brick turned the mapped colour into brick.
+    Thorvaldsens Museum in Copenhagen, mapped ochre, stood in red brick
+    (`takes_from_register`).
   - Houses built as one agree on their wall (`danish_buildings::agree_on_walls`). A
     block of flats is mapped and registered a stairwell at a time, and each was read on
     its own: one in the sun came out brick, the next grey, and the block stood striped.

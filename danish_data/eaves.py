@@ -83,6 +83,17 @@ HIGH_CORNER_REACH_M = 1.5
 # The high part's roof rises this much over its eaves or it is flat.
 HIGH_MIN_ROOF_M = 1.5
 HIGH_TAG = 'arnis:high_part'
+# A lower block stands as a part the same way: Slagelse's town hall, 15 m, has a wing of
+# 5 m onto Rådhuspladsen, under a tenth of its outline, and the wing stood 15 m tall.
+# The part is a high part either way, in its tag: it stands at its own height.
+# Eaves that cannot hold the storeys the register counts were read off the wrong roof: a
+# street front of three storeys measured at the low back buildings of its outline, in
+# Aarhus. Under a flat roof every storey takes this many metres at least. Only from this
+# many storeys: a house of one or two read a little low is still a low house.
+FLAT_STOREY_M = 2.4
+MIN_CHECKED_STOREYS = 3
+# A low part's roof is read this far inside its edge.
+LOW_EDGE_M = 1.6
 # A building's corners standing in two groups this far apart are two heights in one outline.
 SPLIT_GAP_M = 3.0
 # Each height takes at least this share of the roof, or it is a chimney, a dormer, a lift
@@ -144,27 +155,26 @@ def two_heights(corners, roof):
     # under a taller neighbour's corners only rises towards them.
     if float(np.median(roof[upper])) < high - 1.0:
         return None
-    return (upper, high) if upper.mean() >= 0.5 else (~upper, low)
+    return (upper, high, low) if upper.mean() >= 0.5 else (~upper, low, high)
 
 
-def high_part(shape, xs, ys, roof, corners):
-    """A taller block standing in a much lower building, or None: its ring (UTM), its eaves
-    and the top of its roof over the ground, and which of the roof cells are its. `xs`, `ys`
-    and `roof` are the cells the height model saw inside the outline, `corners` the outline's
-    corners as (x, y, height over the ground)."""
-    main = float(np.median(roof))
-    high = roof > main + HIGH_RISE_M
-    if high.sum() * GRID_M * GRID_M < HIGH_MIN_AREA_M2:
+def part_shape(shape, xs, ys, mask):
+    """The ground a set of roof cells (`mask`) covers, as one polygon out to the roof's edge,
+    or None where it is crumbs, too small or too narrow, or most of the outline."""
+    if mask.sum() * GRID_M * GRID_M < HIGH_MIN_AREA_M2:
         return None
     half = GRID_M / 2
-    squares = shapely.box(xs[high] - half, ys[high] - half, xs[high] + half, ys[high] + half)
+    squares = shapely.box(xs[mask] - half, ys[mask] - half, xs[mask] + half, ys[mask] + half)
     # One cell's gap closed, crumbs left.
     cells = shapely.union_all(squares).buffer(GRID_M, join_style='mitre').buffer(-GRID_M, join_style='mitre')
     pieces = [g for g in getattr(cells, 'geoms', [cells]) if g.area >= HIGH_MIN_AREA_M2]
     if not pieces:
         return None
-    # Out to the edge of the roof, which the cells keep INSET_M from.
-    part = max(pieces, key=lambda g: g.area).buffer(INSET_M + half, join_style='mitre').intersection(shape)
+    # Out to the edge of the roof, which the cells keep INSET_M from; where the roof steps
+    # up inside, the cells' own edge is the part's.
+    piece = max(pieces, key=lambda g: g.area)
+    edge = shape.difference(shape.buffer(-(INSET_M + half), join_style='mitre'))
+    part = piece.union(piece.buffer(INSET_M + half, join_style='mitre').intersection(edge)).intersection(shape)
     part = max(getattr(part, 'geoms', [part]), key=lambda g: g.area)
     if part.geom_type != 'Polygon' or part.area > HIGH_MAX_SHARE * shape.area:
         return None
@@ -172,17 +182,52 @@ def high_part(shape, xs, ys, roof, corners):
     edges = list(zip(box.exterior.coords[:-1], box.exterior.coords[1:]))
     if min(math.dist(a, b) for a, b in edges[:2]) < HIGH_MIN_SIDE_M:
         return None
-    reach = part.buffer(HIGH_CORNER_REACH_M)
-    own = [z for x, y, z in corners
-           if z >= main + HIGH_RISE_M - 1.0 and shapely.contains_xy(reach, x, y)]
-    if len(own) < HIGH_MIN_CORNERS:
-        return None
+    return part
+
+
+def part_record(part, xs, ys, roof, mask, eave, higher):
+    """A part as measure() keeps it: its ring (UTM), its eaves and the top of its roof over the
+    ground, whether it stands over the rest, and which roof cells are its."""
     mine = shapely.contains_xy(part, xs, ys)
+    over = roof[mine & mask] if (mine & mask).any() else roof[mine]
+    # A low part's top is read away from its edge: along the step the model climbs the
+    # tall wall beside it, and the town hall's wing of 5 m read a roof to 12.
+    if not higher:
+        core = shapely.contains_xy(part.buffer(-LOW_EDGE_M, join_style='mitre'), xs, ys) & mask
+        if core.sum() >= MIN_CELLS:
+            over = roof[core]
     ring = part.simplify(0.3).exterior.coords[:-1]
     return {'ring': [[round(x, 2), round(y, 2)] for x, y in ring],
-            'eave': round(float(np.median(own)), 1),
-            'top': round(float(np.percentile(roof[mine & high], TOP_PERCENTILE)), 1),
+            'eave': round(float(eave), 1),
+            'top': round(float(np.percentile(over, TOP_PERCENTILE)), 1),
+            'higher': bool(higher),
             'cells': mine}
+
+
+def high_part(shape, xs, ys, roof, corners):
+    """A block standing far over or under the rest of its building, too small a share for two
+    heights, or None: see `part_record`. `xs`, `ys` and `roof` are the cells the height model
+    saw inside the outline, `corners` the outline's corners as (x, y, height over the ground).
+    The block needs corners of the outline at its own height round it: a ridge of a tall roof
+    has none, its corners lie at the eaves, and nor has a courtyard."""
+    main = float(np.median(roof))
+    for higher in (True, False):
+        mask = roof > main + HIGH_RISE_M if higher else roof < main - HIGH_RISE_M
+        part = part_shape(shape, xs, ys, mask)
+        if part is None:
+            continue
+        reach = part.buffer(HIGH_CORNER_REACH_M)
+        if higher:
+            own = [z for x, y, z in corners if z >= main + HIGH_RISE_M - 1.0 and shapely.contains_xy(reach, x, y)]
+        else:
+            # A low block's corners stand at its own roof, not at the tall eaves beside it.
+            low_top = float(np.percentile(roof[mask], TOP_PERCENTILE))
+            own = [z for x, y, z in corners
+                   if MIN_EAVE_M <= z <= low_top + 1.0 and shapely.contains_xy(reach, x, y)]
+        if len(own) < HIGH_MIN_CORNERS:
+            continue
+        return part_record(part, xs, ys, roof, mask, float(np.median(own)), higher)
+    return None
 
 
 def measure(geodanmark_rows, heights, towers=()):
@@ -221,32 +266,40 @@ def measure(geodanmark_rows, heights, towers=()):
         roof = roof[seen]
         alone = tall is None or not inner.intersects(tall)
         level = two_heights(zs - base, roof) if alone else None
-        higher = None
+        xs, ys = gx[inside][seen], gy[inside][seen]
+        part = None
+        host_flat = False
         if level is not None:
-            cells, eave = level
+            # The height most of it has; the other, where it makes a block, a part of its own.
+            cells, eave, other = level
+            shape_of = part_shape(shape, xs, ys, ~cells)
+            if shape_of is not None:
+                part = part_record(shape_of, xs, ys, roof, ~cells, other, other > eave)
             roof = roof[cells]
         elif alone:
-            # Arnis-DK: a taller block too small for two heights stands as a part of its own,
-            # and the rest is measured without it.
+            # Arnis-DK: a block too small for two heights, far over or under the rest, stands
+            # as a part of its own, and the rest is measured without it.
             text = wkt.get('wkt') if isinstance(wkt, dict) else wkt
             ring_z = [(x, y, z - base) for x, y, z in shapely.get_coordinates(shapely.from_wkt(text), include_z=True)
                       if np.isfinite(z)]
-            higher = high_part(shape, gx[inside][seen], gy[inside][seen], roof, ring_z) if ring_z else None
-            if higher is not None:
-                rest = ~higher['cells']
-                low_corners = [z for x, y, z in ring_z
-                               if not shapely.contains_xy(shapely.Polygon(higher['ring']).buffer(HIGH_CORNER_REACH_M), x, y)]
-                if rest.sum() >= MIN_CELLS and low_corners:
+            part = high_part(shape, xs, ys, roof, ring_z) if ring_z else None
+            if part is not None:
+                rest = ~part['cells']
+                reach = shapely.Polygon(part['ring']).buffer(HIGH_CORNER_REACH_M)
+                rest_corners = [z for x, y, z in ring_z if not shapely.contains_xy(reach, x, y)]
+                if rest.sum() >= MIN_CELLS and rest_corners:
                     roof = roof[rest]
-                    eave = float(np.median(low_corners))
+                    eave = float(np.median(rest_corners))
+                    # Under a high block the rest is the low roofs round it.
+                    host_flat = part['higher']
                 else:
-                    higher = None
+                    part = None
         measured[identity(row['id_lokalId'])] = {'eave': round(eave, 1), **roof_of(roof)}
         if level is not None:
             measured[identity(row['id_lokalId'])]['two_heights'] = True
-        if higher is not None:
+        if part is not None:
             measured[identity(row['id_lokalId'])]['high_part'] = {
-                key: higher[key] for key in ('ring', 'eave', 'top')}
+                **{key: part[key] for key in ('ring', 'eave', 'top', 'higher')}, 'host_flat': host_flat}
     return measured
 
 
@@ -291,10 +344,11 @@ def tags(measure_of, roof_material=None, levels=None):
     top, middle = measure_of['top'], measure_of['middle']
     if not MIN_EAVE_M <= eave <= MAX_EAVE_M or top < eave - MISSING_M:
         return {}
+    part = measure_of.get('high_part') or {}
     # A building with a high part is the low roofs round it: flat, at the height most of
     # them stand at. At Nytorv the hall's roofs stand at several heights, which read as a
     # slope, and the register's tile, the front's, laid it in tile.
-    if measure_of.get('high_part'):
+    if part.get('host_flat', 'higher' not in part and bool(part)):
         return {TAG: f'{max(eave, middle):.1f}', 'roof:shape': 'flat'}
     rise = top - eave
     out = {TAG: f'{eave:.1f}'}
@@ -302,21 +356,32 @@ def tags(measure_of, roof_material=None, levels=None):
         out['roof:shape'] = 'flat'
     elif rise <= MAX_RISE_M:
         out['roof:height'] = f'{rise:.1f}'
+    # Eaves that cannot hold the storeys the register counts were read off the wrong roof,
+    # and the building stands at its storeys instead. Not one with a higher part: the
+    # register's storeys are the part's.
+    try:
+        count = float(levels)
+    except (TypeError, ValueError):
+        count = None
+    if count and count >= MIN_CHECKED_STOREYS and not part.get('higher'):
+        need = count * FLAT_STOREY_M if out.get('roof:shape') == 'flat' else (count - 1) * MIN_STOREY_M
+        if eave < need:
+            return {}
     return out
 
 
 def high_part_tags(building, geodanmark_id, part):
     """The tags of a building's high part, or None when its heights make none: what the
-    building is, which building it stands in, and how tall it and its roof stand. Its roof
-    is a mansard, as on the town blocks round a square; its covering is left to the
-    generator, as the register's is the whole building's."""
+    building is, which building it stands in, and how tall it and its roof stand. A high
+    part's roof is a mansard, as on the town blocks round a square, a low wing's a saddle
+    roof; its covering is left to the generator, as the register's is the whole building's."""
     eave, top = part['eave'], part['top']
     if not MIN_EAVE_M <= eave <= MAX_EAVE_M or top < eave - MISSING_M:
         return None
     out = {'building:part': building or 'yes', HIGH_TAG: geodanmark_id}
     roof = top - eave
     if HIGH_MIN_ROOF_M <= roof <= MAX_RISE_M:
-        out['roof:shape'] = 'mansard'
+        out['roof:shape'] = 'mansard' if part.get('higher', True) else 'gabled'
         out['roof:height'] = f'{roof:.1f}'
         out['height'] = f'{top:.1f}'
     else:
