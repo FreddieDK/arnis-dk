@@ -23664,7 +23664,16 @@ fn generate_hipped_roof_inner(
         let rise = if let Some(steep_h) = mansard_steep_h {
             // Mansard: piecewise profile with its own cap; the local wing
             // width still caps narrow wings so they don't overshoot.
-            let cap = wall_cap.max(steep_h + 2).min(config.building_height.max(3));
+            // Arnis-DK: a measured or mapped rise is the roof's: the steep band and the
+            // top stay under it. A front in Ryesgade, Aarhus, measured to rise 4 m, had a
+            // mansard of 7 blocks over walls of 8.
+            let (steep_h, cap) = match config.peak_cap {
+                Some(rise) => (steep_h.min(rise.max(1)), rise.max(1)),
+                None => (
+                    steep_h,
+                    wall_cap.max(steep_h + 2).min(config.building_height.max(3)),
+                ),
+            };
             let local = local_half.get(&(x, z)).copied().unwrap_or(1);
             let local_cap = ((local as f64) * 0.9).round().max(1.0) as i32 + steep_h;
             2 * mansard_boost(e, steep_h, cap.min(local_cap))
@@ -33427,6 +33436,37 @@ mod facade_integration_tests {
                 (11..=18).any(|y| (24..=28).any(|z| editor.check_for_block(30, y, z, Some(SLATE))));
             assert!(roofed, "{shape} roof should rise above the walls");
         }
+    }
+
+    /// Ryesgade, Aarhus: a front measured at 11.7 m with a roof rising 4 m had a mansard of
+    /// 7 blocks over walls of 8.
+    #[test]
+    fn a_mansard_rises_no_more_than_it_was_measured_to() {
+        let xz = XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap();
+        let road = bitmap_with_rect(&xz, 0, 12, 59, 14);
+        let footprints = CoordinateBitmap::new(&xz);
+        let tags = [
+            ("building", "apartments"),
+            ("height", "11.7"),
+            ("roof:shape", "mansard"),
+            ("roof:height", "4.0"),
+        ];
+        let way = rect_way(47, 20, 20, 36, 32, &tags);
+        let mut editor = test_editor(&xz);
+        run_building(&mut editor, &way, &road, &footprints);
+        let top = (21..36)
+            .flat_map(|x| (21..32).map(move |z| (x, z)))
+            .filter_map(|(x, z)| {
+                (1..40)
+                    .rev()
+                    .find(|&y| editor.get_block_absolute(x, y, z).is_some())
+            })
+            .max()
+            .unwrap();
+        assert!(
+            (10..=13).contains(&top),
+            "the roof tops out at {top}, about 12 blocks up"
+        );
     }
 
     /// Every block the residential window pass can leave on a wall: the

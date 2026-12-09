@@ -80,8 +80,11 @@ HIGH_MAX_SHARE = 0.5
 HIGH_MIN_SIDE_M = 4.0
 HIGH_MIN_CORNERS = 2
 HIGH_CORNER_REACH_M = 1.5
-# The high part's roof rises this much over its eaves or it is flat.
+# The high part's roof rises this much over its eaves or it is flat; from this much it holds
+# a storey and is a mansard, as on the front at Nytorv, else it is a saddle roof: Ryesgade's
+# fronts in Aarhus, under red tile, rise 4 m and stood under a grey mansard.
 HIGH_MIN_ROOF_M = 1.5
+MANSARD_MIN_ROOF_M = 5.0
 HIGH_TAG = 'arnis:high_part'
 # A lower block stands as a part the same way: Slagelse's town hall, 15 m, has a wing of
 # 5 m onto Rådhuspladsen, under a tenth of its outline, and the wing stood 15 m tall.
@@ -373,15 +376,16 @@ def tags(measure_of, roof_material=None, levels=None):
 def high_part_tags(building, geodanmark_id, part):
     """The tags of a building's high part, or None when its heights make none: what the
     building is, which building it stands in, and how tall it and its roof stand. A high
-    part's roof is a mansard, as on the town blocks round a square, a low wing's a saddle
-    roof; its covering is left to the generator, as the register's is the whole building's."""
+    part's roof that holds a storey is a mansard, as on the town blocks round a square, any
+    other a saddle roof; its covering is left to the generator, as the register's is the
+    whole building's."""
     eave, top = part['eave'], part['top']
     if not MIN_EAVE_M <= eave <= MAX_EAVE_M or top < eave - MISSING_M:
         return None
     out = {'building:part': building or 'yes', HIGH_TAG: geodanmark_id}
     roof = top - eave
     if HIGH_MIN_ROOF_M <= roof <= MAX_RISE_M:
-        out['roof:shape'] = 'mansard' if part.get('higher', True) else 'gabled'
+        out['roof:shape'] = 'mansard' if part.get('higher', True) and roof >= MANSARD_MIN_ROOF_M else 'gabled'
         out['roof:height'] = f'{roof:.1f}'
         out['height'] = f'{top:.1f}'
     else:

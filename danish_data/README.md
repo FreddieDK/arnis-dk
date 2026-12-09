@@ -388,8 +388,10 @@ Slagelse, Odense and Aarhus two to three metres too tall at the median.
     or more of the outline's corners at its own height round it. A tall roof's ridge has
     none: its corners lie at the eaves. Nor has a courtyard.
   - It becomes a `building:part` with `arnis:high_part` (the building's GeoDanmark id): the
-    building's own type, its eaves from those corners, its top from the model, a mansard
-    (a low wing: a saddle roof) where its roof rises 1.5 m or more, else flat. A low
+    building's own type, its eaves from those corners, its top from the model, a saddle
+    roof where its roof rises 1.5 m or more, else flat. A high part's roof rising 5 m or
+    more holds a storey and is a mansard, as on the front at Nytorv; Ryesgade's fronts in
+    Aarhus, under red tile and rising 4 m, stood under a grey mansard. A low
     wing's top is read 1.6 m inside its edge, where the model no longer climbs the tall
     wall beside it. Its covering is left to the generator, as the register's is the whole
     building's.
@@ -433,7 +435,8 @@ In the generator (`danish_buildings`):
     not hold them all: a shop's floor is the tall one in the street too, and its
     windows, door and sign are drawn for it.
 - **The roof** tops out where it was measured, and one measured to rise is never built
-  flat. Its shape stays the generator's choice. It rises no more than it spans, about
+  flat. A mansard too: its steep band and top stay under the measured or mapped rise,
+  where Arnis built a band of four blocks and a top of six whatever was measured. Its shape stays the generator's choice. It rises no more than it spans, about
   63 degrees: a narrow house beside a taller one was measured to the neighbour's top.
 - **A flat roof under tile or thatch,** measured or mapped, takes the colour measured on
   it, else the plain flat roof (`flat_under_a_pitched_covering`). The register's covering

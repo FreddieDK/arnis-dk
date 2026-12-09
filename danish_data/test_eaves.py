@@ -106,7 +106,7 @@ class EaveTests(unittest.TestCase):
         corners = [(0, 0, 64.0), (20, 0, 64.0), (40, 0, 64.0), (40, 5, 64.0), (40, 40, 57.0),
                    (0, 40, 57.0), (0, 5, 64.0)]
         hall = row('POLYGON Z((' + ', '.join(f'{x} {y} {z}' for x, y, z in corners + corners[:1]) + '))')
-        model = Heights(lambda xs, ys: np.where(ys < 5, 14.0 + 4.0 * (ys / 5), 7.0))
+        model = Heights(lambda xs, ys: np.where(ys < 5, 14.0 + 6.0 * (ys / 5), 7.0))
         measured = eaves.measure([hall], model)['geo-1']
         part = measured['high_part']
         self.assertEqual(part['eave'], 14.0)
@@ -120,6 +120,8 @@ class EaveTests(unittest.TestCase):
         self.assertEqual(tags['building:part'], 'retail')
         self.assertEqual(tags['roof:shape'], 'mansard')
         self.assertEqual(tags['height'], f"{part['top']:.1f}")
+        # A roof of 4 m holds no storey: a saddle roof.
+        self.assertEqual(eaves.high_part_tags('retail', 'geo-1', {**part, 'top': 18.0})['roof:shape'], 'gabled')
         # A tall saddle roof's ridge has no corners up there, and is no part.
         barn = row(outline(0, 0, 40, 16, 54.0))
         ridge = eaves.measure([barn], Heights(lambda xs, ys: 4.0 + 10.0 * (1 - np.abs(ys - 8) / 8)))['geo-1']
