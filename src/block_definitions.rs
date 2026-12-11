@@ -2210,11 +2210,15 @@ pub fn get_wall_block_for_material(material: &str, rng: &mut impl rand::Rng) -> 
             SMOOTH_SANDSTONE,
             MUSHROOM_STEM,
         ],
-        // timber_framing normalizes to "timberframing", which this arm was missing.
-        "wood" | "timber" | "timberframe" | "timberframing" | "timberplanks" | "halftimber"
-        | "halftimbered" | "loghouse" | "logs" | "bamboo" => {
+        "wood" | "timber" | "timberframe" | "timberplanks" | "loghouse" | "logs" | "bamboo" => {
             &[OAK_PLANKS, SPRUCE_PLANKS, DARK_OAK_PLANKS, OAK_LOG]
         }
+        // Arnis-DK: a half-timbered wall (timber_framing, the register's bindingsværk) shows
+        // its infill: lime-washed white on two houses in three, else yellow, ox red or brick.
+        // So the old-town models read the 45 half-timbered houses of Ribe, Ærøskøbing and
+        // Ebeltoft in the 2025 photos (30 white, 7 red, 5 yellow, 3 brick). In planks it stood
+        // as a wooden house.
+        "timberframing" | "halftimber" | "halftimbered" => &HALF_TIMBER_INFILL,
         "reed" => &[HAY_BALE],
         "metal" | "steel" | "iron" | "aluminium" | "aluminum" | "corrugatedsteel"
         | "corrugatediron" | "corrugatedmetal" | "tin" | "sheetmetal" | "metalsheet"
@@ -2259,6 +2263,32 @@ pub fn get_wall_block_for_material(material: &str, rng: &mut impl rand::Rng) -> 
     Some(options[rng.random_range(0..options.len())])
 }
 
+/// Arnis-DK: the infill of a half-timbered wall, by how often the old-town models find it.
+pub const HALF_TIMBER_INFILL: [Block; 20] = [
+    CALCITE,
+    CALCITE,
+    CALCITE,
+    CALCITE,
+    CALCITE,
+    CALCITE,
+    CALCITE,
+    CALCITE,
+    CALCITE,
+    CALCITE,
+    CALCITE,
+    CALCITE,
+    CALCITE,
+    RED_TERRACOTTA,
+    RED_TERRACOTTA,
+    RED_TERRACOTTA,
+    YELLOW_TERRACOTTA,
+    YELLOW_TERRACOTTA,
+    BRICK,
+    BRICK,
+];
+/// Arnis-DK: weathered reed thatch, light to mid grey (see `get_roof_block_for_material`).
+pub const THATCH: Block = ANDESITE;
+
 /// Maps an OSM roof:material to a roof block, or None if unrecognized.
 pub fn get_roof_block_for_material(material: &str, rng: &mut impl rand::Rng) -> Option<Block> {
     let normalized: String = material
@@ -2301,12 +2331,29 @@ pub fn get_roof_block_for_material(material: &str, rng: &mut impl rand::Rng) -> 
         "concrete" | "reinforcedconcrete" | "rcc" | "concerte" | "cement" | "concreteslab" => {
             &[LIGHT_GRAY_CONCRETE, GRAY_CONCRETE, SMOOTH_STONE]
         }
+        // Arnis-DK: concrete roof tiles (the register's betontagsten) are dark grey or black on
+        // two roofs in three and red-brown or orange-red on the rest, as their pitched family
+        // (`roof_material_family`); a low house laid flat keeps that colour.
+        "concretetile" | "concretetiles" | "cementtile" | "cementtiles" => &[
+            COBBLED_DEEPSLATE,
+            COBBLED_DEEPSLATE,
+            DEEPSLATE_TILES,
+            DEEPSLATE_TILES,
+            MANGROVE_PLANKS,
+            RED_TERRACOTTA,
+        ],
         "wood" | "timber" | "shingle" | "shingles" | "woodshingle" | "woodshingles" => {
             &[OAK_PLANKS, SPRUCE_PLANKS, DARK_OAK_PLANKS]
         }
-        "thatch" | "straw" | "reed" | "reeds" | "palmleaves" => &[HAY_BALE],
+        // Arnis-DK: reed and straw thatch weathers to a grey within a few years; the 2025
+        // oblique photos of Sønderho, Frilandsmuseet and Den Fynske Landsby show it light to
+        // mid grey, as the landmark models lay it. Hay is the gold of a roof thatched last
+        // summer, and it made every thatched house a yellow lid.
+        "thatch" | "straw" | "reed" | "reeds" => &[THATCH],
+        "palmleaves" => &[HAY_BALE],
+        // Arnis-DK: `built_up` is the register's felt on a flat roof.
         "asphalt" | "bitumen" | "tar" | "tarpaper" | "rolledasphalt" | "rolledroofing"
-        | "asphaltshingle" | "asphaltshingles" | "roofingfelt" => &[
+        | "asphaltshingle" | "asphaltshingles" | "roofingfelt" | "builtup" => &[
             COBBLED_DEEPSLATE,
             DEEPSLATE_TILES,
             POLISHED_BLACKSTONE_BRICKS,
@@ -2501,6 +2548,38 @@ mod material_tests {
                 tile.name()
             );
         }
+    }
+
+    /// Arnis-DK: a half-timbered wall is its infill, mostly white, never planks.
+    #[test]
+    fn half_timbered_walls_are_their_infill() {
+        let mut white = 0;
+        for seed in 0..200 {
+            let mut r = ChaCha8Rng::seed_from_u64(seed);
+            let b = get_wall_block_for_material("timber_framing", &mut r).unwrap();
+            assert!(HALF_TIMBER_INFILL.contains(&b), "{}", b.name());
+            white += usize::from(b == CALCITE);
+        }
+        assert!((100..170).contains(&white), "{white} of 200 white");
+        assert!(matches!(
+            get_wall_block_for_material("wood", &mut rng()),
+            Some(OAK_PLANKS | SPRUCE_PLANKS | DARK_OAK_PLANKS | OAK_LOG)
+        ));
+    }
+
+    /// Arnis-DK: thatch is the grey of weathered reed and has stairs to slope with; palm
+    /// leaves keep their hay.
+    #[test]
+    fn thatch_is_weathered_grey_and_palm_leaves_stay_hay() {
+        for material in ["thatch", "straw", "reed"] {
+            let block = get_roof_block_for_material(material, &mut rng()).unwrap();
+            assert_eq!(block, THATCH, "{material}");
+            assert_eq!(get_stair_block_for_material(block), ANDESITE_STAIRS);
+        }
+        assert_eq!(
+            get_roof_block_for_material("palm_leaves", &mut rng()),
+            Some(HAY_BALE)
+        );
     }
 
     #[test]

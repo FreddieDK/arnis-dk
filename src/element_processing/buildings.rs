@@ -1118,13 +1118,9 @@ const GARAGE_WALL_OPTIONS: [Block; 6] = [
 /// Wall blocks for sheds (wooden)
 const SHED_WALL_OPTIONS: [Block; 1] = [OAK_LOG];
 
-/// Wall blocks for greenhouses (glass variants)
-const GREENHOUSE_WALL_OPTIONS: [Block; 4] = [
-    GLASS,
-    CYAN_STAINED_GLASS,
-    WHITE_STAINED_GLASS,
-    LIGHT_GRAY_STAINED_GLASS,
-];
+/// Wall blocks for greenhouses (glass variants). Arnis-DK: clear and pale glass only; a garden
+/// greenhouse in cyan glass stood turquoise among the houses of Mols.
+const GREENHOUSE_WALL_OPTIONS: [Block; 3] = [GLASS, WHITE_STAINED_GLASS, LIGHT_GRAY_STAINED_GLASS];
 
 // ----------------------------------------------------------------------------
 // Regional wall palettes, weighted after the visible facades of the building
@@ -3128,7 +3124,8 @@ impl BuildingStyle {
         // closed in by others keeps the lid, as it does whatever a laser saw. A low house is
         // built flat, as plain Arnis builds it (`danish_buildings::low_house`).
         let (roof_type, generate_roof) = if !element.tags.contains_key("roof:shape")
-            && crate::danish_buildings::low_house(&element.tags)
+            && (crate::danish_buildings::low_house(&element.tags)
+                || crate::danish_buildings::flat_by_register(&element.tags))
         {
             (RoofType::Flat, false)
         } else if roof_type == RoofType::Flat
@@ -6070,6 +6067,11 @@ fn determine_wall_block_from_tags(
         // GlassySkyscraper walls must stay glass.
         return None;
     }
+    // Arnis-DK: a greenhouse is built of its own clear glass. The register calls its walls
+    // glass, and as a tower's tinted curtain wall a garden greenhouse stood in black glass.
+    if category == BuildingCategory::Greenhouse {
+        return None;
+    }
     // A castle takes its mapped stone, brick or render, else the colour it maps with no
     // material, in stone where a stone comes near it, else its castle stone. The material is
     // the one the code below builds with: the first of its keys.
@@ -6091,6 +6093,10 @@ fn determine_wall_block_from_tags(
                 facade_tone_for_colour(rgb, STONEWORK, rng)
                     .unwrap_or_else(|| wall_block_for_colour_tag(rgb, rng))
             });
+    }
+    // Arnis-DK: brick of a block built from 1990 on is mostly pale (`modern_brick`).
+    if let Some(block) = material.and_then(|m| modern_brick(m, &element.tags, rng)) {
+        return Some(block);
     }
     if let Some(material) = material.filter(|m| !painted_metal(m, &element.tags)) {
         // Brick, stone, render and concrete: the material is the texture and
@@ -6118,6 +6124,62 @@ fn determine_wall_block_from_tags(
         }
     }
     None
+}
+
+/// Arnis-DK: the first year whose brick blocks are built in `MODERN_BRICK`.
+const MODERN_BRICK_FROM: i32 = 1990;
+/// The fewest storeys of such a block: a house of one or two keeps the register's red.
+const MODERN_BRICK_LEVELS: f64 = 3.0;
+/// Brick of a block of flats or offices built from 1990 on, by how often each tone stands in
+/// the 2025 photos. Of 124 such blocks the survey of modern harbour districts found 60 per
+/// cent white or grey, 29 buff or brown and 11 red, where Arnis built 78 per cent red; the
+/// district models of Nordhavn, Havneholmen, Sluseholmen, Ørestad, Aarhus Ø and Odense Havn
+/// lay them in pale pinkish white, light grey, greyish brown and buff, and red where red.
+/// Weighted to the pale warm tones, as an uncertain wall should be.
+const MODERN_BRICK: [Block; 20] = [
+    WHITE_TERRACOTTA,
+    WHITE_TERRACOTTA,
+    WHITE_TERRACOTTA,
+    WHITE_TERRACOTTA,
+    WHITE_TERRACOTTA,
+    WHITE_TERRACOTTA,
+    POLISHED_DIORITE,
+    POLISHED_DIORITE,
+    POLISHED_DIORITE,
+    STONE_BRICKS,
+    STONE_BRICKS,
+    MUD_BRICKS,
+    MUD_BRICKS,
+    MUD_BRICKS,
+    SMOOTH_SANDSTONE,
+    SMOOTH_SANDSTONE,
+    TERRACOTTA,
+    TERRACOTTA,
+    BRICK,
+    BRICK,
+];
+
+/// Arnis-DK: the wall of a brick block of three storeys or more built from 1990 on, unless
+/// its colour is mapped: one of `MODERN_BRICK`, the same for the whole block.
+fn modern_brick(
+    material: &str,
+    tags: &HashMap<String, String>,
+    rng: &mut impl Rng,
+) -> Option<Block> {
+    let brick = matches!(
+        material.trim().to_ascii_lowercase().as_str(),
+        "brick" | "bricks"
+    );
+    let coloured = tags.contains_key("building:colour") || tags.contains_key("colour");
+    let year = tags
+        .get("start_date")
+        .and_then(|d| d.trim().get(..4))
+        .and_then(|y| y.parse::<i32>().ok())?;
+    let levels = tags
+        .get("building:levels")
+        .and_then(|l| l.trim().parse::<f64>().ok())?;
+    (brick && !coloured && year >= MODERN_BRICK_FROM && levels >= MODERN_BRICK_LEVELS)
+        .then(|| MODERN_BRICK[rng.random_range(0..MODERN_BRICK.len())])
 }
 
 /// Facade materials a tagged colour is matched within.
@@ -8849,12 +8911,17 @@ fn generate_roof_only_structure(
         } else {
             total.max(3)
         }
+    } else if let Some(rows) = crate::danish_buildings::measured_walls(&element.tags) {
+        // Arnis-DK: a register canopy or carport stands as tall as its edge was measured.
+        multiply_scale(rows, scale_factor).max(3)
     } else if let Some(levels) = element.tags.get("building:levels") {
         levels
             .parse::<i32>()
             .ok()
             .map(|l| multiply_scale(l * floor_cycle + GROUND_FLOOR_BONUS, scale_factor).max(3))
             .unwrap_or(5)
+    } else if element.tags.get("building").is_some_and(|b| b == "carport") {
+        3 // A carport's roof over a car, not a storey
     } else {
         5 // Default thickness for thin roof / canopy structures
     };
@@ -12061,8 +12128,12 @@ fn roof_material_family(material: &str) -> Option<&'static [Block]> {
     Some(match normalized.as_str() {
         "tile" | "tiles" | "rooftile" | "rooftiles" | "claytile" | "claytiles" | "ceramic"
         | "ceramictiles" | "terracotta" | "pantiles" => &TILE_FAMILIES,
-        // Concrete tile is mostly dark.
-        "concretetile" | "concretetiles" | "cementtile" | "cementtiles" => &[TILE_BROWN, SLATE],
+        // Concrete tile is dark grey or black on two roofs in three, red-brown or orange-red on
+        // the rest: houses the register roofs with betontagsten, in the 2025 photos of Mols,
+        // Rørvig and Ølstykke, read mostly dark and some red, none the light grey of a deck.
+        "concretetile" | "concretetiles" | "cementtile" | "cementtiles" => {
+            &[SLATE, SLATE, SLATE_DARK, SLATE_DARK, TILE_DARK, TILE_RED]
+        }
         "slate" | "slates" => &[SLATE, SLATE_DARK],
         // Old copper roofs are patina green.
         "copper" => &[COPPER_ROOF],
@@ -16883,7 +16954,9 @@ pub fn generate_buildings(
                 );
                 return None;
             }
-            "roof" => {
+            // Arnis-DK: a carport is a roof on posts, open at the sides; built as a garage it
+            // stood beside each house as a closed box with a door.
+            "roof" | "carport" => {
                 if marks_only {
                     return None;
                 }
@@ -30296,6 +30369,51 @@ mod style_tests {
         assert_ne!(roof("6.2", "2"), RoofType::Flat);
     }
 
+    // Arnis-DK: a block the register roofs with built-up felt (a flat roof) stays flat under a
+    // measured rise, where the same block under pitched felt takes a pitch.
+    #[test]
+    fn a_flat_roof_in_the_register_is_never_a_gable() {
+        use crate::element_processing::building_test_support::rect_way;
+        let ctx = RoofContext {
+            region: BuildingRegion::Europe,
+            scale: 1.0,
+            ..RoofContext::default()
+        };
+        let roof = |material: &str| {
+            let tags: &[(&str, &str)] = &[
+                ("building", "apartments"),
+                ("building:levels", "5"),
+                ("arnis:eave", "15.2"),
+                ("roof:height", "3.5"),
+                ("roof:material", material),
+            ];
+            let way = rect_way(78, 20, 20, 50, 34, tags);
+            let (h, tall) = calculate_building_height(&way, "apartments", 0, 1.0, None, 3, 99, 78);
+            let category =
+                BuildingCategory::from_element(&way, tall, h, 78, 1.0, BuildingRegion::Europe);
+            let preset = BuildingStylePreset::for_category(category);
+            let mut rng = element_rng(78);
+            BuildingStyle::resolve(
+                &preset,
+                &way,
+                "apartments",
+                category,
+                ArchEra::Unknown,
+                Climate::Temperate,
+                DetailTier::Standard,
+                h,
+                false,
+                99,
+                78,
+                ctx,
+                &mut rng,
+            )
+            .roof_type
+        };
+        assert_eq!(roof("built_up"), RoofType::Flat);
+        assert_ne!(roof("tar_paper"), RoofType::Flat);
+    }
+
     // Untagged flat roofs run the roof pass that lays their membrane, parapet
     // and plant; before, only presets and mapped roof shapes did.
     #[test]
@@ -31282,6 +31400,39 @@ mod style_tests {
         )
         .is_some());
         assert!(flat(&[("roof:material", "roof_tiles")], None).is_some());
+        // Arnis-DK: the register's concrete roof tiles are dark grey or red-brown tile, pitched
+        // or on a low house laid flat, never a light grey concrete deck; some of them red.
+        let mut shades = std::collections::HashSet::new();
+        for seed in 0..40 {
+            let pitched = tagged_roof_block(
+                &tags(&[("roof:material", "concrete_tiles")]),
+                true,
+                None,
+                None,
+                None,
+                &mut element_rng(seed),
+            )
+            .unwrap();
+            assert!(
+                matches!(pitched, SLATE | SLATE_DARK | TILE_DARK | TILE_RED),
+                "{}",
+                pitched.name()
+            );
+            shades.insert(pitched);
+            let lid = flat(&[("roof:material", "concrete_tiles")], None).unwrap();
+            assert!(
+                matches!(
+                    lid,
+                    COBBLED_DEEPSLATE | DEEPSLATE_TILES | MANGROVE_PLANKS | RED_TERRACOTTA
+                ),
+                "{}",
+                lid.name()
+            );
+        }
+        assert!(
+            shades.contains(&TILE_RED) && shades.contains(&SLATE),
+            "{shades:?}"
+        );
     }
 
     #[test]
@@ -31303,6 +31454,74 @@ mod style_tests {
             let b = wall_block_for_colour_tag(tag, &mut element_rng(1));
             assert!(want.contains(&b), "{tag:?}: {}", b.name());
         }
+    }
+
+    // Arnis-DK: a brick block of three storeys or more built from 1990 on is mostly pale,
+    // where an older one, a house of two storeys and a mapped colour keep their own wall.
+    #[test]
+    fn a_modern_brick_block_is_mostly_pale() {
+        use crate::element_processing::building_test_support::rect_way;
+        let wall = |tags: &[(&str, &str)], seed| {
+            let way = rect_way(3, 0, 0, 12, 12, tags);
+            determine_wall_block_from_tags(
+                &way,
+                BuildingCategory::Residential,
+                &mut element_rng(seed),
+            )
+        };
+        let block = [
+            ("building", "apartments"),
+            ("building:material", "brick"),
+            ("building:levels", "5"),
+            ("start_date", "2015"),
+        ];
+        let mut red = 0;
+        for seed in 0..200 {
+            let b = wall(&block, seed).unwrap();
+            assert!(MODERN_BRICK.contains(&b), "{}", b.name());
+            red += usize::from(b == BRICK);
+        }
+        assert!(red < 40, "{red} of 200 red");
+        for older in [
+            [("start_date", "1975"), ("building:levels", "5")],
+            [("start_date", "2015"), ("building:levels", "2")],
+        ] {
+            let tags = [
+                ("building", "apartments"),
+                ("building:material", "brick"),
+                older[0],
+                older[1],
+            ];
+            assert!((0..20).all(|seed| matches!(wall(&tags, seed), Some(BRICK | POLISHED_GRANITE))));
+        }
+        let mut coloured: HashMap<String, String> = block
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert!(modern_brick("brick", &coloured, &mut element_rng(1)).is_some());
+        coloured.insert("building:colour".into(), "#8b3a2b".into());
+        assert!(modern_brick("brick", &coloured, &mut element_rng(1)).is_none());
+    }
+
+    #[test]
+    fn a_greenhouse_keeps_its_clear_glass_whatever_its_walls_are_called() {
+        use crate::element_processing::building_test_support::rect_way;
+        let glass = [("building", "greenhouse"), ("building:material", "glass")];
+        for seed in 0..12 {
+            let way = rect_way(3, 0, 0, 6, 4, &glass);
+            assert_eq!(
+                determine_wall_block_from_tags(
+                    &way,
+                    BuildingCategory::Greenhouse,
+                    &mut element_rng(seed)
+                ),
+                None
+            );
+        }
+        // An office of glass keeps its tinted curtain wall.
+        let way = rect_way(3, 0, 0, 6, 4, &[("building", "office"), ("building:material", "glass")]);
+        assert!(determine_wall_block_from_tags(&way, BuildingCategory::Office, &mut element_rng(1))
+            .is_some_and(is_glass_wall));
     }
 
     #[test]
@@ -33071,6 +33290,35 @@ mod facade_integration_tests {
         assert_eq!(porch, plain);
         let part = roof_top(&[("building:part", "roof"), ("layer", "1")]).expect("a roof");
         assert!(part > plain, "part {part} should stack above {plain}");
+    }
+
+    // Arnis-DK: a carport is a roof on posts, open under its edge, where a garage is a closed
+    // box; a register carport or canopy stands as tall as its edge was measured.
+    #[test]
+    fn a_carport_is_a_roof_on_posts_at_its_measured_edge() {
+        let xz = XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap();
+        let road = CoordinateBitmap::new(&xz);
+        let footprints = CoordinateBitmap::new(&xz);
+        let build = |tags: &[(&str, &str)]| {
+            let way = rect_way(79, 10, 10, 16, 14, tags);
+            let mut editor = test_editor(&xz);
+            run_building(&mut editor, &way, &road, &footprints);
+            let top = editor.highest_block_between(13, 12, 0, 200).expect("a roof");
+            // The middle of the long south wall, a row under the roof.
+            let side = editor.get_block_absolute(13, top - 1, 10);
+            (top, side.is_some_and(|b| b != AIR))
+        };
+        let (garage_top, garage_side) = build(&[("building", "garage")]);
+        assert!(garage_side, "a garage has walls");
+        let (low, low_side) = build(&[("building", "carport"), ("arnis:eave", "2.4")]);
+        assert!(!low_side, "a carport is open at its sides");
+        let (high, _) = build(&[("building", "carport"), ("arnis:eave", "4.1")]);
+        assert_eq!(high - low, 1, "4.1 m stands a row over 2.4 m (three rows at the least)");
+        let (canopy, _) = build(&[("building", "roof"), ("arnis:eave", "2.4")]);
+        assert_eq!(canopy, low);
+        let (unmeasured, _) = build(&[("building", "carport")]);
+        assert_eq!(unmeasured, low, "a carport is three rows without a measurement");
+        assert!(garage_top >= low);
     }
 
     #[test]

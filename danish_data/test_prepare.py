@@ -73,6 +73,18 @@ class PrepareTests(unittest.TestCase):
         self.assertNotIn("building:material", tags)
         self.assertNotIn("roof:material", tags)
 
+    def test_concrete_roof_tiles_are_tiles(self):
+        tags = bbr_tags({**self.bbr, "byg033Tagdækningsmateriale": "4"})
+        self.assertEqual(tags["roof:material"], "concrete_tiles")
+    def test_a_flat_felt_roof_is_told_from_a_pitched_one(self):
+        roof = lambda code: bbr_tags({**self.bbr, "byg033Tagdækningsmateriale": code})["roof:material"]
+        self.assertEqual((roof("1"), roof("2")), ("built_up", "tar_paper"))
+    def test_glasshouses_and_free_standing_roofs_are_named(self):
+        uses = {code: bbr_tags({**self.bbr, "byg021BygningensAnvendelse": code}).get("building")
+                for code in ("215", "940", "950", "920", "930", "960")}
+        self.assertEqual(uses, {"215": "greenhouse", "940": "greenhouse", "950": "roof",
+                                "920": "carport", "930": "shed", "960": None})
+
     def test_wrong_envelope_fails(self):
         path = self.root / "wrong.json"
         path.write_text('{"items": []}', encoding="utf-8")

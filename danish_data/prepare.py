@@ -19,14 +19,18 @@ from shapely.ops import transform
 
 WALLS = {"1": "brick", "2": "concrete", "4": "timber_framing", "5": "wood",
          "6": "concrete", "8": "metal", "12": "glass"}
-# Only unambiguous material mappings; unknown codes stay unset.
-ROOFS = {"1": "tar_paper", "2": "tar_paper", "3": "fibercement", "10": "fibercement", "11": "plastic", "4": "concrete", "5": "roof_tiles", "6": "metal",
+# Only unambiguous material mappings; unknown codes stay unset. 1 is built-up felt on a flat
+# roof ("Built-up (fladt tag)"), 2 felt on a pitch. 4 is betontagsten, concrete roof tiles,
+# laid on a pitch in dark grey or red-brown: not a concrete deck.
+ROOFS = {"1": "built_up", "2": "tar_paper", "3": "fibercement", "10": "fibercement", "11": "plastic", "4": "concrete_tiles", "5": "roof_tiles", "6": "metal",
          "7": "thatch", "12": "glass",
          "20": "green_roof"}
+# 215 is a market garden's glasshouse and 940 a garden greenhouse, both built of glass; 950 a
+# free-standing roof on posts (a shelter over bicycles, firewood or a terrace).
 USES = {"110": "farm", "120": "detached", "130": "terrace", "131": "terrace",
         "132": "terrace", "140": "apartments", "150": "dormitory", "160": "residential",
-        "320": "office", "321": "office", "322": "retail", "510": "house", "910": "garage",
-        "920": "carport", "930": "shed"}
+        "215": "greenhouse", "320": "office", "321": "office", "322": "retail", "510": "house",
+        "910": "garage", "920": "carport", "930": "shed", "940": "greenhouse", "950": "roof"}
 
 
 def identity(value):

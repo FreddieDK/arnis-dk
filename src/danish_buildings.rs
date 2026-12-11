@@ -221,8 +221,15 @@ pub fn block_of(tags: &HashMap<String, String>) -> Option<u64> {
 pub const CALM_MAX_FOOTPRINT_M2: f64 = 200.0;
 
 /// Roof coverings the register only records on a pitched roof: clay and concrete tiles,
-/// fibre cement and thatch. Felt is left out, as it covers flat roofs too.
-const PITCHED_ROOF_MATERIALS: [&str; 4] = ["roof_tiles", "concrete", "fibercement", "thatch"];
+/// fibre cement and thatch. Felt is left out, as it covers flat roofs too. Supplements from
+/// before December 2026 call the concrete tiles `concrete`.
+const PITCHED_ROOF_MATERIALS: [&str; 5] = [
+    "roof_tiles",
+    "concrete_tiles",
+    "concrete",
+    "fibercement",
+    "thatch",
+];
 
 /// Whether a roof is said to be flat and to be covered with something only ever laid on a
 /// pitch: clay tile or thatch. The register records the covering of the main roof, which
@@ -233,6 +240,15 @@ pub fn flat_under_a_pitched_covering(tags: &HashMap<String, String>) -> bool {
         && tags
             .get("roof:material")
             .is_some_and(|m| matches!(m.as_str(), "roof_tiles" | "thatch"))
+}
+
+/// Whether the register says a building's roof is flat: built-up felt, code 1, which BBR
+/// names "Built-up (fladt tag)". A measured rise over such a roof is a higher block, a lift
+/// housing or a parapet, not a pitch; built as a gable it stood as a saddle roof over a
+/// stepped block of flats (the modern harbour districts, where the district models lay every
+/// block flat).
+pub fn flat_by_register(tags: &HashMap<String, String>) -> bool {
+    tags.get("roof:material").is_some_and(|m| m == "built_up")
 }
 
 /// Whether a building comes from the Danish register (BBR or GeoDanmark).
@@ -469,8 +485,19 @@ pub const LOW_HOUSE_WALLS: i32 = 5;
 /// as tall as its walls; built a block a metre that read as a roof with a house under it,
 /// and in a stepped pitch it looked heavier than the plain box beside it. Where OSM maps a
 /// roof shape the shape stays, at Arnis' own pitch, at most 0.6 of the walls.
+///
+/// A thatched house is not one: its tall roof is what it is known by, and the register
+/// says it has one (no flat roof is thatched). It keeps the roof measured over it.
 pub fn low_house(tags: &HashMap<String, String>) -> bool {
-    measured_rise(tags).is_some() && measured_walls(tags).is_some_and(|w| w <= LOW_HOUSE_WALLS)
+    measured_rise(tags).is_some()
+        && measured_walls(tags).is_some_and(|w| w <= LOW_HOUSE_WALLS)
+        && !thatched(tags)
+}
+
+/// Whether the register or the map roofs a building with thatch.
+pub fn thatched(tags: &HashMap<String, String>) -> bool {
+    tags.get("roof:material")
+        .is_some_and(|m| matches!(m.as_str(), "thatch" | "straw" | "reed"))
 }
 
 /// The rows a measured roof rises above the row its eaves lie in, so that its top stands
@@ -1997,6 +2024,19 @@ mod tests {
             (EAVE_TAG, "3.0"),
             ("roof:shape", "flat")
         ])));
+        // A thatched house of one storey keeps its measured roof: Sønderho, eaves at 2.4 m
+        // and thatch rising 4.5 m over them, is three rows of wall and a roof to 7 blocks.
+        let thatched_house = tags(&[
+            (EAVE_TAG, "2.4"),
+            ("roof:height", "4.5"),
+            ("roof:material", "thatch"),
+            ("building:levels", "1"),
+        ]);
+        assert!(!low_house(&thatched_house));
+        assert_eq!(
+            (measured_walls(&thatched_house), measured_roof_rows(&thatched_house)),
+            (Some(3), Some(3))
+        );
         // A flat roof's deck lies on the walls: a garage stays three rows, a block of
         // three storeys measured at 10.2 m is nine rows and its deck.
         let flat = |eave: &str, levels: &str| {
