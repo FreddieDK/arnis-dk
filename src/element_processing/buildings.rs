@@ -17053,15 +17053,13 @@ pub fn generate_buildings(
     if storeys >= TALL_STOREYS {
         mark_tall(editor, &cached_floor_area);
     }
-    if marks_only {
-        return None;
-    }
 
     // A building going up is a frame of slabs and columns, not a finished shell.
-    if BuildingCondition::from_tags(&element.tags) == BuildingCondition::Construction
+    let under_construction = BuildingCondition::from_tags(&element.tags)
+        == BuildingCondition::Construction
         && min_level_offset == 0
-        && cached_footprint_size > THIN_RING_MAX_CELLS
-    {
+        && cached_footprint_size > THIN_RING_MAX_CELLS;
+    if under_construction && !marks_only {
         let storey = multiply_scale(floor_cycle, scale_factor);
         crate::element_processing::building_construction::generate(
             editor,
@@ -17117,6 +17115,20 @@ pub fn generate_buildings(
     // Marked once it is known to stay a building, not a town wall or gate.
     let garden_grounds =
         min_level_offset == 0 && has_garden_grounds(category, &element.tags, storeys, home);
+    // Arnis-DK: a house a landmark replaces keeps its garden. The model's own houses mark no
+    // ground, and without this the yards round a town model (Skagen, Ebeltoft, Ærøskøbing)
+    // were paved as built-up land. A building going up, a mobile home and a town wall or
+    // gate mark none when drawn, so they mark none here either.
+    if marks_only {
+        if garden_grounds
+            && !under_construction
+            && !mobile_home
+            && fortifications::kind(&element.tags).is_none()
+        {
+            mark_garden_grounds(editor, &element.tags, &cached_floor_area);
+        }
+        return None;
+    }
 
     if mobile_home
         && super::mobile_homes::generate(
@@ -17410,13 +17422,7 @@ pub fn generate_buildings(
         return None;
     }
     if garden_grounds {
-        let house = mapped_as_house(&element.tags);
-        for &(x, z) in &cached_floor_area {
-            editor.mark_ground(crate::world_editor::GroundMark::Dwelling, x, z);
-            if house {
-                editor.mark_ground(crate::world_editor::GroundMark::House, x, z);
-            }
-        }
+        mark_garden_grounds(editor, &element.tags, &cached_floor_area);
     }
     // A gate kept as a building still lets the road through.
     let gate_passages = cached_floor_area
@@ -20768,6 +20774,22 @@ fn has_garden_grounds(
     home: Home<impl FnOnce() -> bool>,
 ) -> bool {
     storeys < TALL_STOREYS && home.footprint_m2 <= 800.0 && is_home(category, tags, home)
+}
+
+/// Marks a home's footprint, so the open ground round it reads as its garden; one mapped
+/// as a house also marks it as a house, whose garden reaches into school grounds.
+fn mark_garden_grounds(
+    editor: &mut WorldEditor,
+    tags: &HashMap<String, String>,
+    cells: &[(i32, i32)],
+) {
+    let house = mapped_as_house(tags);
+    for &(x, z) in cells {
+        editor.mark_ground(crate::world_editor::GroundMark::Dwelling, x, z);
+        if house {
+            editor.mark_ground(crate::world_editor::GroundMark::House, x, z);
+        }
+    }
 }
 
 fn multiply_scale(value: i32, scale_factor: f64) -> i32 {
@@ -32183,6 +32205,38 @@ mod facade_integration_tests {
             .flat_map(|x| (0..40).map(move |z| (x, z)))
             .find(|&(x, z)| editor.highest_block_between(x, z, 1, 400).is_some());
         assert_eq!(built, None);
+    }
+
+    // Arnis-DK: a house a landmark replaces still marks its footprint as a home, so the yards
+    // round a town model stay gardens; a shop does not.
+    #[test]
+    fn a_replaced_house_keeps_its_garden() {
+        use crate::world_editor::GroundMark;
+        let xz = XZBBox::rect_from_xz_lengths(120.0, 40.0).unwrap();
+        let mut editor = test_editor(&xz);
+        let empty = CoordinateBitmap::new_empty();
+        editor.set_ground_marks_only(true);
+        for way in [
+            rect_way(1, 10, 10, 20, 18, &[("building", "house")]),
+            rect_way(2, 40, 10, 50, 18, &[("building", "detached"), ("building:levels", "2")]),
+            rect_way(4, 100, 10, 110, 18, &[("building", "retail")]),
+        ] {
+            run_building(&mut editor, &way, &empty, &empty);
+        }
+        editor.set_ground_marks_only(false);
+        let marked = |mark: GroundMark, x: i32| {
+            editor
+                .ground_marks(mark)
+                .is_some_and(|m| m.contains(x, 14))
+        };
+        assert!(marked(GroundMark::Dwelling, 15), "house");
+        assert!(marked(GroundMark::House, 15), "mapped as a house");
+        assert!(marked(GroundMark::Dwelling, 45), "detached house");
+        assert!(!marked(GroundMark::Dwelling, 105), "shops");
+        let built = (0..120)
+            .flat_map(|x| (0..40).map(move |z| (x, z)))
+            .find(|&(x, z)| editor.highest_block_between(x, z, 1, 400).is_some());
+        assert_eq!(built, None, "nothing is drawn");
     }
 
     /// The highest block of a house over cells x 10..=24, z 10..=20 with these
