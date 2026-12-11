@@ -1613,6 +1613,13 @@ fn determine_rail_direction(
     }
 }
 
+/// Arnis-DK: a roller coaster's track bed, steel painted grey. Not iron blocks, which a
+/// survival server's players could mine and sell (the saved world only swapped them for
+/// white concrete).
+const COASTER_TRACK: Block = LIGHT_GRAY_CONCRETE;
+/// Its posts, the light grey posts of the landmark models' coasters (Dæmonen).
+const COASTER_POST: Block = DIORITE_WALL;
+
 pub fn generate_roller_coaster(editor: &mut WorldEditor, element: &ProcessedWay) {
     if let Some(roller_coaster) = element.tags.get("roller_coaster") {
         if roller_coaster == "track" {
@@ -1646,7 +1653,7 @@ pub fn generate_roller_coaster(editor: &mut WorldEditor, element: &ProcessedWay)
                     let (bx, _, bz) = smoothed_points[j];
 
                     // Place track foundation at elevation height
-                    editor.set_block(IRON_BLOCK, bx, elevation_height, bz, None, None);
+                    editor.set_block(COASTER_TRACK, bx, elevation_height, bz, None, None);
 
                     let prev = if j > 0 {
                         Some(smoothed_points[j - 1])
@@ -1672,7 +1679,7 @@ pub fn generate_roller_coaster(editor: &mut WorldEditor, element: &ProcessedWay)
                     if bx % pillar_interval == 0 && bz % pillar_interval == 0 {
                         // Create a pillar from ground level up to the track
                         for y in 1..elevation_height {
-                            editor.set_block(IRON_BLOCK, bx, y, bz, None, None);
+                            editor.set_block(COASTER_POST, bx, y, bz, None, None);
                         }
                     }
                 }
@@ -2338,6 +2345,52 @@ mod tests {
     fn test_editor(xzbbox: &XZBBox) -> WorldEditor<'_> {
         let llbbox = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
         WorldEditor::new(PathBuf::from("/dev/null/unused"), xzbbox, llbbox)
+    }
+
+    /// Arnis-DK: a coaster is built of blocks a survival server keeps as they are, none the
+    /// saved world swaps for a look-alike (Tivoli's Mælkevejen came out as white concrete
+    /// over iron blocks).
+    #[test]
+    fn a_roller_coaster_is_grey_track_on_posts_with_nothing_worth_mining() {
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 40, 40).unwrap();
+        let mut editor = test_editor(&xzbbox);
+        let node = |id: u64, x: i32| ProcessedNode {
+            id,
+            tags: HashMap::new(),
+            x,
+            z: 12,
+        };
+        let track = ProcessedWay {
+            id: 1,
+            nodes: vec![node(1, 2), node(2, 32)],
+            tags: HashMap::from([("roller_coaster".to_string(), "track".to_string())]),
+        };
+        generate_roller_coaster(&mut editor, &track);
+
+        let mut placed = HashSet::new();
+        for x in 2..=32 {
+            let ground = editor.get_ground_level(x, 12);
+            let track_y = editor.get_absolute_y(x, 4, 12);
+            assert_eq!(
+                editor.get_block_absolute(x, track_y, 12),
+                Some(COASTER_TRACK)
+            );
+            for y in ground..=track_y + 1 {
+                if let Some(block) = editor.get_block_absolute(x, y, 12) {
+                    placed.insert(block);
+                }
+            }
+        }
+        // Posts every six blocks (z = 12 is on the grid).
+        let post_y = editor.get_absolute_y(6, 2, 12);
+        assert_eq!(editor.get_block_absolute(6, post_y, 12), Some(COASTER_POST));
+        for block in placed {
+            assert_eq!(
+                survival_safe(block),
+                block,
+                "{block:?} is swapped when saved"
+            );
+        }
     }
 
     // The same carve as before deduplication: every listed point, in order, then its lights.
