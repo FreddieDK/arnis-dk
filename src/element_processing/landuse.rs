@@ -492,6 +492,7 @@ fn landuse_area(
         let floor_area = without_holes(&floor_area, holes);
         crate::structures::crane::maybe_place_crane(
             editor,
+            &element.tags,
             floor_area.as_slice(),
             building_footprints,
         );

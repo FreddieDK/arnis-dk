@@ -22,6 +22,100 @@ const CRANE_WATER_REACH: i32 = 40;
 const CRANE_TYPES_SKIPPED: [&str; 4] =
     ["travel_lift", "bridge_crane", "overhead_crane", "jib_crane"];
 
+/// Arnis-DK: keys that make a `landuse=construction` area something else under works, not a
+/// building plot: a zoo enclosure or a park being redone, a road or track being laid.
+const WORKS_ON_KEYS: [&str; 9] = [
+    "zoo",
+    "attraction",
+    "animal",
+    "natural",
+    "highway",
+    "railway",
+    "waterway",
+    "aeroway",
+    "golf",
+];
+
+/// Open grounds among `leisure=*` (and `construction=*`): laid out, not built up.
+const OPEN_GROUNDS: [&str; 15] = [
+    "park",
+    "garden",
+    "playground",
+    "pitch",
+    "dog_park",
+    "nature_reserve",
+    "recreation_ground",
+    "village_green",
+    "common",
+    "golf_course",
+    "miniature_golf",
+    "track",
+    "schoolyard",
+    "picnic_site",
+    "fitness_station",
+];
+
+/// `construction=*` values on a `landuse=construction` area that are no building: roads,
+/// tracks, water and grounds, built with machines on the ground.
+const NOT_BUILDINGS: [&str; 39] = [
+    "highway",
+    "road",
+    "motorway",
+    "motorway_link",
+    "trunk",
+    "trunk_link",
+    "primary",
+    "primary_link",
+    "secondary",
+    "secondary_link",
+    "tertiary",
+    "tertiary_link",
+    "unclassified",
+    "service",
+    "living_street",
+    "pedestrian",
+    "footway",
+    "cycleway",
+    "path",
+    "busway",
+    "railway",
+    "rail",
+    "light_rail",
+    "tram",
+    "subway",
+    "narrow_gauge",
+    "parking",
+    "landscape",
+    "landscaping",
+    "grass",
+    "meadow",
+    "cemetery",
+    "zoo",
+    "enclosure",
+    "water",
+    "canal",
+    "basin",
+    "reservoir",
+    "pond",
+];
+
+/// Arnis-DK: whether a `landuse=construction` area puts up buildings, the only works a tower
+/// crane stands over. OpenStreetMap marks works on other things with the same tag: Copenhagen
+/// Zoo's wolf enclosure is `zoo=enclosure` and `landuse=construction`, and got a crane whose
+/// jib hung 60 m over the wolves and the brown bears. An area that is also something else
+/// (`WORKS_ON_KEYS`, an open `leisure` ground) or whose `construction=*` names no building
+/// keeps its excavators and site props but gets no crane.
+pub fn raises_buildings(tags: &HashMap<String, String>) -> bool {
+    let open = |key: &str| {
+        tags.get(key).is_some_and(|v| {
+            OPEN_GROUNDS.contains(&v.as_str()) || NOT_BUILDINGS.contains(&v.as_str())
+        })
+    };
+    !WORKS_ON_KEYS.iter().any(|k| tags.contains_key(*k))
+        && !open("leisure")
+        && !open("construction")
+}
+
 /// Parse the embedded crane once; `None` if the asset fails to load.
 fn crane() -> Option<&'static StructureSchematic> {
     static CELL: OnceLock<Option<StructureSchematic>> = OnceLock::new();
@@ -35,13 +129,15 @@ fn crane() -> Option<&'static StructureSchematic> {
     .as_ref()
 }
 
-/// Place one crane at the centroid of a large-enough site; mast on-site, jib overhangs (clipped at edge).
+/// Place one crane at the centroid of a large-enough site that puts up buildings
+/// (`raises_buildings`); mast on-site, jib overhangs (clipped at edge).
 pub fn maybe_place_crane(
     editor: &mut WorldEditor,
+    tags: &HashMap<String, String>,
     cells: &[(i32, i32)],
     building_footprints: &CoordinateBitmap,
 ) {
-    if !editor.place_prop(super::Prop::Crane) {
+    if !editor.place_prop(super::Prop::Crane) || !raises_buildings(tags) {
         return;
     }
     if cells.len() < CRANE_MIN_CELLS {
@@ -226,6 +322,67 @@ mod tests {
         );
         assert_eq!(mapped_crane_on(&[(100, 100), (45, 20)], &site), None);
         assert_eq!(mapped_crane_on(&[], &site), None);
+    }
+
+    #[test]
+    fn only_a_site_putting_up_buildings_gets_a_crane() {
+        use crate::element_processing::building_test_support::tag_map;
+        let site = |extra: &[(&str, &str)]| {
+            let mut tags = vec![("landuse", "construction")];
+            tags.extend_from_slice(extra);
+            raises_buildings(&tag_map(&tags))
+        };
+        assert!(site(&[]));
+        assert!(site(&[("construction", "residential")]));
+        assert!(site(&[
+            ("construction", "commercial"),
+            ("name", "Hængslet")
+        ]));
+        assert!(site(&[("construction", "yes")]));
+        assert!(site(&[("leisure", "stadium")]));
+        // Copenhagen Zoo's wolf enclosure (way 172691893).
+        assert!(!site(&[
+            ("zoo", "enclosure"),
+            ("animal", "wolf"),
+            ("barrier", "fence"),
+            ("name", "Ulve"),
+        ]));
+        // A road (Nordhavnsvej, way 1207882090), a canal being dug, a park redone.
+        assert!(!site(&[("construction", "road"), ("opening_date", "2027")]));
+        assert!(!site(&[("construction", "canal"), ("natural", "water")]));
+        assert!(!site(&[("leisure", "park")]));
+        assert!(!site(&[("construction", "playground")]));
+    }
+
+    /// The crane's jib stands 60 blocks up: a site that is not raising buildings is left
+    /// without one however big it is.
+    #[test]
+    fn a_zoo_enclosure_under_works_gets_no_crane() {
+        use crate::coordinate_system::cartesian::XZBBox;
+        use crate::element_processing::building_test_support::{tag_map, test_editor};
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 400, 400).unwrap();
+        let footprints = CoordinateBitmap::new(&xzbbox);
+        let crane_on = |at: i32, tags: &[(&str, &str)]| {
+            let mut editor = test_editor(&xzbbox);
+            let cells: Vec<(i32, i32)> = (at..at + 50)
+                .flat_map(|x| (at..at + 50).map(move |z| (x, z)))
+                .collect();
+            maybe_place_crane(&mut editor, &tag_map(tags), &cells, &footprints);
+            // The mast, 30 blocks up.
+            cells
+                .iter()
+                .any(|&(x, z)| editor.block_exists_absolute(x, editor.get_absolute_y(x, 30, z), z))
+        };
+        // A site whose random roll grants a crane, then the same site as an enclosure.
+        let at = (100..140)
+            .find(|&at| crane_on(at, &[("landuse", "construction")]))
+            .expect("some site gets a crane");
+        let enclosure = [
+            ("landuse", "construction"),
+            ("zoo", "enclosure"),
+            ("animal", "wolf"),
+        ];
+        assert!(!crane_on(at, &enclosure));
     }
 
     #[test]
