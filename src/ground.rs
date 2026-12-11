@@ -617,6 +617,7 @@ impl Ground {
                 extended_ceiling: false,
                 raised_for: None,
                 halo: None,
+                decks: Default::default(),
             }),
             land_cover: None,
             canopy: None,
@@ -1260,7 +1261,26 @@ impl Ground {
             elements,
             xzbbox,
             scale,
+            &mut data.decks,
         );
+    }
+
+    /// Arnis-DK: the Y of a bridge deck the elevation data measured over water at `coord`,
+    /// before the terrain under it was sunk (`ElevationData::decks`).
+    pub fn measured_deck(&self, coord: XZPoint) -> Option<i32> {
+        let data = self.elevation_data.as_ref()?;
+        if !self.elevation_enabled
+            || data.decks.is_empty()
+            || data.beyond(coord.x, coord.z).is_some()
+        {
+            return None;
+        }
+        let (x_ratio, z_ratio) = self.get_data_coordinates(coord, data);
+        let x = (x_ratio * (data.width - 1) as f64).round() as usize;
+        let z = (z_ratio * (data.height - 1) as f64).round() as usize;
+        data.decks
+            .get(&(z * data.width + x))
+            .map(|&h| f64::from(h).round() as i32)
     }
 
     /// Local block bbox (min_x, min_z, max_x, max_z) covering all LC_WATER cells,
@@ -2384,6 +2404,7 @@ mod tests {
                 extended_ceiling: false,
                 raised_for: None,
                 halo: None,
+                decks: Default::default(),
             }),
             land_cover: None,
             canopy: None,
@@ -2544,6 +2565,7 @@ mod tests {
             extended_ceiling: false,
             raised_for: None,
             halo: None,
+            decks: Default::default(),
         };
         // 46 deg snow line is 3000 m; at 0.1 block/m from min 0 m, ground 64 => Y 364.
         assert_eq!(snow_threshold_for(&ed(0.0, 0.1), 46.0, 64), 364);
@@ -2928,6 +2950,7 @@ pub(crate) mod test_support {
                 extended_ceiling: false,
                 raised_for: None,
                 halo: None,
+                decks: Default::default(),
             }),
             land_cover: Some(land_cover),
             canopy: None,

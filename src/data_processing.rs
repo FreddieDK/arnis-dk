@@ -362,6 +362,7 @@ fn process_element(
     still_surfaces: &water_areas::StillWaterSurfaces,
     interior_uses: &InteriorUseIndex,
     barrier_clearance: &barriers::RoadClearance,
+    coastlines: &[ProcessedWay],
 ) {
     let signage = editor.signage_enabled();
     match element {
@@ -570,6 +571,7 @@ fn process_element(
                     building_footprints,
                     bridge_surface,
                     road_mask,
+                    coastlines,
                 );
             } else if way.tags.contains_key("barrier") {
                 barriers::generate_barriers(
@@ -848,6 +850,7 @@ fn process_element(
                     building_footprints,
                     bridge_surface,
                     road_mask,
+                    coastlines,
                 );
             }
             Some(RelationArea::Golf) => {
@@ -1493,6 +1496,8 @@ pub fn generate_world_with_options(
     let big_water_field = Arc::new(big_water_field);
     // Resolved once here: a body spanning many tiles must not be measured per tile.
     let still_surfaces = water_areas::prescan_still_surfaces(&elements, &ground, &xzbbox);
+    // Arnis-DK: the coastline, which tells a marina's basins from its land.
+    let coastlines = leisure::coastlines(&elements);
 
     println!("{} Processing data...", "[4/7]".bold());
     emit_gui_progress_update(19.5, "Processing data...");
@@ -2635,6 +2640,7 @@ pub fn generate_world_with_options(
                     &still_surfaces,
                     &interior_uses,
                     &barrier_clearance,
+                    &coastlines,
                 );
             }
 
@@ -3112,6 +3118,7 @@ pub fn generate_world_with_options(
                 &still_surfaces,
                 &interior_uses,
                 &barrier_clearance,
+                &coastlines,
             );
 
             // Release flood fill cache entries for memory optimization.

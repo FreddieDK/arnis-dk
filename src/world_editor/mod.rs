@@ -2514,6 +2514,15 @@ impl<'a> WorldEditor<'a> {
         terrain - i32::from(self.on_sunk_street(x, z))
     }
 
+    /// Arnis-DK: the Y of a bridge deck the elevation data measured over water here, which
+    /// the terrain no longer carries (`Ground::measured_deck`).
+    pub fn measured_deck(&self, x: i32, z: i32) -> Option<i32> {
+        self.ground.as_ref()?.measured_deck(XZPoint::new(
+            x - self.ground_origin_x,
+            z - self.ground_origin_z,
+        ))
+    }
+
     /// True if no orthogonal neighbour sits lower, so a surface water source here stays boxed in and can't flow downhill.
     pub fn water_source_is_enclosed(&self, x: i32, z: i32) -> bool {
         let base = self.get_ground_level(x, z);

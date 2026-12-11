@@ -2649,7 +2649,9 @@ fn generate_highways_internal(
             let bridge_cable_span = bridge_member.and_then(|m| m.cable_span.as_deref());
             let hangs_at = |x: i32, z: i32| match bridge_cable_span {
                 Some(span) => span.suspends(x, z),
-                None => bridge_cables_carry_deck,
+                None => bridge_member
+                    .and_then(|m| m.held_by_stays(x, z))
+                    .unwrap_or(bridge_cables_carry_deck),
             };
             let bridge_paint = bridge_cable_span.map(|s| s.paint);
 
@@ -3548,6 +3550,7 @@ fn generate_highways_internal(
                         bridge_start_is_boundary,
                         bridge_end_is_boundary,
                         bridge_pylons,
+                        bridge_member.and_then(|m| m.cable_tops.as_deref()),
                         bridge_cable_span,
                     );
                 }

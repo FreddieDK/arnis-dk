@@ -1,7 +1,7 @@
 use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
 use crate::element_processing::bridge_towers::CableSpan;
-use crate::element_processing::bridges::BridgeSurfaceMap;
+use crate::element_processing::bridges::{BridgeSurfaceMap, StayTower};
 use crate::element_processing::connected_blocks::{cross_cells, four_connected_line, stair_steps};
 use crate::osm_parser::{ProcessedElement, ProcessedWay};
 use crate::world_editor::WorldEditor;
@@ -135,14 +135,22 @@ impl BridgeOutlineIndex {
         }
         let (cx, cz) = centroid_xz(way);
         for entry in &self.entries {
-            if cx < entry.bbox_min_x
-                || cx > entry.bbox_max_x
-                || cz < entry.bbox_min_z
-                || cz > entry.bbox_max_z
-            {
-                continue;
-            }
-            if !point_in_polygon(cx, cz, &entry.nodes) {
+            let centroid_inside = cx >= entry.bbox_min_x
+                && cx <= entry.bbox_max_x
+                && cz >= entry.bbox_min_z
+                && cz <= entry.bbox_max_z
+                && point_in_polygon(cx, cz, &entry.nodes);
+            // Arnis-DK: a long, curved way's centroid falls outside the narrow outline it runs
+            // the length of, as on Dronning Margrethe II's Bro; half its nodes inside will do.
+            let nodes_inside = || {
+                way.nodes
+                    .iter()
+                    .filter(|n| point_in_polygon(n.x, n.z, &entry.nodes))
+                    .count()
+                    * 2
+                    >= way.nodes.len()
+            };
+            if !centroid_inside && !nodes_inside() {
                 continue;
             }
             let style =
@@ -557,6 +565,7 @@ pub fn decorate_bridge_above_deck(
     start_is_boundary: bool,
     end_is_boundary: bool,
     pylon_points: Option<&[(i32, i32)]>,
+    pylon_tops: Option<&[StayTower]>,
     cable_span: Option<&CableSpan>,
 ) {
     if path.len() < 4 {
@@ -584,6 +593,7 @@ pub fn decorate_bridge_above_deck(
         start_is_boundary,
         end_is_boundary,
         pylon_points,
+        pylon_tops,
     );
 }
 
@@ -613,6 +623,7 @@ pub fn decorate_rail_bridge_above_deck(
         start_is_boundary,
         end_is_boundary,
         None,
+        None,
     );
 }
 
@@ -626,6 +637,7 @@ fn decorate_with_sides(
     start_is_boundary: bool,
     end_is_boundary: bool,
     pylon_points: Option<&[(i32, i32)]>,
+    pylon_tops: Option<&[StayTower]>,
 ) {
     let pylons = || -> Vec<usize> {
         let mut pylons = match pylon_points {
@@ -654,9 +666,14 @@ fn decorate_with_sides(
             end_is_boundary,
         ),
         BridgeStyle::Suspension => decorate_suspension(editor, path, block_range, sides, &pylons()),
-        BridgeStyle::CableStayed => {
-            decorate_cable_stayed(editor, path, block_range, sides, &pylons())
-        }
+        BridgeStyle::CableStayed => match pylon_points.zip(pylon_tops) {
+            Some((points, tops)) => {
+                let towers: Vec<((i32, i32), StayTower)> =
+                    points.iter().copied().zip(tops.iter().copied()).collect();
+                decorate_mapped_stays(editor, path, block_range, sides, &towers)
+            }
+            None => decorate_cable_stayed(editor, path, block_range, sides, &pylons()),
+        },
         BridgeStyle::Covered => decorate_covered(
             editor,
             path,
@@ -896,6 +913,85 @@ fn decorate_cable_stayed(
             let (left_a, right_a) = side_offsets(cx_a, cz_a, perp_a, block_range);
             for (top, foot) in tops.iter().zip(sides.pick(left_a, right_a)) {
                 draw_cable(editor, top.0, top_y, top.1, foot.0, cy_a + 1, foot.1);
+            }
+        }
+    }
+}
+
+/// Arnis-DK: stays hung from towers mapped in OSM, which stand as buildings of their own.
+/// Each tower's stays leave it just under its top and land on the deck every
+/// `CABLE_STAYED_ANCHOR_INTERVAL` blocks from it, measured in a straight line, as far as
+/// its reach; deck nearer another tower is that one's. The way need not pass the tower, so
+/// the deck past the end of the way it stands by hangs from it too. A central tower's stays
+/// land in one plane down the middle, on the line along the deck through the tower; the
+/// others' on the deck's open edges.
+fn decorate_mapped_stays(
+    editor: &mut WorldEditor,
+    path: &[BridgePathSample],
+    block_range: i32,
+    sides: OpenSides,
+    towers: &[((i32, i32), StayTower)],
+) {
+    let total = path.len();
+    if total < 3 || towers.is_empty() {
+        return;
+    }
+    let dist = |i: usize, (px, pz): (i32, i32)| {
+        let (x, _, z, _) = path[i];
+        f64::from(x - px).hypot(f64::from(z - pz))
+    };
+    // The tower each sample hangs from, if any, and how far it is from it.
+    let owner: Vec<Option<(usize, f64)>> = (0..total)
+        .map(|i| {
+            towers
+                .iter()
+                .enumerate()
+                .map(|(k, &(p, _))| (k, dist(i, p)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .filter(|&(k, d)| d <= f64::from(towers[k].1.reach))
+        })
+        .collect();
+    let interval = CABLE_STAYED_ANCHOR_INTERVAL as f64;
+    for (k, &((px, pz), tower)) in towers.iter().enumerate() {
+        let near = (0..total)
+            .min_by(|&a, &b| dist(a, (px, pz)).total_cmp(&dist(b, (px, pz))))
+            .unwrap_or(0);
+        let (nx, _, nz, nperp) = path[near];
+        // How far across the deck from this way the tower stands.
+        let across =
+            f64::from(px - nx) * f64::from(nperp.0) + f64::from(pz - nz) * f64::from(nperp.1);
+        let top_y = tower.top - crate::element_processing::bridge_towers::SADDLE_BELOW_TOP;
+        let (left_t, right_t) = side_offsets(nx, nz, nperp, block_range);
+        let tops: Vec<(i32, i32)> = sides.pick(left_t, right_t).collect();
+        // How far sample `j` misses the stay `m` intervals from the tower, if it is this
+        // tower's.
+        let miss = |j: usize, m: f64| {
+            owner[j]
+                .filter(|&(o, _)| o == k)
+                .map(|(_, d)| (d - m * interval).abs())
+        };
+        for i in 1..total - 1 {
+            let Some((o, d)) = owner[i] else { continue };
+            let m = (d / interval).round();
+            if o != k || m < 1.0 || d < CABLE_STAYED_MIN_GAP as f64 {
+                continue;
+            }
+            // A stay at the sample nearest each whole number of intervals.
+            let here = (d - m * interval).abs();
+            if miss(i - 1, m).is_some_and(|e| e <= here) || miss(i + 1, m).is_some_and(|e| e < here)
+            {
+                continue;
+            }
+            let (cx, cy, cz, perp) = path[i];
+            if tower.central {
+                let foot_x = cx + (f64::from(perp.0) * across).round() as i32;
+                let foot_z = cz + (f64::from(perp.1) * across).round() as i32;
+                draw_cable(editor, px, top_y, pz, foot_x, cy + 1, foot_z);
+                continue;
+            }
+            let (left, right) = side_offsets(cx, cz, perp, block_range);
+            for (top, foot) in tops.iter().zip(sides.pick(left, right)) {
+                draw_cable(editor, top.0, top_y, top.1, foot.0, cy + 1, foot.1);
             }
         }
     }

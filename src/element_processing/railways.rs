@@ -1267,15 +1267,23 @@ fn generate_rail_bridge(
     let path: Vec<BridgePathSample> = (0..total)
         .map(|i| (points[i].0, ys[i], points[i].1, perps[i]))
         .collect();
-    decorate_rail_bridge_above_deck(
-        editor,
-        style,
-        &path,
-        RAIL_DECK_HALF_WIDTH - 1,
-        open,
-        deck.start_is_boundary,
-        deck.end_is_boundary,
-    );
+    // Arnis-DK: a track beside a road deck hung from towers mapped in OSM leaves the stays to
+    // that deck, as on Dronning Margrethe II's Bro, and stands on piers where they do not reach.
+    let stayed = matches!(style, BridgeStyle::Suspension | BridgeStyle::CableStayed)
+        && points
+            .iter()
+            .any(|&(x, z)| bridge_structures.held_by_stays(x, z));
+    if !stayed {
+        decorate_rail_bridge_above_deck(
+            editor,
+            style,
+            &path,
+            RAIL_DECK_HALF_WIDTH - 1,
+            open,
+            deck.start_is_boundary,
+            deck.end_is_boundary,
+        );
+    }
 
     // Curbs and railings on the open sides, stepped so the railing stays joined.
     let (curb, railing) = rail_deck_edge(style);
@@ -1366,14 +1374,19 @@ fn generate_rail_bridge(
 
     // Piers on a world grid, so the piers of parallel tracks line up.
     let cables_carry_deck =
-        support.cables_carry_deck(total, deck.start_is_boundary, deck.end_is_boundary);
+        !stayed && support.cables_carry_deck(total, deck.start_is_boundary, deck.end_is_boundary);
     let interval = if cables_carry_deck {
         0
+    } else if stayed {
+        BridgeStyle::Beam.pier_interval(RAIL_DECK_HALF_WIDTH) as i32
     } else {
         support.pier_interval(RAIL_DECK_HALF_WIDTH) as i32
     };
     for i in (0..total).filter(|_| interval > 0) {
         let (bx, bz) = points[i];
+        if stayed && bridge_structures.held_by_stays(bx, bz) {
+            continue;
+        }
         let y = ys[i];
         let perp = perps[i];
         let along_x = perp.1.abs() >= perp.0.abs();

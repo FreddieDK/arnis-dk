@@ -10,11 +10,12 @@ use crate::floodfill_cache::{
     edge_in_hole, in_hole, is_oversized_ring, without_holes, BuildingFootprintBitmap,
     CoordinateBitmap, FloodFillCache, Holes, InnerRings,
 };
-use crate::osm_parser::{ProcessedMemberRole, ProcessedRelation, ProcessedWay};
+use crate::osm_parser::{ProcessedElement, ProcessedMemberRole, ProcessedRelation, ProcessedWay};
 use crate::world_editor::WorldEditor;
 use rand::Rng;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+#[allow(clippy::too_many_arguments)]
 pub fn generate_leisure(
     editor: &mut WorldEditor,
     element: &ProcessedWay,
@@ -23,6 +24,7 @@ pub fn generate_leisure(
     building_footprints: &BuildingFootprintBitmap,
     bridge_surface: &BridgeSurfaceMap,
     road_mask: &CoordinateBitmap,
+    coastlines: &[ProcessedWay],
 ) {
     leisure_area(
         editor,
@@ -33,6 +35,7 @@ pub fn generate_leisure(
         bridge_surface,
         road_mask,
         None,
+        coastlines,
     );
 }
 
@@ -47,6 +50,7 @@ fn leisure_area(
     bridge_surface: &BridgeSurfaceMap,
     road_mask: &CoordinateBitmap,
     holes: Option<&Holes>,
+    coastlines: &[ProcessedWay],
 ) {
     if let Some(leisure_type) = element.tags.get("leisure") {
         // A reserve is a boundary around whatever grows there, which the land cover draws.
@@ -100,6 +104,11 @@ fn leisure_area(
             super::ice_rinks::generate_ice_rink(editor, element, &filled_area, holes);
             return;
         }
+        // Arnis-DK: a marina's water goes only where the coastline puts the sea
+        // (`marina_water`), not over the land the marina is mapped round.
+        let wet =
+            (leisure_type == "marina").then(|| marina_water(filled_area.as_slice(), coastlines));
+        let dry = |x: i32, z: i32| wet.as_ref().is_some_and(|w| !w.contains(&(x, z)));
 
         // Process leisure area nodes
         for node in &element.nodes {
@@ -108,7 +117,7 @@ fn leisure_area(
                 let bresenham_points: Vec<(i32, i32, i32)> =
                     bresenham_line(prev.0, 0, prev.1, node.x, 0, node.z);
                 for (bx, _, bz) in bresenham_points {
-                    if edge_in_hole(holes, bx, bz) {
+                    if edge_in_hole(holes, bx, bz) || dry(bx, bz) {
                         continue;
                     }
                     // On a mapped road or path the edge goes only over grass, so a path it runs
@@ -145,7 +154,7 @@ fn leisure_area(
             let mut rng = element_rng(element.id);
 
             for &(x, z) in filled_area.iter() {
-                if in_hole(holes, x, z) {
+                if in_hole(holes, x, z) || dry(x, z) {
                     continue;
                 }
                 if leisure_type == "schoolyard" && editor.nested_area_owns(x, z) {
@@ -273,6 +282,124 @@ fn leisure_area(
     }
 }
 
+/// Arnis-DK: the coastline's ways (`osm_parser::COASTLINE_TAG`), for marinas.
+pub fn coastlines(elements: &[ProcessedElement]) -> Vec<ProcessedWay> {
+    elements
+        .iter()
+        .filter_map(|element| match element {
+            ProcessedElement::Way(way)
+                if way.nodes.len() >= 2
+                    && way.tags.contains_key(crate::osm_parser::COASTLINE_TAG) =>
+            {
+                Some(way.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Arnis-DK: the cells of a marina's `area` that lie on the sea side of the coastline.
+/// OpenStreetMap maps a marina round its basins and the land beside them, quays, boat
+/// storage and lawns, and keeps the land on the left of a coastline's way. Filled with water
+/// whole, the marina drowned the museum island and the park before Vikingeskibsmuseet in
+/// Roskilde and Rungsted's boatyards; left dry, it lost the basins the land cover reads as
+/// built-up for their boats and jetties. Each cell takes the side of the coastline that
+/// reaches it first across the marina; the coastline's own cells are the shore, and a part no
+/// coastline reaches stays water, as a marina on a lake does.
+fn marina_water(area: &[(i32, i32)], coastlines: &[ProcessedWay]) -> HashSet<(i32, i32)> {
+    const SEA: u8 = 1;
+    const LAND: u8 = 2;
+    const SHORE: u8 = 3;
+    let Some((min_x, max_x, min_z, max_z)) = area.iter().fold(None, |acc, &(x, z)| {
+        let (a, b, c, d) = acc.unwrap_or((x, x, z, z));
+        Some((a.min(x), b.max(x), c.min(z), d.max(z)))
+    }) else {
+        return HashSet::new();
+    };
+    let (width, height) = ((max_x - min_x + 1) as usize, (max_z - min_z + 1) as usize);
+    let cell = |x: i32, z: i32| {
+        { (min_x..=max_x).contains(&x) && (min_z..=max_z).contains(&z) }
+            .then(|| (z - min_z) as usize * width + (x - min_x) as usize)
+    };
+    let mut inside = vec![false; width * height];
+    for &(x, z) in area {
+        if let Some(i) = cell(x, z) {
+            inside[i] = true;
+        }
+    }
+    let mut label = vec![0u8; width * height];
+    let mut seeds: Vec<(usize, u8)> = Vec::new();
+    for way in coastlines {
+        for pair in way.nodes.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if a.x.max(b.x) < min_x - 2
+                || a.x.min(b.x) > max_x + 2
+                || a.z.max(b.z) < min_z - 2
+                || a.z.min(b.z) > max_z + 2
+            {
+                continue;
+            }
+            for (x, _, z) in bresenham_line(a.x, 0, a.z, b.x, 0, b.z) {
+                if let Some(i) = cell(x, z) {
+                    label[i] = SHORE;
+                }
+            }
+            let (dx, dz) = (f64::from(b.x - a.x), f64::from(b.z - a.z));
+            let length = dx.hypot(dz);
+            if length == 0.0 {
+                continue;
+            }
+            // Left of the way's direction, with z running south.
+            let (left_x, left_z) = (dz / length, -dx / length);
+            let steps = length.ceil() as i32;
+            for k in 0..=steps {
+                let t = f64::from(k) / f64::from(steps);
+                let (px, pz) = (f64::from(a.x) + dx * t, f64::from(a.z) + dz * t);
+                for (side, offset) in [(LAND, 1.5), (SEA, -1.5)] {
+                    let x = (px + left_x * offset).round() as i32;
+                    let z = (pz + left_z * offset).round() as i32;
+                    if let Some(i) = cell(x, z) {
+                        seeds.push((i, side));
+                    }
+                }
+            }
+        }
+    }
+    // Seeds after every shore is drawn, so none lands on a later way's line.
+    let mut queue = std::collections::VecDeque::new();
+    for (i, side) in seeds {
+        if inside[i] && label[i] == 0 {
+            label[i] = side;
+            queue.push_back(i);
+        }
+    }
+    while let Some(i) = queue.pop_front() {
+        let (x, z) = (i % width, i / width);
+        let mut next = |j: usize| {
+            if inside[j] && label[j] == 0 {
+                label[j] = label[i];
+                queue.push_back(j);
+            }
+        };
+        if x > 0 {
+            next(i - 1);
+        }
+        if x + 1 < width {
+            next(i + 1);
+        }
+        if z > 0 {
+            next(i - width);
+        }
+        if z + 1 < height {
+            next(i + width);
+        }
+    }
+    area.iter()
+        .copied()
+        .filter(|&(x, z)| cell(x, z).is_some_and(|i| matches!(label[i], SEA | 0)))
+        .collect()
+}
+
 /// Leisure relations drawn as areas: parks, and track areas raced by motor sport.
 pub fn relation_is_area(tags: &HashMap<String, String>) -> bool {
     match tags.get("leisure").map(String::as_str) {
@@ -282,6 +409,7 @@ pub fn relation_is_area(tags: &HashMap<String, String>) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn generate_leisure_from_relation(
     editor: &mut WorldEditor,
     rel: &ProcessedRelation,
@@ -290,6 +418,7 @@ pub fn generate_leisure_from_relation(
     building_footprints: &BuildingFootprintBitmap,
     bridge_surface: &BridgeSurfaceMap,
     road_mask: &CoordinateBitmap,
+    coastlines: &[ProcessedWay],
 ) {
     if relation_is_area(&rel.tags) {
         // Process each outer member way individually using cached flood fill.
@@ -315,8 +444,74 @@ pub fn generate_leisure_from_relation(
                     bridge_surface,
                     road_mask,
                     holes.as_ref(),
+                    coastlines,
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinate_system::cartesian::XZBBox;
+    use crate::element_processing::building_test_support::*;
+    use crate::osm_parser::ProcessedNode;
+    use clap::Parser;
+
+    /// A marina over a lawn, with `coastlines`; the water it lays north and south of z 30.
+    fn marina_water_on_a_lawn(coastlines: &[ProcessedWay]) -> (usize, usize) {
+        let xzbbox = XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap();
+        let mut editor = test_editor(&xzbbox);
+        for x in 0..60 {
+            for z in 0..60 {
+                editor.set_block(GRASS_BLOCK, x, 0, z, None, None);
+            }
+        }
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"]);
+        let bridges = no_bridges(&editor);
+        let way = rect_way(1, 5, 5, 50, 50, &[("leisure", "marina")]);
+        generate_leisure(
+            &mut editor,
+            &way,
+            &args,
+            &FloodFillCache::new(),
+            &BuildingFootprintBitmap::new_empty(),
+            &bridges,
+            &CoordinateBitmap::new_empty(),
+            coastlines,
+        );
+        (
+            count_blocks(&editor, 0..60, 0..30, 0, &[WATER]),
+            count_blocks(&editor, 0..60, 31..60, 0, &[WATER]),
+        )
+    }
+
+    /// A coastline across the marina at z 30, heading west: the land on its left, south.
+    fn coast_at_30() -> ProcessedWay {
+        let node = |id, x| ProcessedNode {
+            id,
+            tags: HashMap::new(),
+            x,
+            z: 30,
+        };
+        ProcessedWay {
+            id: 9,
+            nodes: vec![node(91, 70), node(92, -10)],
+            tags: tag_map(&[(crate::osm_parser::COASTLINE_TAG, "yes")]),
+        }
+    }
+
+    #[test]
+    fn a_marina_floods_only_the_sea_side_of_the_coastline() {
+        let (north, south) = marina_water_on_a_lawn(&[coast_at_30()]);
+        assert!(north > 1000, "{north} water columns in the basin");
+        assert_eq!(south, 0, "the land beside the basin stays dry");
+    }
+
+    #[test]
+    fn a_marina_no_coastline_reaches_is_water() {
+        let (north, south) = marina_water_on_a_lawn(&[]);
+        assert!(north > 1000 && south > 800, "{north} and {south}");
     }
 }

@@ -23,6 +23,7 @@ mod clipping;
 mod colors;
 mod coordinate_system;
 mod danish_buildings;
+mod danish_landmarks;
 mod data_plan;
 mod data_processing;
 mod datapack;
@@ -291,6 +292,26 @@ fn run_cli() {
     if let Err(e) = args::refuse_live_extras(&args) {
         eprintln!("{}: {}", "Error".red().bold(), e);
         std::process::exit(1);
+    }
+    // Arnis-DK: a landmark folder kept outside this repository, read before anything asks
+    // which landmarks there are.
+    if let Some(dir) = &args.landmarks_dir {
+        let read = landmarks::load_folder(dir)
+            .and_then(|n| danish_landmarks::load_folder(dir).map(|c| (n, c)));
+        match read {
+            Ok((models, corrections)) => {
+                if !live_tile {
+                    println!(
+                        "Landmark folder {}: {models} models, {corrections} corrections",
+                        dir.display()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("{}: landmark folder: {e}", "Error".red().bold());
+                std::process::exit(1);
+            }
+        }
     }
     if let Some(dir) = &args.export_tree_packs {
         match trees::pack_dir::export(dir).map(|(n, kept)| {

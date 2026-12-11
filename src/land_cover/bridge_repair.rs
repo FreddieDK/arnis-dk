@@ -25,6 +25,11 @@ const DEFAULT_GENERIC_HALF_WIDTH: i32 = 1;
 // Margin past highway_block_range to cover deck + parapets, not just the lane centreline.
 const BRIDGE_STAMP_MARGIN_CELLS: i32 = 8;
 const NEIGHBOURS: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+/// Arnis-DK: how far past a bridge's stamp the water either side of it is looked for, in
+/// cells: as far as the coastal pull-down leaves a bank beside the deck (25 m).
+const DECK_PROBE_CELLS: f64 = 25.0;
+/// Cells of water in a row that are open water beside a deck, not a patch under it.
+const OPEN_WATER_CELLS: i32 = 3;
 
 pub fn apply_bridge_land_cover_repair(
     land_cover: &mut LandCoverData,
@@ -34,6 +39,7 @@ pub fn apply_bridge_land_cover_repair(
     elements: &[ProcessedElement],
     xzbbox: &XZBBox,
     scale: f64,
+    decks: &mut HashMap<usize, f32>,
 ) {
     let width = land_cover.width;
     let height = land_cover.height;
@@ -43,11 +49,6 @@ pub fn apply_bridge_land_cover_repair(
     if heights.len() < height || heights.iter().take(height).any(|r| r.len() < width) {
         return;
     }
-    // Water may descend to a cell only from a surface it sits close to.
-    let water_reachable = |idx: usize, level: f32| -> bool {
-        let h = heights[idx / width][idx % width];
-        !h.is_finite() || !level.is_finite() || h <= level + WATER_HEIGHT_TOLERANCE_BLOCKS
-    };
     if !elements
         .iter()
         .any(|e| matches!(e, ProcessedElement::Way(w) if is_bridge_way(w)))
@@ -63,6 +64,8 @@ pub fn apply_bridge_land_cover_repair(
     let n = width * height;
     let mut bridge_mask: Vec<u64> = vec![0; n.div_ceil(64)];
     let mut bridge_indices: Vec<u32> = Vec::new();
+    // Each stamped stretch of a bridge, with its stamp's reach, for `sink_decks_over_water`.
+    let mut stretches: Vec<((i32, i32), (i32, i32), i32)> = Vec::new();
 
     for elem in elements {
         let ProcessedElement::Way(way) = elem else {
@@ -85,6 +88,7 @@ pub fn apply_bridge_land_cover_repair(
                 scale_to_grid_z,
             );
             if let Some((px, pz)) = prev {
+                stretches.push(((px, pz), curr, range_x.max(range_z)));
                 for (gx, _, gz) in bresenham_line(px, 0, pz, curr.0, 0, curr.1) {
                     stamp_square(
                         &mut bridge_mask,
@@ -106,6 +110,23 @@ pub fn apply_bridge_land_cover_repair(
     if bridge_indices.is_empty() {
         return;
     }
+    let sunk = sink_decks_over_water(
+        heights,
+        &land_cover.grid,
+        &mut bridge_mask,
+        &mut bridge_indices,
+        &stretches,
+        (width, height),
+        decks,
+    );
+    if sunk > 0 {
+        eprintln!("Bridge decks over water: {sunk} cells of deck taken out of the terrain");
+    }
+    // Water may descend to a cell only from a surface it sits close to.
+    let water_reachable = |idx: usize, level: f32| -> bool {
+        let h = heights[idx / width][idx % width];
+        !h.is_finite() || !level.is_finite() || h <= level + WATER_HEIGHT_TOLERANCE_BLOCKS
+    };
 
     let width_i32 = width as i32;
     let height_i32 = height as i32;
@@ -249,6 +270,88 @@ pub fn apply_bridge_land_cover_repair(
     join_inland(&mut land_cover.inland_water, new_water, width);
 }
 
+/// Arnis-DK: takes out of the terrain a deck the elevation data measured as ground, where
+/// water lies close by on both sides of it at one level. Sunk to that level, the cells under
+/// it, the ridge the smoothing spread past it and the low bank it left along it become
+/// water like those under a low deck. The East Bridge stood 70 m over the Great Belt on a
+/// wall of stone. Each sunk deck cell's height goes into `decks`, so the bridge is built at
+/// it. A dam carrying a road has wide banks or two water levels beside it and stays.
+fn sink_decks_over_water(
+    heights: &mut [Vec<f32>],
+    grid: &[Vec<u8>],
+    mask: &mut [u64],
+    indices: &mut Vec<u32>,
+    stretches: &[((i32, i32), (i32, i32), i32)],
+    (width, height): (usize, usize),
+    decks: &mut HashMap<usize, f32>,
+) -> usize {
+    const STEP: f64 = 0.25;
+    let cell = |x: f64, z: f64| -> Option<usize> {
+        let (x, z) = (x.round(), z.round());
+        (x >= 0.0 && z >= 0.0 && x < width as f64 && z < height as f64)
+            .then(|| z as usize * width + x as usize)
+    };
+    let mut sunk = 0;
+    for &((x0, z0), (x1, z1), reach) in stretches {
+        let (dx, dz) = (f64::from(x1 - x0), f64::from(z1 - z0));
+        let len = dx.hypot(dz);
+        if len < 1.0 {
+            continue;
+        }
+        let (px, pz) = (-dz / len, dx / len);
+        // The stamp only takes built-up cells, so water under the deck is no edge of it.
+        let own = f64::from(reach);
+        let is_water = |i: usize| grid[i / width][i % width] == LC_WATER;
+        for (gx, _, gz) in bresenham_line(x0, 0, z0, x1, 0, z1) {
+            let at = |t: f64| cell(f64::from(gx) + px * t, f64::from(gz) + pz * t);
+            // On one side, the first open water past the stamp, and how far out it lies.
+            let side = |sign: f64| {
+                let mut t = own;
+                while t <= own + DECK_PROBE_CELLS {
+                    let idx = at(sign * t)?;
+                    let open = (0..OPEN_WATER_CELLS)
+                        .all(|k| at(sign * (t + f64::from(k))).is_some_and(is_water));
+                    if open {
+                        return Some((t, heights[idx / width][idx % width]));
+                    }
+                    t += STEP;
+                }
+                None
+            };
+            let (Some((t_left, h_left)), Some((t_right, h_right))) = (side(-1.0), side(1.0)) else {
+                continue;
+            };
+            if !h_left.is_finite()
+                || !h_right.is_finite()
+                || (h_left - h_right).abs() > WATER_HEIGHT_TOLERANCE_BLOCKS
+            {
+                continue;
+            }
+            let level = h_left.max(h_right);
+            let mut t = -t_left + STEP;
+            while t < t_right {
+                if let Some(i) = at(t) {
+                    let h = heights[i / width][i % width];
+                    if !is_water(i) && h.is_finite() && h > level {
+                        if h > level + WATER_HEIGHT_TOLERANCE_BLOCKS {
+                            decks.entry(i).or_insert(h);
+                        }
+                        heights[i / width][i % width] = level;
+                        // Past the stamp, the cell joins it, to be reclassified with it.
+                        if !get_bit(mask, i) {
+                            mask[i >> 6] |= 1u64 << (i & 63);
+                            indices.push(i as u32);
+                        }
+                        sunk += 1;
+                    }
+                }
+                t += STEP;
+            }
+        }
+    }
+    sunk
+}
+
 /// Marks each of `cells` (flat grid indices) inland once it touches marked water.
 fn join_inland(inland: &mut InlandWater, mut cells: Vec<usize>, width: usize) {
     loop {
@@ -353,6 +456,7 @@ fn get_bit(mask: &[u64], idx: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::land_cover::LC_GRASSLAND;
 
     #[test]
     fn water_under_a_bridge_joins_the_inland_mark() {
@@ -362,5 +466,83 @@ mod tests {
         join_inland(&mut inland, vec![2 * 8 + 2, 2 * 8 + 1, 6 * 8 + 6], 8);
         assert!(inland.get(1, 2) && inland.get(2, 2));
         assert!(!inland.get(6, 6));
+    }
+
+    /// A 60 x 60 grid with a bridge along z = 30 over a built-up strip at `deck` Y, between
+    /// `north` and `south`, which reach from the strip to `bank` cells out.
+    fn deck_over(
+        deck: f32,
+        north: (u8, f32),
+        south: (u8, f32),
+        bank: usize,
+    ) -> (Vec<Vec<f32>>, Vec<Vec<u8>>, HashMap<usize, f32>, usize) {
+        let n = 60;
+        let mut heights = vec![vec![0.0f32; n]; n];
+        let mut grid = vec![vec![LC_WATER; n]; n];
+        for z in 0..n {
+            for x in 0..n {
+                let (class, h) = match z {
+                    27..=33 => (LC_BUILT_UP, deck),
+                    _ if z < 27 && z + bank >= 27 => (LC_GRASSLAND, north.1 + 2.0),
+                    _ if z > 33 && z <= 33 + bank => (LC_GRASSLAND, south.1 + 2.0),
+                    _ if z < 27 => north,
+                    _ => south,
+                };
+                grid[z][x] = class;
+                heights[z][x] = h;
+            }
+        }
+        let mut mask = vec![0u64; (n * n).div_ceil(64)];
+        let mut indices = Vec::new();
+        for z in 27..=33 {
+            for x in 0..n {
+                let i = z * n + x;
+                mask[i >> 6] |= 1u64 << (i & 63);
+                indices.push(i as u32);
+            }
+        }
+        let mut decks = HashMap::new();
+        let sunk = sink_decks_over_water(
+            &mut heights,
+            &grid,
+            &mut mask,
+            &mut indices,
+            &[((5, 30), (55, 30), 4)],
+            (n, n),
+            &mut decks,
+        );
+        (heights, grid, decks, sunk)
+    }
+
+    #[test]
+    fn a_deck_measured_as_ground_over_the_sea_comes_out_of_the_terrain() {
+        let water = (LC_WATER, -56.0);
+        let (heights, _, decks, sunk) = deck_over(14.0, water, water, 3);
+        assert!(sunk > 0);
+        // The deck and the bank beside it lie at the water.
+        assert_eq!(heights[30][30], -56.0);
+        assert_eq!(heights[25][30], -56.0);
+        // The bridge is built at the height measured.
+        assert_eq!(decks.get(&(30 * 60 + 30)), Some(&14.0));
+        assert!(
+            !decks.contains_key(&(25 * 60 + 30)),
+            "a low bank is no deck"
+        );
+    }
+
+    #[test]
+    fn a_dam_between_two_water_levels_stays() {
+        let (heights, _, decks, sunk) = deck_over(14.0, (LC_WATER, 6.0), (LC_WATER, -6.0), 3);
+        assert_eq!(sunk, 0);
+        assert_eq!(heights[30][30], 14.0);
+        assert!(decks.is_empty());
+    }
+
+    #[test]
+    fn a_road_bridge_over_land_stays() {
+        let land = (LC_GRASSLAND, 0.0);
+        let (heights, _, _, sunk) = deck_over(8.0, land, land, 3);
+        assert_eq!(sunk, 0);
+        assert_eq!(heights[30][30], 8.0);
     }
 }

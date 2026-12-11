@@ -264,6 +264,12 @@ pub struct Args {
     #[arg(long, env = "ARNIS_DK_BUILDINGS")]
     pub danish_buildings: Option<PathBuf>,
 
+    /// A folder of landmark models kept outside this repository: its `landmarks.json` and the
+    /// `.schem` files it names, and its `corrections.json` (tags for named buildings). The
+    /// Danish landmarks are such a folder (see README).
+    #[arg(long, env = "ARNIS_DK_LANDMARKS")]
+    pub landmarks_dir: Option<PathBuf>,
+
     /// Which Overture transport to read. Both carry the same buildings.
     /// auto: vector tiles, falling back to the Parquet partitions (default)
     /// tiles: vector tiles only, so a fallback cannot hide a broken archive

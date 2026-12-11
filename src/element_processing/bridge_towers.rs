@@ -33,6 +33,9 @@ pub struct MappedTower {
     /// Road level through the portal, when a deck slab is mapped.
     pub deck_y: Option<i32>,
     pub paint: Block,
+    /// Arnis-DK: a diamond pylon, its legs meeting at the top, from which the stays hang in
+    /// one plane down the middle of the deck (`danish_landmarks::PYLON_SHAPE_TAG`).
+    pub central: bool,
 }
 
 /// Mapped towers, and the lesser supports (piers, pylons) a side span can end at.
@@ -193,7 +196,23 @@ pub fn collect(elements: &[ProcessedElement], editor: &WorldEditor, scale: f64) 
             top_y: top_part.base_y + (top_m * scale).round() as i32,
             deck_y: deck,
             paint: bridge_support_block(&top_part.way.tags),
+            central: crate::danish_landmarks::central_stays(&top_part.way.tags),
         });
+    }
+    // Arnis-DK: a pier or anchor block mapped as a plain area, as the East Bridge's are,
+    // ends a side span as a support part would.
+    for e in elements {
+        let ProcessedElement::Way(w) = e else {
+            continue;
+        };
+        if is_part(w) || !is_bridge_support(&w.tags) || w.nodes.len() < 3 {
+            continue;
+        }
+        let (x0, z0, x1, z1) = w.nodes.iter().fold(
+            (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+            |(a, b, c, d), n| (a.min(n.x), b.min(n.z), c.max(n.x), d.max(n.z)),
+        );
+        out.minor.push(((x0 + x1) / 2, (z0 + z1) / 2));
     }
     out
 }

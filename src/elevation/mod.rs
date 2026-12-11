@@ -60,6 +60,10 @@ pub struct ElevationData {
     pub(crate) raised_for: Option<RaisedFor>,
     /// The margin `crop` cut away, read only past the area.
     pub(crate) halo: Option<Halo>,
+    /// Arnis-DK: bridge decks the elevation data measured over water, by grid cell
+    /// (`z * width + x`), at the Y they stood at before the terrain under them was sunk to
+    /// the water (`land_cover::bridge_repair`). The bridge is built at that height.
+    pub(crate) decks: std::collections::HashMap<usize, f32>,
 }
 
 /// Heights of the margin a grid was fetched with, so geometry kept past a One World seam
@@ -792,6 +796,7 @@ pub fn fetch_elevation_data(
             overture_pending,
         }),
         halo: None,
+        decks: Default::default(),
     })
 }
 

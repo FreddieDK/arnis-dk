@@ -119,7 +119,14 @@ impl Index {
 const BLOCK_MIN_HOUSES: usize = 3;
 const BLOCK_HOUSE_MIN_AREA: f64 = 25.0;
 const OUTBUILDINGS: [&str; 8] = [
-    "shed", "garage", "garages", "carport", "greenhouse", "roof", "hut", "outbuilding",
+    "shed",
+    "garage",
+    "garages",
+    "carport",
+    "greenhouse",
+    "roof",
+    "hut",
+    "outbuilding",
 ];
 /// ...each with at least this share of its own area inside the block...
 const BLOCK_HOUSE_INSIDE: f64 = 0.5;
@@ -168,7 +175,12 @@ fn blocks(
         // The shared area back from the IoU: iou = s / (a + b - s).
         let shared: Vec<(usize, f64)> = overlaps
             .iter()
-            .map(|&(i, iou)| (i, iou * (area + index.shapes[&i].unsigned_area()) / (1.0 + iou)))
+            .map(|&(i, iou)| {
+                (
+                    i,
+                    iou * (area + index.shapes[&i].unsigned_area()) / (1.0 + iou),
+                )
+            })
             .collect();
         let total: f64 = shared.iter().map(|(_, s)| s).sum();
         if let Some(&(i, s)) = shared.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
@@ -309,7 +321,12 @@ fn most_of(shares: &[(f64, Option<String>)]) -> Option<String> {
 
 /// The measurement an OSM building takes from those lent to it, if they cover enough.
 fn lent_measurement(mut lent: Vec<Lent>) -> Option<[Option<String>; 3]> {
-    let eave = |l: &Lent| l.1[0].as_ref().and_then(|e| e.parse::<f64>().ok()).unwrap_or(0.0);
+    let eave = |l: &Lent| {
+        l.1[0]
+            .as_ref()
+            .and_then(|e| e.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
     let total: f64 = lent.iter().map(|l| l.0).sum();
     if let Some(most) = lent.iter().position(|l| l.0 >= COVERS_MOST) {
         return Some(lent.swap_remove(most).1);
@@ -354,7 +371,8 @@ const HOMES: [&str; 10] = [
 fn level_the_unmeasured(elements: &mut [ProcessedElement], scale: f64) -> (usize, usize, usize) {
     let (mut measured, mut by_storeys, mut left) = (0, 0, 0);
     for element in elements {
-        let area = footprint(element).map_or(f64::MAX, |shape| shape.unsigned_area() / (scale * scale));
+        let area =
+            footprint(element).map_or(f64::MAX, |shape| shape.unsigned_area() / (scale * scale));
         let tags = match element {
             ProcessedElement::Way(w) => &mut w.tags,
             ProcessedElement::Relation(r) => &mut r.tags,
@@ -367,7 +385,9 @@ fn level_the_unmeasured(elements: &mut [ProcessedElement], scale: f64) -> (usize
             measured += 1;
             continue;
         }
-        let home = tags.get("building").is_some_and(|kind| HOMES.contains(&kind.as_str()));
+        let home = tags
+            .get("building")
+            .is_some_and(|kind| HOMES.contains(&kind.as_str()));
         let raised = tags.contains_key("min_height") || tags.contains_key("building:min_level");
         let shed = tags.get("building").is_some_and(|kind| kind == "yes") && area < SHED_M2;
         match counted_levels(tags).filter(|_| home && !raised) {
@@ -389,9 +409,14 @@ fn level_the_unmeasured(elements: &mut [ProcessedElement], scale: f64) -> (usize
 /// measured: not under a mapped `height`, which says more, and not for a part or a raised
 /// volume, whose place in its building the mapped levels give.
 fn measured_eave(tags: &HashMap<String, String>) -> Option<f64> {
-    if ["height", "building:part", "min_height", "building:min_level"]
-        .iter()
-        .any(|key| tags.contains_key(*key))
+    if [
+        "height",
+        "building:part",
+        "min_height",
+        "building:min_level",
+    ]
+    .iter()
+    .any(|key| tags.contains_key(*key))
     {
         return None;
     }
@@ -624,7 +649,9 @@ pub fn agree_on_walls(
     for (i, house) in houses.iter().enumerate() {
         let mut cells: HashSet<(i32, i32)> = HashSet::new();
         for pair in house.way.nodes.windows(2) {
-            for (x, _, z) in crate::bresenham::bresenham_line(pair[0].x, 0, pair[0].z, pair[1].x, 0, pair[1].z) {
+            for (x, _, z) in
+                crate::bresenham::bresenham_line(pair[0].x, 0, pair[0].z, pair[1].x, 0, pair[1].z)
+            {
                 cells.insert((x, z));
             }
         }
@@ -771,14 +798,21 @@ fn grown(ring: &[(f64, f64)], by: &[f64]) -> Vec<(f64, f64)> {
             } else {
                 ((d1 - c * d2) / (1.0 - c * c), (d2 - c * d1) / (1.0 - c * c))
             };
-            (ring[i].0 + a * n1.0 + b * n2.0, ring[i].1 + a * n1.1 + b * n2.1)
+            (
+                ring[i].0 + a * n1.0 + b * n2.0,
+                ring[i].1 + a * n1.1 + b * n2.1,
+            )
         })
         .collect()
 }
 
 /// The nodes of `outline` on the block grid, closed: a node of `old` where one stood on the
 /// corner, so an entrance mapped on the outline stays, and a new one elsewhere.
-fn outline_nodes(outline: &LineString<f64>, old: &[ProcessedNode], seed: u64) -> Option<Vec<ProcessedNode>> {
+fn outline_nodes(
+    outline: &LineString<f64>,
+    old: &[ProcessedNode],
+    seed: u64,
+) -> Option<Vec<ProcessedNode>> {
     let mut corners: Vec<(i32, i32)> = Vec::new();
     for c in outline.coords() {
         let corner = (c.x.round() as i32, c.y.round() as i32);
@@ -796,17 +830,20 @@ fn outline_nodes(outline: &LineString<f64>, old: &[ProcessedNode], seed: u64) ->
         .iter()
         .enumerate()
         .map(|(i, &(x, z))| {
-            old.iter().find(|n| n.x == x && n.z == z).cloned().unwrap_or_else(|| ProcessedNode {
-                id: (1 << 59)
-                    | (seed
-                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        .wrapping_add(i as u64)
-                        .wrapping_mul(0xBF58_476D_1CE4_E5B9)
-                        & ((1 << 59) - 1)),
-                tags: HashMap::new(),
-                x,
-                z,
-            })
+            old.iter()
+                .find(|n| n.x == x && n.z == z)
+                .cloned()
+                .unwrap_or_else(|| ProcessedNode {
+                    id: (1 << 59)
+                        | (seed
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                            .wrapping_add(i as u64)
+                            .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                            & ((1 << 59) - 1)),
+                    tags: HashMap::new(),
+                    x,
+                    z,
+                })
         })
         .collect();
     nodes.push(nodes[0].clone());
@@ -816,7 +853,11 @@ fn outline_nodes(outline: &LineString<f64>, old: &[ProcessedNode], seed: u64) ->
 /// The one polygon `shape` is, once slivers smaller than `sliver` are left out; None where
 /// it is several pieces, or has a courtyard.
 fn one_piece(shape: MultiPolygon<f64>, sliver: f64) -> Option<Polygon<f64>> {
-    let mut pieces: Vec<Polygon<f64>> = shape.0.into_iter().filter(|p| p.unsigned_area() >= sliver).collect();
+    let mut pieces: Vec<Polygon<f64>> = shape
+        .0
+        .into_iter()
+        .filter(|p| p.unsigned_area() >= sliver)
+        .collect();
     if pieces.len() != 1 || !pieces[0].interiors().is_empty() {
         return None;
     }
@@ -828,15 +869,67 @@ fn one_piece(shape: MultiPolygon<f64>, sliver: f64) -> Option<Polygon<f64>> {
 /// draws for it, and the church keeps the rest, so the nave's roof ends at the tower's wall
 /// and does not run through it. Each tower is drawn right after its church. Returns how many
 /// churches stepped aside.
-fn attach_towers(elements: &mut Vec<ProcessedElement>, towers: Vec<ProcessedElement>, scale: f64) -> usize {
+fn attach_towers(
+    elements: &mut Vec<ProcessedElement>,
+    towers: Vec<ProcessedElement>,
+    scale: f64,
+) -> usize {
     attach_parts(elements, towers, scale, TOWER_TAG, &TOWER_INHERITS, true)
 }
 
 /// Arnis-DK: as `attach_towers`, for the high parts the supplement measured in lower
 /// buildings. A high part with no building under it is left out: it is a piece of one.
-fn attach_high_parts(elements: &mut Vec<ProcessedElement>, parts: Vec<ProcessedElement>, scale: f64) -> usize {
-    attach_parts(elements, parts, scale, HIGH_PART_TAG, &HIGH_PART_INHERITS, false)
+fn attach_high_parts(
+    elements: &mut Vec<ProcessedElement>,
+    parts: Vec<ProcessedElement>,
+    scale: f64,
+) -> usize {
+    attach_parts(
+        elements,
+        parts,
+        scale,
+        HIGH_PART_TAG,
+        &HIGH_PART_INHERITS,
+        false,
+    )
 }
+
+/// Arnis-DK: whether an OpenStreetMap `building:part` at least as tall as `part`, less
+/// `MAPPED_PART_SLACK_M`, covers most of it.
+fn mapped_as_part(
+    elements: &[ProcessedElement],
+    part: &ProcessedWay,
+    surveyed: &Polygon<f64>,
+    centre: geo::Coord<f64>,
+) -> bool {
+    let metres = |tags: &HashMap<String, String>| {
+        tags.get("height")
+            .and_then(|h| h.trim().trim_end_matches('m').trim().parse::<f64>().ok())
+    };
+    let Some(tall) = metres(&part.tags) else {
+        return false;
+    };
+    let area = surveyed.unsigned_area();
+    elements.iter().any(|element| {
+        let ProcessedElement::Way(way) = element else {
+            return false;
+        };
+        way.tags.contains_key("building:part")
+            && metres(&way.tags).is_some_and(|h| h >= tall - MAPPED_PART_SLACK_M)
+            && way.nodes.iter().any(|n| {
+                (n.x as f64 - centre.x).abs() < 200.0 && (n.z as f64 - centre.y).abs() < 200.0
+            })
+            && footprint(element).is_some_and(|shape| {
+                shape
+                    .intersection(&MultiPolygon(vec![surveyed.clone()]))
+                    .unsigned_area()
+                    >= TOWER_INSIDE * area
+            })
+    })
+}
+
+/// A mapped part this much lower than a high part still stands for it, in metres.
+const MAPPED_PART_SLACK_M: f64 = 2.0;
 
 /// Puts each part (a church tower, a high part) beside the building it stands in, with
 /// `tag` naming that building, the `inherits` the building hands it, and the building's
@@ -860,6 +953,11 @@ fn attach_parts(
         let Some(bounds) = surveyed.bounding_rect() else {
             continue;
         };
+        // Arnis-DK: a high block OpenStreetMap already maps as a part of its own, as
+        // Christiansborg's tower, would stand over it in the building's walls: the map has it.
+        if tag == HIGH_PART_TAG && mapped_as_part(elements, &tower, &surveyed, bounds.center()) {
+            continue;
+        }
         // The building that holds most of the tower.
         let mut host: Option<(usize, f64)> = None;
         for (i, element) in elements.iter().enumerate() {
@@ -876,14 +974,17 @@ fn attach_parts(
             };
             // A cheap look first: most buildings are nowhere near.
             if !near.iter().any(|n| {
-                (n.x as f64 - bounds.center().x).abs() < 200.0 && (n.z as f64 - bounds.center().y).abs() < 200.0
+                (n.x as f64 - bounds.center().x).abs() < 200.0
+                    && (n.z as f64 - bounds.center().y).abs() < 200.0
             }) {
                 continue;
             }
             let Some(shape) = footprint(element) else {
                 continue;
             };
-            let inside = shape.intersection(&MultiPolygon(vec![surveyed.clone()])).unsigned_area();
+            let inside = shape
+                .intersection(&MultiPolygon(vec![surveyed.clone()]))
+                .unsigned_area();
             if inside >= TOWER_INSIDE * area && host.is_none_or(|(_, best)| inside > best) {
                 host = Some((i, inside));
             }
@@ -891,7 +992,10 @@ fn attach_parts(
         let Some((at, _)) = host else {
             // A tower with no church under it stands as it was surveyed.
             if keep_hostless {
-                placed.push((elements.len().saturating_sub(1), ProcessedElement::Way(tower)));
+                placed.push((
+                    elements.len().saturating_sub(1),
+                    ProcessedElement::Way(tower),
+                ));
             }
             continue;
         };
@@ -899,7 +1003,10 @@ fn attach_parts(
         tower.tags.insert(tag.into(), elements[at].id().to_string());
         for key in ["building", "amenity", "historic", "heritage"] {
             if let Some(value) = church.get(key) {
-                tower.tags.insert(format!("{}{key}", osm_parser::OUTLINE_PREFIX), value.clone());
+                tower.tags.insert(
+                    format!("{}{key}", osm_parser::OUTLINE_PREFIX),
+                    value.clone(),
+                );
             }
         }
         for &key in inherits {
@@ -909,7 +1016,8 @@ fn attach_parts(
         }
         if let ProcessedElement::Way(way) = &mut elements[at] {
             let whole = Polygon::new(ring(way), vec![]);
-            let mut corners: Vec<(f64, f64)> = surveyed.exterior().coords().map(|c| (c.x, c.y)).collect();
+            let mut corners: Vec<(f64, f64)> =
+                surveyed.exterior().coords().map(|c| (c.x, c.y)).collect();
             corners.pop();
             // Where the church ends at a side of the tower, its outline within reach of that
             // side is the tower's own wall, so no strip of church is left standing round the
@@ -918,18 +1026,38 @@ fn attach_parts(
             let slack: Vec<f64> = (0..corners.len())
                 .map(|i| {
                     let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
-                    let out = (normals[i].0 * TOWER_PROBE_M * scale, normals[i].1 * TOWER_PROBE_M * scale);
+                    let out = (
+                        normals[i].0 * TOWER_PROBE_M * scale,
+                        normals[i].1 * TOWER_PROBE_M * scale,
+                    );
                     let beyond = Polygon::new(
-                        LineString::from(vec![a, b, (b.0 + out.0, b.1 + out.1), (a.0 + out.0, a.1 + out.1)]),
+                        LineString::from(vec![
+                            a,
+                            b,
+                            (b.0 + out.0, b.1 + out.1),
+                            (a.0 + out.0, a.1 + out.1),
+                        ]),
                         vec![],
                     );
-                    let joined = whole.intersection(&beyond).unsigned_area() >= TOWER_JOINED * beyond.unsigned_area();
-                    if joined { 0.0 } else { TOWER_SLACK_M * scale }
+                    let joined = whole.intersection(&beyond).unsigned_area()
+                        >= TOWER_JOINED * beyond.unsigned_area();
+                    if joined {
+                        0.0
+                    } else {
+                        TOWER_SLACK_M * scale
+                    }
                 })
                 .collect();
             let reach = Polygon::new(LineString::from(grown(&corners, &slack)), vec![]);
-            let ground = one_piece(whole.intersection(&reach).union(&MultiPolygon(vec![surveyed.clone()])), 0.1 * area);
-            let rest = ground.as_ref().and_then(|ground| one_piece(whole.difference(ground), 0.25 * area));
+            let ground = one_piece(
+                whole
+                    .intersection(&reach)
+                    .union(&MultiPolygon(vec![surveyed.clone()])),
+                0.1 * area,
+            );
+            let rest = ground
+                .as_ref()
+                .and_then(|ground| one_piece(whole.difference(ground), 0.25 * area));
             if let (Some(ground), Some(rest)) = (ground, rest) {
                 let nodes = (
                     outline_nodes(ground.exterior(), &[], tower.id),
@@ -967,7 +1095,11 @@ pub enum FacadeWall {
 
 /// Hue in degrees, saturation and value of an sRGB colour.
 fn hsv((r, g, b): (u8, u8, u8)) -> (f32, f32, f32) {
-    let (r, g, b) = (f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0);
+    let (r, g, b) = (
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    );
     let max = r.max(g).max(b);
     let delta = max - r.min(g).min(b);
     let hue = if delta == 0.0 {
@@ -1112,6 +1244,11 @@ fn mark_block_house(house: &mut ProcessedElement, block: u64) {
 }
 
 fn inherit(house: &mut ProcessedElement, block: &ProcessedElement) {
+    // Arnis-DK: a block the landmark table gave its walls and roofs (`danish_landmarks`) hands
+    // them on over the register's: Fredensborg's white octagon stood in the register's brick.
+    let curated = block
+        .tags()
+        .contains_key(crate::danish_landmarks::LANDMARK_TAG);
     let tags = match house {
         ProcessedElement::Way(w) => &mut w.tags,
         ProcessedElement::Relation(r) => &mut r.tags,
@@ -1125,7 +1262,11 @@ fn inherit(house: &mut ProcessedElement, block: &ProcessedElement) {
         "building:levels",
     ] {
         if let Some(value) = block.tags().get(key) {
-            tags.entry(key.to_string()).or_insert_with(|| value.clone());
+            if curated && key != "building:levels" {
+                tags.insert(key.to_string(), value.clone());
+            } else {
+                tags.entry(key.to_string()).or_insert_with(|| value.clone());
+            }
         }
     }
     if tags.get("building").is_some_and(|v| v == "yes") {
@@ -1234,9 +1375,10 @@ fn merge(
                     // as a share of the two together.
                     let covered = iou * (area + other) / (1.0 + iou) / other;
                     if element.tags().contains_key(EAVE_TAG) {
-                        lent.entry(i)
-                            .or_default()
-                            .push((covered, MEASURED.map(|key| element.tags().get(key).cloned())));
+                        lent.entry(i).or_default().push((
+                            covered,
+                            MEASURED.map(|key| element.tags().get(key).cloned()),
+                        ));
                     }
                     let materials = made_of.entry(i).or_default();
                     for (shares, key) in materials.iter_mut().zip(LENT_MATERIALS) {
@@ -1301,9 +1443,15 @@ fn merge(
             ProcessedElement::Relation(r) => &mut r.tags,
             _ => continue,
         };
-        if ["height", "roof:height", "roof:shape", "building:part", EAVE_TAG]
-            .iter()
-            .any(|key| tags.contains_key(*key))
+        if [
+            "height",
+            "roof:height",
+            "roof:shape",
+            "building:part",
+            EAVE_TAG,
+        ]
+        .iter()
+        .any(|key| tags.contains_key(*key))
         {
             continue;
         }
@@ -1350,6 +1498,21 @@ pub fn apply(
     args: &Args,
     bbox: LLBBox,
 ) -> Result<(), String> {
+    // Before the register lends its walls, so a landmark's colour keeps its brick off.
+    let landmarks = crate::danish_landmarks::apply(elements);
+    if !landmarks.is_empty() {
+        println!("Danish landmarks: {}", landmarks.join(", "));
+    }
+    let grounds = crate::danish_landmarks::added_grounds(elements);
+    if !grounds.is_empty() {
+        println!("Danish landmark grounds added: {}", grounds.len());
+        elements.extend(grounds);
+    }
+    let pylons = crate::danish_landmarks::added_pylons(args, bbox);
+    if !pylons.is_empty() {
+        println!("Danish bridge pylons added: {}", pylons.len());
+        elements.extend(pylons);
+    }
     let Some(path) = &args.danish_buildings else {
         return Ok(());
     };
@@ -1446,20 +1609,30 @@ mod tests {
             id,
             tags: HashMap::from([("building".into(), "yes".into())]),
             nodes: [(x, z), (x + w, z), (x + w, z + h), (x, z + h), (x, z)]
-            .into_iter()
-            .map(|(x, z)| ProcessedNode {
-                id: 0,
-                x,
-                z,
-                tags: HashMap::new(),
-            })
-            .collect(),
+                .into_iter()
+                .map(|(x, z)| ProcessedNode {
+                    id: 0,
+                    x,
+                    z,
+                    tags: HashMap::new(),
+                })
+                .collect(),
         })
     }
 
     /// A church of one outline: a nave of 30 by 12 with a tower of 10 by 10 at its west end.
     fn church(id: u64) -> ProcessedElement {
-        let corners = [(10, 0), (40, 0), (40, 12), (10, 12), (10, 11), (0, 11), (0, 1), (10, 1), (10, 0)];
+        let corners = [
+            (10, 0),
+            (40, 0),
+            (40, 12),
+            (10, 12),
+            (10, 11),
+            (0, 11),
+            (0, 1),
+            (10, 1),
+            (10, 0),
+        ];
         ProcessedElement::Way(ProcessedWay {
             id,
             tags: HashMap::from([
@@ -1495,23 +1668,49 @@ mod tests {
             panic!("a way")
         };
         let (xs, zs) = (w.nodes.iter().map(|n| n.x), w.nodes.iter().map(|n| n.z));
-        (xs.clone().min().unwrap(), zs.clone().min().unwrap(), xs.max().unwrap(), zs.max().unwrap())
+        (
+            xs.clone().min().unwrap(),
+            zs.clone().min().unwrap(),
+            xs.max().unwrap(),
+            zs.max().unwrap(),
+        )
     }
 
     #[test]
     fn a_church_steps_aside_for_its_tower() {
         // The tower was surveyed a block inside the outline the church is mapped with.
-        let mut elements = vec![building(5, 100, 100, 10), church(1), building(6, 200, 200, 10)];
-        assert_eq!(attach_towers(&mut elements, vec![tower(9, 1, 2, 8)], 1.0), 1);
-        assert_eq!(elements.iter().map(|e| e.id()).collect::<Vec<_>>(), [5, 1, 9, 6], "drawn right after its church");
+        let mut elements = vec![
+            building(5, 100, 100, 10),
+            church(1),
+            building(6, 200, 200, 10),
+        ];
+        assert_eq!(
+            attach_towers(&mut elements, vec![tower(9, 1, 2, 8)], 1.0),
+            1
+        );
+        assert_eq!(
+            elements.iter().map(|e| e.id()).collect::<Vec<_>>(),
+            [5, 1, 9, 6],
+            "drawn right after its church"
+        );
         // The tower takes the ground the outline draws for it, and stops where the nave begins.
         assert_eq!(bounds(&elements[2]), (0, 1, 9, 11));
         assert_eq!(bounds(&elements[1]), (9, 0, 40, 12));
-        let (ProcessedElement::Way(nave), ProcessedElement::Way(part)) = (&elements[1], &elements[2]) else {
+        let (ProcessedElement::Way(nave), ProcessedElement::Way(part)) =
+            (&elements[1], &elements[2])
+        else {
             panic!("ways")
         };
-        assert_eq!(nave.nodes.first().map(|n| (n.x, n.z)), nave.nodes.last().map(|n| (n.x, n.z)));
-        assert!(nave.nodes.iter().any(|n| n.id == 101 && (n.x, n.z) == (40, 0)), "old corners keep their nodes");
+        assert_eq!(
+            nave.nodes.first().map(|n| (n.x, n.z)),
+            nave.nodes.last().map(|n| (n.x, n.z))
+        );
+        assert!(
+            nave.nodes
+                .iter()
+                .any(|n| n.id == 101 && (n.x, n.z) == (40, 0)),
+            "old corners keep their nodes"
+        );
         assert_eq!(part.tags[TOWER_TAG], "1");
         assert_eq!(part.tags["arnis:outline:building"], "church");
         assert_eq!(part.tags["building:material"], "brick");
@@ -1523,13 +1722,19 @@ mod tests {
     fn a_tower_in_the_middle_of_its_church_leaves_the_outline_whole() {
         let mut elements = vec![church(1)];
         let before = bounds(&elements[0]);
-        assert_eq!(attach_towers(&mut elements, vec![tower(9, 20, 3, 6)], 1.0), 0);
+        assert_eq!(
+            attach_towers(&mut elements, vec![tower(9, 20, 3, 6)], 1.0),
+            0
+        );
         assert_eq!(bounds(&elements[0]), before);
         assert_eq!(bounds(&elements[1]), (20, 3, 26, 9));
         assert_eq!(elements[1].tags()[TOWER_TAG], "1");
         // And one with no building under it stands as it was surveyed.
         let mut elements = vec![building(5, 100, 100, 10)];
-        assert_eq!(attach_towers(&mut elements, vec![tower(9, 0, 0, 8)], 1.0), 0);
+        assert_eq!(
+            attach_towers(&mut elements, vec![tower(9, 0, 0, 8)], 1.0),
+            0
+        );
         assert_eq!(elements[1].tags()[TOWER_TAG], "a-geodanmark-id");
         assert_eq!(colour_owner(9, elements[1].tags()), 9);
     }
@@ -1559,7 +1764,10 @@ mod tests {
             ]);
         }
         let mut elements = vec![hall];
-        assert_eq!(attach_high_parts(&mut elements, vec![front.clone()], 1.0), 1);
+        assert_eq!(
+            attach_high_parts(&mut elements, vec![front.clone()], 1.0),
+            1
+        );
         assert_eq!(bounds(&elements[0]), (0, 0, 40, 20));
         assert_eq!(bounds(&elements[1]), (0, 20, 40, 30));
         let part = elements[1].tags();
@@ -1574,8 +1782,83 @@ mod tests {
         assert_eq!(elements.len(), 1);
     }
 
+    /// Christiansborg: the register measures the tower's base as a high block of the palace,
+    /// but OpenStreetMap maps the tower in parts of its own, which it would stand over in the
+    /// palace's brick.
+    #[test]
+    fn a_high_block_mapped_as_a_part_is_left_to_the_map() {
+        let mut palace = rect(1, 0, 0, 60, 60);
+        if let ProcessedElement::Way(w) = &mut palace {
+            w.tags = tags_of(&[("building", "palace"), ("building:material", "brick")]);
+        }
+        let mut tower = rect(2, 20, 20, 20, 20);
+        if let ProcessedElement::Way(w) = &mut tower {
+            w.tags = tags_of(&[("building:part", "yes"), ("height", "52.4")]);
+        }
+        let mut base = rect(9, 21, 21, 18, 18);
+        if let ProcessedElement::Way(w) = &mut base {
+            w.tags = tags_of(&[
+                ("building:part", "office"),
+                (HIGH_PART_TAG, "1064714542"),
+                ("height", "39.2"),
+            ]);
+        }
+        let mut elements = vec![palace, tower];
+        assert_eq!(attach_high_parts(&mut elements, vec![base.clone()], 1.0), 0);
+        assert_eq!(elements.len(), 2);
+        // A mapped part well under the high block leaves it be.
+        if let ProcessedElement::Way(w) = &mut elements[1] {
+            w.tags.insert("height".into(), "20".into());
+        }
+        attach_high_parts(&mut elements, vec![base], 1.0);
+        assert_eq!(elements.len(), 3);
+    }
+
+    /// Fredensborg: the octagon's halves give way to register houses in brick under tile; the
+    /// landmark table's white plaster and slate win. A plain block's tags do not.
+    #[test]
+    fn a_curated_block_hands_its_walls_over_the_registers() {
+        let house = || {
+            let mut h = rect(9, 0, 0, 10, 10);
+            if let ProcessedElement::Way(w) = &mut h {
+                w.tags = tags_of(&[
+                    ("building", "yes"),
+                    ("building:material", "brick"),
+                    ("roof:material", "roof_tiles"),
+                ]);
+            }
+            h
+        };
+        let mut block = rect(1, 0, 0, 40, 10);
+        if let ProcessedElement::Way(w) = &mut block {
+            w.tags = tags_of(&[
+                ("building", "yes"),
+                ("building:material", "plaster"),
+                ("roof:material", "slate"),
+                (
+                    crate::danish_landmarks::LANDMARK_TAG,
+                    "Fredensborg Slot, oktogonen",
+                ),
+            ]);
+        }
+        let mut h = house();
+        inherit(&mut h, &block);
+        assert_eq!(h.tags()["building:material"], "plaster");
+        assert_eq!(h.tags()["roof:material"], "slate");
+        if let ProcessedElement::Way(w) = &mut block {
+            w.tags.remove(crate::danish_landmarks::LANDMARK_TAG);
+        }
+        let mut h = house();
+        inherit(&mut h, &block);
+        assert_eq!(h.tags()["building:material"], "brick");
+        assert_eq!(h.tags()["roof:material"], "roof_tiles");
+    }
+
     fn tags_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
@@ -1610,10 +1893,18 @@ mod tests {
         let none = HashMap::new();
         // The largest of those read as brick is the first of the two alike: the lower id.
         assert_eq!(wall_owner(1, &none), 1);
-        assert_eq!(wall_owner(2, &none), 1, "the washed-out stairwell is brick like its block");
+        assert_eq!(
+            wall_owner(2, &none),
+            1,
+            "the washed-out stairwell is brick like its block"
+        );
         assert_eq!(wall_owner(3, &none), 1);
         assert_eq!(wall_owner(4, &none), 1, "and so is the one no photo saw");
-        assert_eq!(wall_owner(5, &none), 5, "a house of another year keeps its white wall");
+        assert_eq!(
+            wall_owner(5, &none),
+            5,
+            "a house of another year keeps its white wall"
+        );
         // A church tower still wears its church's wall.
         assert_eq!(wall_owner(9, &tags_of(&[(TOWER_TAG, "7")])), 7);
         // Mostly white, a block is white: its one stairwell in the shade does not turn it.
@@ -1656,32 +1947,64 @@ mod tests {
         assert_eq!(storeys(5, Some(2.0), true), (3, 2));
         // Walls too low for a tall ground floor at all are laid as a home's.
         assert_eq!(storeys(4, Some(1.0), true), (3, 1));
-        let shop = tags_of(&[(EAVE_TAG, "9.2"), ("building:levels", "3"), ("building", "retail")]);
-        let flats = tags_of(&[(EAVE_TAG, "9.2"), ("building:levels", "3"), ("building", "apartments")]);
+        let shop = tags_of(&[
+            (EAVE_TAG, "9.2"),
+            ("building:levels", "3"),
+            ("building", "retail"),
+        ]);
+        let flats = tags_of(&[
+            (EAVE_TAG, "9.2"),
+            ("building:levels", "3"),
+            ("building", "apartments"),
+        ]);
         assert_eq!(measured_storeys(&shop), Some((3, 2)));
         assert_eq!(measured_storeys(&flats), Some((3, 0)));
 
         let tags = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
-            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
         };
         assert_eq!(measured_walls(&tags(&[(EAVE_TAG, "5.8")])), Some(6));
         assert_eq!(
-            measured_storeys(&tags(&[(EAVE_TAG, "5.8"), ("building:levels", "2"), ("building", "house")])),
+            measured_storeys(&tags(&[
+                (EAVE_TAG, "5.8"),
+                ("building:levels", "2"),
+                ("building", "house")
+            ])),
             Some((3, 0))
         );
         // A house with its eaves at 2.9 m and its ridge 4.6 m over them: three rows of
         // wall, the row the eaves lie in, and four more to a top 8 blocks up.
-        let house = tags(&[(EAVE_TAG, "2.9"), ("roof:height", "4.6"), ("building:levels", "1")]);
-        assert_eq!((measured_walls(&house), measured_roof_rows(&house)), (Some(3), Some(4)));
+        let house = tags(&[
+            (EAVE_TAG, "2.9"),
+            ("roof:height", "4.6"),
+            ("building:levels", "1"),
+        ]);
+        assert_eq!(
+            (measured_walls(&house), measured_roof_rows(&house)),
+            (Some(3), Some(4))
+        );
         assert_eq!(measured_rise(&house), Some(4.6));
         // Its roof is left to Arnis' own pitch; a block of flats keeps the one measured.
         assert!(low_house(&house));
-        assert!(!low_house(&tags(&[(EAVE_TAG, "9.8"), ("roof:height", "4.4")])));
-        assert!(!low_house(&tags(&[(EAVE_TAG, "3.0"), ("roof:shape", "flat")])));
+        assert!(!low_house(&tags(&[
+            (EAVE_TAG, "9.8"),
+            ("roof:height", "4.4")
+        ])));
+        assert!(!low_house(&tags(&[
+            (EAVE_TAG, "3.0"),
+            ("roof:shape", "flat")
+        ])));
         // A flat roof's deck lies on the walls: a garage stays three rows, a block of
         // three storeys measured at 10.2 m is nine rows and its deck.
         let flat = |eave: &str, levels: &str| {
-            tags(&[(EAVE_TAG, eave), ("roof:shape", "flat"), ("building:levels", levels)])
+            tags(&[
+                (EAVE_TAG, eave),
+                ("roof:shape", "flat"),
+                ("building:levels", levels),
+            ])
         };
         assert_eq!(measured_walls(&flat("2.6", "1")), Some(3));
         assert_eq!(measured_walls(&flat("10.2", "3")), Some(9));
@@ -1689,8 +2012,14 @@ mod tests {
         assert_eq!(measured_rise(&flat("9.1", "3")), None);
         assert_eq!(measured_roof_rows(&flat("9.1", "3")), None);
         // A mapped height says more than the eaves, and a part keeps its place.
-        assert_eq!(measured_walls(&tags(&[(EAVE_TAG, "5.8"), ("height", "9")])), None);
-        assert_eq!(measured_walls(&tags(&[(EAVE_TAG, "5.8"), ("building:part", "yes")])), None);
+        assert_eq!(
+            measured_walls(&tags(&[(EAVE_TAG, "5.8"), ("height", "9")])),
+            None
+        );
+        assert_eq!(
+            measured_walls(&tags(&[(EAVE_TAG, "5.8"), ("building:part", "yes")])),
+            None
+        );
         assert_eq!(measured_walls(&tags(&[(EAVE_TAG, "0.2")])), None);
         assert_eq!(measured_storeys(&tags(&[("building:levels", "2")])), None);
     }
@@ -1730,7 +2059,10 @@ mod tests {
         let mut elements = vec![rect(1, 0, 0, 15, 10)];
         merge(
             &mut elements,
-            vec![measured_rect(2, 12, 3, "2.4"), measured_rect(3, 0, 12, "5.9")],
+            vec![
+                measured_rect(2, 12, 3, "2.4"),
+                measured_rect(3, 0, 12, "5.9"),
+            ],
             true,
         );
         assert_eq!(elements.len(), 1);
@@ -1755,7 +2087,11 @@ mod tests {
         assert_eq!(level_the_unmeasured(&mut town, 1.0), (1, 2, 2));
         assert_eq!(town[1].tags()[EAVE_TAG], "6.0");
         assert!(!town[2].tags().contains_key(EAVE_TAG));
-        assert_eq!(town[3].tags()[EAVE_TAG], "2.5", "an untyped building of 16 m2 is a shed");
+        assert_eq!(
+            town[3].tags()[EAVE_TAG],
+            "2.5",
+            "an untyped building of 16 m2 is a shed"
+        );
         assert!(!town[4].tags().contains_key(EAVE_TAG));
         // What a house is made of comes with it: the outline of house and carport is brick
         // like the house, and one whose halves differ takes neither.
@@ -1767,20 +2103,35 @@ mod tests {
             dk
         };
         let mut elements = vec![rect(1, 0, 0, 15, 10)];
-        merge(&mut elements, vec![made(2, 12, 3, "wood"), made(3, 0, 12, "brick")], true);
+        merge(
+            &mut elements,
+            vec![made(2, 12, 3, "wood"), made(3, 0, 12, "brick")],
+            true,
+        );
         assert_eq!(elements[0].tags()["building:material"], "brick");
         let mut elements = vec![rect(1, 0, 0, 20, 10)];
-        merge(&mut elements, vec![made(2, 0, 9, "wood"), made(3, 11, 9, "brick")], true);
+        merge(
+            &mut elements,
+            vec![made(2, 0, 9, "wood"), made(3, 11, 9, "brick")],
+            true,
+        );
         assert!(!elements[0].tags().contains_key("building:material"));
         let mut elements = vec![rect(1, 0, 0, 20, 10)];
-        merge(&mut elements, vec![made(2, 0, 9, "brick"), made(3, 11, 9, "brick")], true);
+        merge(
+            &mut elements,
+            vec![made(2, 0, 9, "brick"), made(3, 11, 9, "brick")],
+            true,
+        );
         assert_eq!(elements[0].tags()["building:material"], "brick");
         // Two houses mapped as one outline, neither most of it: it takes the one in the
         // middle by height, counted by the ground each covers. (Three would split it.)
         let mut elements = vec![rect(1, 0, 0, 30, 10)];
         merge(
             &mut elements,
-            vec![measured_rect(2, 0, 12, "3.0"), measured_rect(3, 12, 14, "6.1")],
+            vec![
+                measured_rect(2, 0, 12, "3.0"),
+                measured_rect(3, 12, 14, "6.1"),
+            ],
             true,
         );
         assert_eq!(elements.len(), 1);
@@ -1942,7 +2293,11 @@ mod tests {
             .all(|e| e.tags()["building:colour"] == "red"));
         assert_eq!(by_id(2)["building:levels"], "3");
         assert_eq!(by_id(3)["building"], "apartments");
-        assert_eq!(by_id(4)["building"], "house", "the register's own type wins");
+        assert_eq!(
+            by_id(4)["building"],
+            "house",
+            "the register's own type wins"
+        );
         // Each house says which block it was cut out of, and keeps a calm front.
         assert!(elements.iter().all(|e| block_of(e.tags()) == Some(1)));
         assert!(calm_front(by_id(2), 100_000, 1.0));
@@ -1979,26 +2334,55 @@ mod tests {
     #[test]
     fn a_register_house_is_known_by_its_ids() {
         let tags = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
-            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
         };
-        assert!(is_register_house(&tags(&[("building", "apartments"), ("arnis:bbr_id", "b")])));
-        assert!(is_register_house(&tags(&[("building", "yes"), ("arnis:geodanmark_id", "g")])));
+        assert!(is_register_house(&tags(&[
+            ("building", "apartments"),
+            ("arnis:bbr_id", "b")
+        ])));
+        assert!(is_register_house(&tags(&[
+            ("building", "yes"),
+            ("arnis:geodanmark_id", "g")
+        ])));
         assert!(!is_register_house(&tags(&[("building", "apartments")])));
     }
 
     #[test]
     fn a_light_grey_brick_house_is_built_in_light_render() {
         assert_eq!(painted((202, 202, 202), true), PALE_RENDER);
-        assert_eq!(painted((195, 202, 185), true), PALE_RENDER, "greyed by the sky first");
-        assert_eq!(painted((228, 228, 228), true), (228, 228, 228), "white stays white");
-        assert_eq!(painted((202, 202, 202), false), (202, 202, 202), "concrete stays grey");
-        assert_eq!(painted((240, 220, 180), true), (240, 220, 180), "cream stays cream");
+        assert_eq!(
+            painted((195, 202, 185), true),
+            PALE_RENDER,
+            "greyed by the sky first"
+        );
+        assert_eq!(
+            painted((228, 228, 228), true),
+            (228, 228, 228),
+            "white stays white"
+        );
+        assert_eq!(
+            painted((202, 202, 202), false),
+            (202, 202, 202),
+            "concrete stays grey"
+        );
+        assert_eq!(
+            painted((240, 220, 180), true),
+            (240, 220, 180),
+            "cream stays cream"
+        );
     }
 
     #[test]
     fn a_painted_wall_loses_the_sky_tint() {
         assert_eq!(without_sky((192, 212, 228)), (228, 228, 228));
-        assert_eq!(without_sky((240, 220, 180)), (240, 220, 180), "cream stays cream");
+        assert_eq!(
+            without_sky((240, 220, 180)),
+            (240, 220, 180),
+            "cream stays cream"
+        );
         assert_eq!(without_sky((250, 250, 250)), (250, 250, 250));
     }
 
@@ -2006,7 +2390,13 @@ mod tests {
     fn a_measured_facade_colour_keeps_brick_where_the_wall_is_brick() {
         use FacadeWall::*;
         // Slagelse's churches as the photos measured them: brick, with no material tag.
-        for church in [(214, 144, 90), (171, 125, 94), (196, 119, 64), (228, 162, 124), (242, 164, 96)] {
+        for church in [
+            (214, 144, 90),
+            (171, 125, 94),
+            (196, 119, 64),
+            (228, 162, 124),
+            (242, 164, 96),
+        ] {
             assert_eq!(facade_wall(church, false), RedBrick, "{church:?}");
         }
         // Sunlit brick reads pale: brick only where the building is known to be brick.
@@ -2017,11 +2407,21 @@ mod tests {
             assert_eq!(facade_wall(yellow, false), Paint, "{yellow:?}");
         }
         // Cream render is paint, not yellow brick: Nytorv's pale fronts in Slagelse.
-        for cream in [(220, 212, 190), (209, 194, 169), (222, 209, 168), (227, 227, 188)] {
+        for cream in [
+            (220, 212, 190),
+            (209, 194, 169),
+            (222, 209, 168),
+            (227, 227, 188),
+        ] {
             assert_eq!(facade_wall(cream, true), Paint, "{cream:?}");
         }
         // Teglværksgade in Aarhus, red brick the low sun washed out: brick still.
-        for washed in [(210, 168, 154), (203, 182, 176), (195, 164, 164), (234, 199, 183)] {
+        for washed in [
+            (210, 168, 154),
+            (203, 182, 176),
+            (195, 164, 164),
+            (234, 199, 183),
+        ] {
             assert_eq!(facade_wall(washed, true), RedBrick, "{washed:?}");
         }
         // A faint pink at full brightness is a white wall, and so is a pale blue one.
@@ -2033,7 +2433,12 @@ mod tests {
         // third of saturation, white garages under the sky.
         assert_eq!(facade_wall((116, 114, 118), true), Unreadable);
         assert_eq!(facade_wall((193, 172, 174), true), Unreadable);
-        for pale in [(185, 183, 179), (196, 202, 188), (199, 181, 189), (142, 146, 160)] {
+        for pale in [
+            (185, 183, 179),
+            (196, 202, 188),
+            (199, 181, 189),
+            (142, 146, 160),
+        ] {
             assert_eq!(facade_wall(pale, true), Paint, "{pale:?}");
         }
         assert_eq!(facade_wall((169, 214, 222), true), Paint);
@@ -2042,7 +2447,12 @@ mod tests {
         assert_eq!(facade_wall((104, 111, 112), true), Unreadable);
         assert_eq!(facade_wall((104, 111, 112), false), Paint);
         // Plain paint and render stay, on a brick house too.
-        for painted in [(255, 255, 255), (242, 247, 244), (208, 202, 189), (228, 173, 82)] {
+        for painted in [
+            (255, 255, 255),
+            (242, 247, 244),
+            (208, 202, 189),
+            (228, 173, 82),
+        ] {
             assert_eq!(facade_wall(painted, true), Paint, "{painted:?}");
         }
         // Sky in glass, a tree in front, a wall in deep shadow.
@@ -2055,19 +2465,45 @@ mod tests {
     #[test]
     fn a_measured_roof_colour_must_be_one_a_roof_can_have() {
         // Orange and dark red tile, grey slate and blue-grey zinc are roofs.
-        for roof in [(189, 97, 28), (110, 49, 44), (139, 130, 130), (114, 129, 143), (43, 37, 44)] {
+        for roof in [
+            (189, 97, 28),
+            (110, 49, 44),
+            (139, 130, 130),
+            (114, 129, 143),
+            (43, 37, 44),
+        ] {
             assert!(roof_colour_reads(roof), "{roof:?}");
         }
         // A tree over the roof, a violet shadow, and roofs in deep shade in Slagelse's centre.
-        for odd in [(106, 134, 100), (91, 115, 72), (87, 42, 77), (135, 78, 115), (24, 39, 56), (57, 30, 13)] {
+        for odd in [
+            (106, 134, 100),
+            (91, 115, 72),
+            (87, 42, 77),
+            (135, 78, 115),
+            (24, 39, 56),
+            (57, 30, 13),
+        ] {
             assert!(!roof_colour_reads(odd), "{odd:?}");
         }
         // Clay tile is warm, or black without a tint; grey, blue and tinted dark readings
         // of it are shade.
-        for tile in [(189, 97, 28), (164, 105, 61), (98, 49, 22), (182, 169, 121), (43, 37, 44)] {
+        for tile in [
+            (189, 97, 28),
+            (164, 105, 61),
+            (98, 49, 22),
+            (182, 169, 121),
+            (43, 37, 44),
+        ] {
             assert!(clay_tile_tone(tile), "{tile:?}");
         }
-        for shade in [(81, 98, 102), (114, 129, 143), (139, 130, 130), (101, 108, 106), (42, 27, 20), (39, 53, 62)] {
+        for shade in [
+            (81, 98, 102),
+            (114, 129, 143),
+            (139, 130, 130),
+            (101, 108, 106),
+            (42, 27, 20),
+            (39, 53, 62),
+        ] {
             assert!(!clay_tile_tone(shade), "{shade:?}");
         }
     }
@@ -2083,12 +2519,19 @@ mod tests {
         let house = tags(&[("building", "detached"), ("arnis:bbr_id", "b")]);
         assert!(calm_front(&house, 120, 1.0));
         assert!(calm_front(&house, 200, 1.0));
-        assert!(!calm_front(&house, 201, 1.0), "a long front carries its dressing");
+        assert!(
+            !calm_front(&house, 201, 1.0),
+            "a long front carries its dressing"
+        );
         // Half scale: the same house covers a quarter of the blocks.
         assert!(calm_front(&house, 50, 0.5) && !calm_front(&house, 51, 0.5));
         // OSM alone, a sight, a church and a building part are left to upstream.
         assert!(!calm_front(&tags(&[("building", "house")]), 120, 1.0));
-        for extra in [("historic", "yes"), ("heritage", "2"), ("tourism", "museum")] {
+        for extra in [
+            ("historic", "yes"),
+            ("heritage", "2"),
+            ("tourism", "museum"),
+        ] {
             let sight = tags(&[("building", "yes"), ("arnis:geodanmark_id", "g"), extra]);
             assert!(!calm_front(&sight, 120, 1.0), "{extra:?}");
         }
@@ -2118,17 +2561,29 @@ mod tests {
         // Two small houses cover a sixth of the building: it is not a block of them.
         let mut elements = vec![rect(1, 0, 0, 30, 10)];
         assert_eq!(
-            merge(&mut elements, vec![building(2, 0, 0, 5), building(3, 10, 0, 5)], true),
+            merge(
+                &mut elements,
+                vec![building(2, 0, 0, 5), building(3, 10, 0, 5)],
+                true
+            ),
             (0, 0, 2)
         );
         assert_eq!(ids(&elements), [1]);
         let mut church = vec![tag(rect(1, 0, 0, 20, 10), "building", "church")];
-        merge(&mut church, vec![building(2, 0, 0, 10), building(3, 10, 0, 10)], true);
+        merge(
+            &mut church,
+            vec![building(2, 0, 0, 10), building(3, 10, 0, 10)],
+            true,
+        );
         assert_eq!(ids(&church), [1]);
         // Overture footprints never split an OSM building.
         let mut overture = vec![rect(1, 0, 0, 20, 10)];
         assert_eq!(
-            merge(&mut overture, vec![building(2, 0, 0, 10), building(3, 10, 0, 10)], false),
+            merge(
+                &mut overture,
+                vec![building(2, 0, 0, 10), building(3, 10, 0, 10)],
+                false
+            ),
             (0, 0, 2)
         );
     }
@@ -2138,18 +2593,30 @@ mod tests {
         // House 3 lies half in the block and half in its neighbour: only house 2 is the
         // block's, and one house is not enough.
         let mut elements = vec![rect(1, 0, 0, 20, 10), rect(9, 20, 0, 10, 10)];
-        merge(&mut elements, vec![building(2, 0, 0, 10), building(3, 15, 0, 10)], true);
+        merge(
+            &mut elements,
+            vec![building(2, 0, 0, 10), building(3, 15, 0, 10)],
+            true,
+        );
         assert_eq!(ids(&elements), [1, 9]);
     }
 
     #[test]
     fn stacked_register_houses_or_a_house_with_its_annex_leave_the_osm_building_alone() {
         let mut elements = vec![rect(1, 0, 0, 20, 10)];
-        let houses = vec![building(2, 0, 0, 10), building(3, 0, 0, 10), building(4, 10, 0, 10)];
+        let houses = vec![
+            building(2, 0, 0, 10),
+            building(3, 0, 0, 10),
+            building(4, 10, 0, 10),
+        ];
         assert_eq!(merge(&mut elements, houses, true), (0, 0, 3));
         assert_eq!(ids(&elements), [1]);
         let mut elements = vec![rect(1, 0, 0, 40, 10)];
-        let houses = vec![rect(2, 0, 0, 32, 10), rect(3, 32, 0, 4, 10), rect(4, 36, 0, 4, 10)];
+        let houses = vec![
+            rect(2, 0, 0, 32, 10),
+            rect(3, 32, 0, 4, 10),
+            rect(4, 36, 0, 4, 10),
+        ];
         merge(&mut elements, houses, true);
         assert_eq!(ids(&elements), [1]);
     }
@@ -2166,7 +2633,11 @@ mod tests {
         assert_eq!(ids(&elements), [1]);
         // Nor are two houses and a lean-to under the smallest house size.
         let mut elements = vec![rect(1, 0, 0, 25, 10)];
-        let houses = vec![building(2, 0, 0, 10), building(3, 10, 0, 10), rect(4, 20, 0, 4, 5)];
+        let houses = vec![
+            building(2, 0, 0, 10),
+            building(3, 10, 0, 10),
+            rect(4, 20, 0, 4, 5),
+        ];
         merge(&mut elements, houses, true);
         assert_eq!(ids(&elements), [1]);
     }

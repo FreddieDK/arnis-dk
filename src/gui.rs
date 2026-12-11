@@ -3242,6 +3242,7 @@ fn gui_start_generation(
                 lidar_max_mb,
                 overture: overture_enabled,
                 danish_buildings: std::env::var_os("ARNIS_DK_BUILDINGS").map(PathBuf::from),
+                landmarks_dir: std::env::var_os("ARNIS_DK_LANDMARKS").map(PathBuf::from),
                 // Auto picks whichever transport is cheaper for the area. The
                 // two are not bit-identical - tiles quantise coordinates to a
                 // 0.4 m lattice and keep the largest ring of a multipolygon the

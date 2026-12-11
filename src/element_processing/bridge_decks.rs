@@ -730,7 +730,10 @@ fn plan_piers(
     }
     let hangs = |p: &MemberPath, x: i32, z: i32| match &p.info.cable_span {
         Some(span) => span.suspends(x, z),
-        None => p.info.cable_pylons.is_some(),
+        None => p
+            .info
+            .held_by_stays(x, z)
+            .unwrap_or(p.info.cable_pylons.is_some()),
     };
     // Position along the structure, and the stations piers stand at.
     let along = |p: &MemberPath, i: usize| -> f32 {

@@ -53,6 +53,9 @@ const LOWER_DECK_GAP: i32 = STACKED_DECK_HEADROOM - 1;
 const TOWER_PASS_MARGIN: i32 = 12;
 /// Lesser piers this close (metres) to a structure can end its side spans.
 const SIDE_PIER_REACH_M: f64 = 30.0;
+/// Arnis-DK: a mapped stay tower's stays reach this many times its height over the deck along
+/// the deck each way, as a cable-stayed bridge's fans do.
+const STAY_REACH_PER_HEIGHT: f64 = 2.0;
 /// A same-named approach this close (metres) to a mapped tower belongs to its bridge.
 const APPROACH_REACH_M: f64 = 1500.0;
 /// Rows a deck's own structure reaches below its surface.
@@ -81,9 +84,34 @@ pub struct BridgeMemberInfo {
     pub cable_pylons: Option<Vec<(i32, i32)>>,
     // Cables hung from towers mapped in OSM; where set, piers stand only outside it.
     pub cable_span: Option<Arc<CableSpan>>,
+    // Arnis-DK: each tower in `cable_pylons` where the towers are mapped buildings, so the
+    // stays hang from them and no tower of its own is drawn.
+    pub cable_tops: Option<Vec<StayTower>>,
+}
+
+/// Arnis-DK: a mapped tower a cable-stayed deck hangs from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StayTower {
+    /// The tower's top Y.
+    pub top: i32,
+    /// How far along the deck its stays reach; past them the deck stands on piers.
+    pub reach: i32,
+    /// Its stays hang in one plane down the middle, from a single top
+    /// (`bridge_towers::MappedTower::central`).
+    pub central: bool,
 }
 
 impl BridgeMemberInfo {
+    /// Arnis-DK: whether the stays of a mapped tower hold the deck at (x, z); `None` where no
+    /// mapped stay tower carries this member.
+    pub fn held_by_stays(&self, x: i32, z: i32) -> Option<bool> {
+        let tops = self.cable_tops.as_ref()?;
+        let points = self.cable_pylons.as_ref()?;
+        Some(points.iter().zip(tops).any(|(&(px, pz), tower)| {
+            i64::from(x - px).pow(2) + i64::from(z - pz).pow(2) <= i64::from(tower.reach).pow(2)
+        }))
+    }
+
     /// Deck Y at centerline cell `tds`; cells past the end keep the last value.
     pub fn y_at(&self, tds: usize) -> i32 {
         self.ys
@@ -286,6 +314,14 @@ impl BridgeStructureMap {
 
     pub fn lookup_member(&self, way_id: u64) -> Option<&BridgeMemberInfo> {
         self.members.get(&way_id)
+    }
+
+    /// Arnis-DK: whether the stays of a mapped tower hold a deck at (x, z), so a rail deck
+    /// there leaves the stays and the piers to the road deck beside it.
+    pub fn held_by_stays(&self, x: i32, z: i32) -> bool {
+        self.members
+            .values()
+            .any(|m| m.held_by_stays(x, z) == Some(true))
     }
 
     pub fn lookup_ramp(&self, way_id: u64) -> Option<&BridgeRampInfo> {
@@ -634,7 +670,22 @@ impl BridgeStructureMap {
             if terrain.iter().all(Vec::is_empty) {
                 continue;
             }
-            let group_style = majority_style(group_indices, &bridge_ways, outlines);
+            let mut group_style = majority_style(group_indices, &bridge_ways, outlines);
+            // Arnis-DK: a long crossing is mapped in pieces, its approach viaducts outnumbering
+            // the span between the towers, as on the Great Belt's East Bridge and at Farø. A
+            // suspended or cable-stayed piece passing a mapped tower makes the whole structure
+            // one; only the pieces under its cables hang from them.
+            for cabled in [BridgeStyle::Suspension, BridgeStyle::CableStayed] {
+                if group_style != cabled
+                    && group_style != BridgeStyle::Suspension
+                    && group_indices.iter().any(|&i| {
+                        resolve_bridge_style_with_outline(bridge_ways[i], outlines) == cabled
+                            && passes_tower(bridge_ways[i])
+                    })
+                {
+                    group_style = cabled;
+                }
+            }
             let design =
                 DeckDesign::pick(group_style, group_indices.iter().map(|&i| bridge_ways[i]));
 
@@ -996,6 +1047,17 @@ impl BridgeStructureMap {
                                 capped.max((over as f32).min(reachable(u, MAX_CLEARANCE_SLOPE)));
                         }
                     }
+                    // Arnis-DK: a deck the elevation data measured stays at that height; the
+                    // terrain under it was sunk to the water. By a mapped tower it stands clear
+                    // for ships where nothing was measured (`tower_deck`).
+                    if let Some(deck) = editor
+                        .measured_deck(x, z)
+                        .or_else(|| tower_deck(&mapped.towers, editor, x, z))
+                        .filter(|&d| d > need)
+                    {
+                        need = deck;
+                        capped = capped.max(deck as f32);
+                    }
                     // Clear the water crossed where the climb allows; a lower bump wouldn't pass it.
                     let reach = reachable(u, 1.0 / water_run);
                     let water = editor.get_water_level(x, z);
@@ -1297,15 +1359,62 @@ impl BridgeStructureMap {
                         .any(|t| dist2((x, z), (t.x, t.z)) <= approach_reach)
                 });
 
+            // Arnis-DK: the towers of a cable-stayed bridge mapped in OSM, which carry its stays.
+            let stay_towers: Vec<&bridge_towers::MappedTower> =
+                if group_style == BridgeStyle::CableStayed {
+                    let reach = i64::from(
+                        way_half_width_max(group_indices, &bridge_ways, scale) + TOWER_PASS_MARGIN,
+                    )
+                    .pow(2);
+                    mapped
+                        .towers
+                        .iter()
+                        .filter(|t| {
+                            cells
+                                .iter()
+                                .flatten()
+                                .any(|&(x, z)| dist2((x, z), (t.x, t.z)) <= reach)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
             // One pylon set per cable structure, from its longest way.
             let mut cable_carriers: Vec<usize> = Vec::new();
             let mut pylon_points: Vec<(i32, i32)> = Vec::new();
+            let mut pylon_tops: Option<Vec<(i32, bool)>> = None;
             if let Some(span) = &cable_span {
                 pylon_points = towers.iter().map(|(_, t)| (t.x, t.z)).collect();
                 cable_carriers = group_indices
                     .iter()
                     .copied()
                     .filter(|&i| cells_suspended(&cells, group_indices, i, span))
+                    .collect();
+            } else if !stay_towers.is_empty() {
+                // The stays hang from the mapped towers, which stand as buildings of their own.
+                pylon_points = stay_towers.iter().map(|t| (t.x, t.z)).collect();
+                pylon_tops = Some(stay_towers.iter().map(|t| (t.top_y, t.central)).collect());
+                // Every way the stays can reach, not only those passing a tower: a way
+                // may end beside one, as Storstrømsvej does at Dronning Margrethe II's Bro.
+                let reachable = |m: usize| {
+                    stay_towers.iter().any(|t| {
+                        let tall = (t.top_y - editor.get_ground_level(t.x, t.z)).max(0);
+                        let reach = (f64::from(tall) * STAY_REACH_PER_HEIGHT) as i64;
+                        cells[m]
+                            .iter()
+                            .any(|&xz| dist2(xz, (t.x, t.z)) <= reach * reach)
+                    })
+                };
+                cable_carriers = group_indices
+                    .iter()
+                    .enumerate()
+                    .filter(|&(m, &i)| {
+                        reachable(m)
+                            && resolve_bridge_style_with_outline(bridge_ways[i], outlines)
+                                == BridgeStyle::CableStayed
+                    })
+                    .map(|(_, &i)| i)
                     .collect();
             } else if matches!(
                 group_style,
@@ -1385,6 +1494,38 @@ impl BridgeStructureMap {
                         }
                     }
                 }
+                // Arnis-DK: each mapped stay tower's top and how far its stays reach along the
+                // deck, from its height over the deck here.
+                let stay_tops: Option<Vec<StayTower>> = pylon_tops
+                    .as_ref()
+                    .filter(|_| cable_carriers.contains(&idx))
+                    .map(|tops| {
+                        pylon_points
+                            .iter()
+                            .zip(tops)
+                            .map(|(&point, &(top, central))| {
+                                let deck = cells[m]
+                                    .iter()
+                                    .zip(&member_ys[m])
+                                    .min_by_key(|(&xz, _)| dist2(xz, point))
+                                    .map_or(top, |(_, &y)| y);
+                                let reach = f64::from((top - deck).max(0)) * STAY_REACH_PER_HEIGHT;
+                                // Between two towers the whole span hangs: each fan reaches
+                                // at least halfway to the next tower.
+                                let half_gap = pylon_points
+                                    .iter()
+                                    .filter(|&&other| other != point)
+                                    .map(|&other| (dist2(other, point) as f64).sqrt() / 2.0 + 1.0)
+                                    .reduce(f64::min)
+                                    .unwrap_or(0.0);
+                                StayTower {
+                                    top,
+                                    reach: reach.max(half_gap).round() as i32,
+                                    central,
+                                }
+                            })
+                            .collect()
+                    });
                 members.insert(
                     way.id,
                     BridgeMemberInfo {
@@ -1394,6 +1535,7 @@ impl BridgeStructureMap {
                         end_is_group_boundary: is_edge(end_xz),
                         structure,
                         cable_pylons: cable_carriers.contains(&idx).then(|| pylon_points.clone()),
+                        cable_tops: stay_tops,
                         cable_span: cable_span
                             .as_ref()
                             .filter(|_| cable_carriers.contains(&idx))
@@ -1593,18 +1735,24 @@ impl BridgeStructureMap {
                 };
                 let start_internal = internal(0);
                 let end_internal = internal(way.nodes.len() - 1);
+                let mut profile =
+                    railways::rail_bridge_profile(&terrain, level, start_internal, end_internal);
+                let measured: Vec<Option<i32>> = cells
+                    .iter()
+                    .map(|&(x, z)| {
+                        editor
+                            .measured_deck(x, z)
+                            .or_else(|| tower_deck(&mapped.towers, editor, x, z))
+                    })
+                    .collect();
+                raise_to_measured_deck(&mut profile, &measured);
                 rail_decks.insert(
                     way.id,
                     RailDeck::Own(OwnRailDeck {
                         ys: railways::fit_rail_deck(
                             &cells,
                             &terrain,
-                            railways::rail_bridge_profile(
-                                &terrain,
-                                level,
-                                start_internal,
-                                end_internal,
-                            ),
+                            profile,
                             [start_internal, end_internal],
                         ),
                         start_is_boundary: !start_internal,
@@ -1623,6 +1771,58 @@ impl BridgeStructureMap {
         }
     }
 }
+
+/// Arnis-DK: a rail deck over water rises to the deck height measured there, as a road deck
+/// does, reaching it at `MEASURED_DECK_GRADE`: on Dronning Margrethe II's Bro the track and
+/// the road share one deck, and the track ran six blocks under the road.
+fn raise_to_measured_deck(profile: &mut [i32], measured: &[Option<i32>]) {
+    let n = profile.len().min(measured.len());
+    let mut lift: Vec<f64> = (0..n)
+        .map(|k| measured[k].map_or(f64::MIN, f64::from))
+        .collect();
+    for k in 1..n {
+        lift[k] = lift[k].max(lift[k - 1] - MEASURED_DECK_GRADE);
+    }
+    for k in (0..n.saturating_sub(1)).rev() {
+        lift[k] = lift[k].max(lift[k + 1] - MEASURED_DECK_GRADE);
+    }
+    for k in 0..n {
+        if lift[k] > f64::from(profile[k]) {
+            profile[k] = lift[k].floor() as i32;
+        }
+    }
+}
+
+/// How fast a rail deck climbs to a measured deck height, in blocks per block.
+const MEASURED_DECK_GRADE: f64 = 0.25;
+
+/// Arnis-DK: the deck height a mapped bridge tower asks for at (x, z), where the elevation
+/// data has none, as on Dronning Margrethe II's Bro, which is newer than it: a cable-stayed or
+/// suspension deck stands at about a quarter of its towers' height over the water (Farø, the
+/// new Storstrøm bridge and the East Bridge alike), and falls away from them along the deck
+/// at `TOWER_DECK_FALL`. None away from every tower.
+fn tower_deck(
+    towers: &[bridge_towers::MappedTower],
+    editor: &WorldEditor,
+    x: i32,
+    z: i32,
+) -> Option<i32> {
+    let water = editor.get_water_level(x, z);
+    towers
+        .iter()
+        .filter_map(|t| {
+            let tall = (t.top_y - water) as f32;
+            let off = ((x - t.x) as f32).hypot((z - t.z) as f32);
+            let y = water as f32 + TOWER_DECK_SHARE * tall - off * TOWER_DECK_FALL;
+            (tall > 0.0 && y > water as f32).then(|| y.floor() as i32)
+        })
+        .max()
+}
+
+/// A tower's deck stands this share of its height over the water.
+const TOWER_DECK_SHARE: f32 = 0.26;
+/// And falls this many blocks per block away from it along the deck.
+const TOWER_DECK_FALL: f32 = 0.0125;
 
 fn majority_style(
     group_indices: &[usize],
@@ -3068,6 +3268,70 @@ mod tests {
     fn ys(structures: &BridgeStructureMap, id: u64) -> Vec<i32> {
         let member = structures.lookup_member(id).expect("member exists");
         (0..member.ys.len()).map(|i| member.y_at(i)).collect()
+    }
+
+    #[test]
+    fn a_rail_deck_rises_to_the_deck_measured_over_the_water() {
+        let mut profile = vec![10; 100];
+        let mut measured = vec![None; 100];
+        for m in measured.iter_mut().take(55).skip(45) {
+            *m = Some(20);
+        }
+        raise_to_measured_deck(&mut profile, &measured);
+        assert!(profile[45..55].iter().all(|&y| y == 20));
+        // It climbs there one block in four, and keeps its own level further off.
+        assert!(profile.windows(2).all(|w| (w[1] - w[0]).abs() <= 1));
+        assert_eq!(profile[0], 10);
+        assert_eq!(profile[99], 10);
+        assert_eq!(profile[41], 19);
+    }
+
+    #[test]
+    fn a_suspension_bridge_mapped_in_pieces_hangs_from_its_towers() {
+        // Two approach viaducts and the span between the towers, as the East Bridge is mapped:
+        // the approaches outnumber the span, which only its outline calls a suspension bridge.
+        let approach_a = way_with(1, ROAD_BRIDGE, &[(5, 50), (25, 50)]);
+        let span = way_with(2, ROAD_BRIDGE, &[(25, 50), (75, 50)]);
+        let approach_b = way_with(3, ROAD_BRIDGE, &[(75, 50), (95, 50)]);
+        let outline = way_with(
+            4,
+            &[("man_made", "bridge"), ("bridge:structure", "suspension")],
+            &[(24, 44), (76, 44), (76, 56), (24, 56), (24, 44)],
+        );
+        let tower = |id: u64, x: i32| {
+            way_with(
+                id,
+                &[
+                    ("building", "service"),
+                    ("bridge:support", "pylon"),
+                    ("height", "60"),
+                ],
+                &[
+                    (x - 1, 43),
+                    (x + 1, 43),
+                    (x + 1, 57),
+                    (x - 1, 57),
+                    (x - 1, 43),
+                ],
+            )
+        };
+        let (structures, _) = structures_over(
+            &[
+                approach_a,
+                span,
+                approach_b,
+                outline,
+                tower(5, 30),
+                tower(6, 70),
+            ],
+            |_| 0.0,
+        );
+        let member = structures.lookup_member(2).expect("the span is a deck");
+        assert_eq!(member.style, BridgeStyle::Suspension);
+        assert!(
+            member.cable_span.is_some(),
+            "the span hangs from the towers"
+        );
     }
 
     #[test]

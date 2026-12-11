@@ -59,6 +59,12 @@ impl StructureSchematic {
 }
 
 /// Map a Minecraft block-state string to a block + parsed properties; None for air/unmodeled.
+/// The block a structure file names, as `map_structure_block` maps it (a landmark folder's
+/// interior markers).
+pub(crate) fn block_named(name: &str) -> Option<Block> {
+    map_structure_block(name).map(|b| b.block)
+}
+
 fn map_structure_block(name: &str) -> Option<BlockWithProperties> {
     let base = name
         .split('[')
@@ -122,6 +128,7 @@ fn map_structure_block(name: &str) -> Option<BlockWithProperties> {
         "bamboo_stairs" => BAMBOO_STAIRS,
         "bamboo_slab" => BAMBOO_SLAB,
         "yellow_terracotta" => YELLOW_TERRACOTTA,
+        "orange_terracotta" => ORANGE_TERRACOTTA,
         "black_stained_glass" => BLACK_STAINED_GLASS,
         "chiseled_polished_blackstone" => CHISELED_POLISHED_BLACKSTONE,
         "chiseled_deepslate" => CHISELED_DEEPSLATE,
@@ -395,6 +402,17 @@ fn map_structure_block(name: &str) -> Option<BlockWithProperties> {
         "spruce_wood" => SPRUCE_LOG,
         // New York landmark blocks; a door's half comes with its state.
         "bricks" => BRICK,
+        // Arnis-DK: Rundetårn's ramp and copper dome.
+        "brick_slab" => BRICK_SLAB,
+        "terracotta" => TERRACOTTA,
+        // Arnis-DK: the glass of ARoS' rainbow panorama.
+        "red_stained_glass" => RED_STAINED_GLASS,
+        "orange_stained_glass" => ORANGE_STAINED_GLASS,
+        "yellow_stained_glass" => YELLOW_STAINED_GLASS,
+        "lime_stained_glass" => LIME_STAINED_GLASS,
+        "cyan_stained_glass" => CYAN_STAINED_GLASS,
+        "light_blue_stained_glass" => LIGHT_BLUE_STAINED_GLASS,
+        "blue_stained_glass" => BLUE_STAINED_GLASS,
         "dark_oak_door" => DARK_OAK_DOOR_LOWER,
         "deepslate_tile_stairs" => DEEPSLATE_TILE_STAIRS,
         "dripstone_block" => DRIPSTONE_BLOCK,
@@ -404,6 +422,11 @@ fn map_structure_block(name: &str) -> Option<BlockWithProperties> {
         "pale_oak_fence" => PALE_OAK_FENCE,
         "polished_granite_stairs" => POLISHED_GRANITE_STAIRS,
         "blue_wool" => BLUE_WOOL,
+        "blue_concrete" => BLUE_CONCRETE,
+        "yellow_concrete" => YELLOW_CONCRETE,
+        "green_concrete" => GREEN_CONCRETE,
+        "brown_terracotta" => BROWN_TERRACOTTA,
+        "brick_wall" => BRICK_WALL,
         "red_wool" => RED_WOOL,
         "white_wool" => WHITE_WOOL,
         "white_terracotta" => WHITE_TERRACOTTA,

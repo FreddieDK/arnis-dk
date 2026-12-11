@@ -1247,7 +1247,170 @@ const LANDMARKS: &[Landmark] = &[
         shared_walls: None,
         turn: Some(0.0),
     },
+    // Arnis-DK: the Danish landmarks are read from a folder kept outside this repository
+    // (`--landmarks-dir`, `ARNIS_DK_LANDMARKS`; see README and `load_folder`).
 ];
+
+/// Arnis-DK: landmarks read at start from a folder kept outside this repository
+/// (`--landmarks-dir`, or `ARNIS_DK_LANDMARKS`), after the bundled ones. The Danish landmark
+/// models live in such a folder, a private repository of their own (see README).
+static FOLDER: std::sync::OnceLock<Vec<&'static Landmark>> = std::sync::OnceLock::new();
+
+/// The bundled landmarks, then those read from a folder.
+fn every_landmark() -> impl Iterator<Item = &'static Landmark> {
+    LANDMARKS
+        .iter()
+        .chain(FOLDER.get().into_iter().flatten().copied())
+}
+
+/// A folder's `landmarks.json`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FolderFile {
+    version: u32,
+    landmarks: Vec<FolderEntry>,
+}
+
+/// One landmark in a folder, as a bundled entry describes it. `schem` and `shared_walls` name
+/// `.schem` files relative to `landmarks.json`; `notes` say where the measurements came from.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FolderEntry {
+    name: String,
+    #[serde(default)]
+    qid: String,
+    #[serde(default)]
+    osm_ids: Vec<(String, u64)>,
+    schem: String,
+    #[serde(default)]
+    placement: FolderPlacement,
+    #[serde(default)]
+    shared_walls: Option<String>,
+    lat: f64,
+    lon: f64,
+    anchor_x: f64,
+    anchor_z: f64,
+    ground_y: i32,
+    #[serde(default)]
+    ground_offset: i32,
+    #[serde(default)]
+    ground_overlap: i32,
+    #[serde(default)]
+    interior_marker: Vec<String>,
+    suppress_half_x: f64,
+    suppress_half_z: f64,
+    reach_m: i32,
+    height: i32,
+    #[serde(default)]
+    turn: Option<f64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    notes: Vec<String>,
+}
+
+/// How a folder's model stands: as `Source::Schem`, `Source::SchemOnTerrain` or `Source::Terrain`.
+#[derive(serde::Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum FolderPlacement {
+    #[default]
+    Schem,
+    SchemOnTerrain,
+    Terrain,
+}
+
+/// Reads the landmarks in `dir` once, for every later world; returns how many there are.
+pub fn load_folder(dir: &std::path::Path) -> Result<usize, String> {
+    let loaded = read_folder(dir)?;
+    let count = loaded.len();
+    FOLDER
+        .set(loaded)
+        .map_err(|_| "the landmark folder was already read".to_string())?;
+    Ok(count)
+}
+
+/// `dir`'s landmarks. Each anchor must be a whole cell: `model_spots` reads a world column at
+/// its middle, so anchor C puts the model's block C on the anchor point's own cell (C + 0.5
+/// would put it a cell west and north). The rest of the bundled entries' rules (heights, anchors
+/// inside the model, known blocks) are checked by the tests with `ARNIS_DK_LANDMARKS` set.
+fn read_folder(dir: &std::path::Path) -> Result<Vec<&'static Landmark>, String> {
+    let path = dir.join("landmarks.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file: FolderFile =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if file.version != 1 {
+        return Err(format!(
+            "{}: version {} is not 1",
+            path.display(),
+            file.version
+        ));
+    }
+    let mut names: HashSet<String> = LANDMARKS.iter().map(|l| l.name.to_string()).collect();
+    let mut loaded = Vec::with_capacity(file.landmarks.len());
+    for entry in file.landmarks {
+        if !names.insert(entry.name.clone()) {
+            return Err(format!("landmark {} is named twice", entry.name));
+        }
+        if entry.anchor_x.fract() != 0.0 || entry.anchor_z.fract() != 0.0 {
+            return Err(format!("{}: its anchor is not a whole cell", entry.name));
+        }
+        loaded.push(folder_landmark(dir, entry)?);
+    }
+    Ok(loaded)
+}
+
+/// One folder entry as a landmark, its files read and kept for the rest of the run.
+fn folder_landmark(dir: &std::path::Path, e: FolderEntry) -> Result<&'static Landmark, String> {
+    let name = e.name;
+    let read = |file: &str| -> Result<&'static [u8], String> {
+        let path = dir.join(file);
+        let bytes = std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        Ok(Box::leak(bytes.into_boxed_slice()))
+    };
+    let bytes = read(&e.schem)?;
+    let model = match e.placement {
+        FolderPlacement::Schem => Source::Schem(bytes),
+        FolderPlacement::SchemOnTerrain => Source::SchemOnTerrain(bytes),
+        FolderPlacement::Terrain => Source::Terrain(bytes),
+    };
+    let mut osm_ids = Vec::with_capacity(e.osm_ids.len());
+    for (kind, id) in e.osm_ids {
+        let kind: &'static str = match kind.as_str() {
+            "node" => "node",
+            "way" => "way",
+            "relation" => "relation",
+            other => return Err(format!("{name}: no element type {other}")),
+        };
+        osm_ids.push((kind, id));
+    }
+    let mut interior_marker = Vec::with_capacity(e.interior_marker.len());
+    for block in &e.interior_marker {
+        interior_marker.push(
+            crate::structures::schematic::block_named(block)
+                .ok_or_else(|| format!("{name}: no block {block}"))?,
+        );
+    }
+    let shared_walls = e.shared_walls.as_deref().map(read).transpose()?;
+    Ok(Box::leak(Box::new(Landmark {
+        name: Box::leak(name.into_boxed_str()),
+        qid: Box::leak(e.qid.into_boxed_str()),
+        osm_ids: Box::leak(osm_ids.into_boxed_slice()),
+        model,
+        lat: e.lat,
+        lon: e.lon,
+        anchor_x: e.anchor_x,
+        anchor_z: e.anchor_z,
+        ground_y: e.ground_y,
+        ground_offset: e.ground_offset,
+        interior_marker: Box::leak(interior_marker.into_boxed_slice()),
+        ground_overlap: e.ground_overlap,
+        suppress_half_x: e.suppress_half_x,
+        suppress_half_z: e.suppress_half_z,
+        reach_m: e.reach_m,
+        height: e.height,
+        shared_walls,
+        turn: e.turn,
+    })))
+}
 
 /// A landmark resolved to a spot in this world.
 pub struct LandmarkPlacement {
@@ -1312,8 +1475,7 @@ pub fn tall_models_in(
                 && landmark.lon - reach / lon_m <= b.max().lng()
         })
     };
-    LANDMARKS
-        .iter()
+    every_landmark()
         .filter(|l| rotation.is_none_or(|r| l.fits(r)) && (in_data(l) || in_reach(l)))
         .map(|l| crate::elevation::TallModel {
             lat: l.lat,
@@ -1325,7 +1487,7 @@ pub fn tall_models_in(
 
 /// Whether a bundled landmark model stands for this Wikidata QID.
 pub fn has_landmark(qid: &str) -> bool {
-    LANDMARKS.iter().any(|l| l.is_qid(qid))
+    every_landmark().any(|l| l.is_qid(qid))
 }
 
 impl Landmark {
@@ -1374,7 +1536,7 @@ pub fn prescan(
         };
     }
 
-    for landmark in LANDMARKS.iter().filter(|l| l.fits(args.rotation)) {
+    for landmark in every_landmark().filter(|l| l.fits(args.rotation)) {
         let Some((world_x, world_z)) = world_anchor(landmark.lat, landmark.lon, llbbox, args)
         else {
             continue;
@@ -1482,6 +1644,17 @@ fn suppressed_by(
         let (mx, mz) = to_model_xz(placement, args, x as f64, z as f64);
         if (mx - landmark.anchor_x).abs() <= landmark.suppress_half_x
             && (mz - landmark.anchor_z).abs() <= landmark.suppress_half_z
+        {
+            out.insert(key);
+            continue;
+        }
+        // Arnis-DK: Overture's footprints found in aerial photos take a tall landmark's shadow
+        // for a building beside it (Hanstholm Fyr stood with a slate-roofed hut on its own
+        // shadow). The model stands for everything mapped round it, so none of them is kept
+        // within its reach.
+        let from_photos = tags.get("source").is_some_and(|s| s == "overture_maps");
+        if from_photos
+            && (mx - landmark.anchor_x).hypot(mz - landmark.anchor_z) <= f64::from(landmark.reach_m)
         {
             out.insert(key);
         }
@@ -2628,6 +2801,92 @@ fn base_ground_y(editor: &WorldEditor, args: &Args, placement: &LandmarkPlacemen
 mod tests {
     use super::*;
 
+    /// The bundled landmarks and, where `ARNIS_DK_LANDMARKS` names a folder, its landmarks, so
+    /// `ARNIS_DK_LANDMARKS=<folder> cargo test landmark` holds a folder to the bundled rules.
+    fn all() -> Vec<&'static Landmark> {
+        static READ: std::sync::Once = std::sync::Once::new();
+        READ.call_once(|| {
+            if let Some(dir) = std::env::var_os("ARNIS_DK_LANDMARKS").filter(|d| !d.is_empty()) {
+                load_folder(std::path::Path::new(&dir)).expect("the landmark folder reads");
+            }
+        });
+        every_landmark().collect()
+    }
+
+    /// Whether `ARNIS_DK_LANDMARKS` named a landmark folder with landmarks in it, for the tests
+    /// that need the Danish landmarks.
+    fn folder_given() -> bool {
+        all();
+        FOLDER.get().is_some_and(|f| !f.is_empty())
+    }
+
+    /// A folder of its own holding an upstream model as `tower.schem` and `landmarks`.
+    fn a_folder(landmarks: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "arnis-landmark-folder-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/structures/landmarks/olympiaturm_munich.schem"
+        );
+        std::fs::copy(model, dir.join("tower.schem")).unwrap();
+        std::fs::write(dir.join("landmarks.json"), landmarks).unwrap();
+        dir
+    }
+
+    /// A folder's `landmarks.json` holding `entries`, each named and anchored as given.
+    fn folder_file(entries: &[(&str, f64)]) -> String {
+        let entries: Vec<String> = entries
+            .iter()
+            .map(|(name, anchor)| {
+                format!(
+                    r#"{{"name": "{name}", "qid": "Q1", "osm_ids": [["way", 7]],
+                    "schem": "tower.schem", "lat": 55.0, "lon": 12.0,
+                    "anchor_x": {anchor}, "anchor_z": {anchor}, "ground_y": 0,
+                    "suppress_half_x": 5.0, "suppress_half_z": 5.0, "reach_m": 10, "height": 290}}"#
+                )
+            })
+            .collect();
+        format!(r#"{{"version": 1, "landmarks": [{}]}}"#, entries.join(", "))
+    }
+
+    #[test]
+    fn a_folder_landmark_reads_like_a_bundled_one() {
+        let read = read_folder(&a_folder(&folder_file(&[("Turm", 15.0)]))).expect("reads");
+        assert_eq!(read.len(), 1);
+        let l = read[0];
+        assert_eq!((l.name, l.qid), ("Turm", "Q1"));
+        assert_eq!(l.osm_ids, &[("way", 7u64)]);
+        assert!(matches!(l.model, Source::Schem(_)));
+        assert!(Model::load(l).is_ok());
+    }
+
+    #[test]
+    fn a_folder_anchor_off_a_whole_cell_is_refused() {
+        let error = read_folder(&a_folder(&folder_file(&[("Turm", 15.5)])))
+            .err()
+            .expect("refused");
+        assert!(error.contains("whole cell"), "{error}");
+    }
+
+    #[test]
+    fn a_folder_name_given_twice_or_bundled_is_refused() {
+        let twice = folder_file(&[("Turm", 15.0), ("Turm", 15.0)]);
+        assert!(read_folder(&a_folder(&twice))
+            .err()
+            .expect("refused")
+            .contains("twice"));
+        let bundled = folder_file(&[("Olympiaturm", 15.0)]);
+        assert!(read_folder(&a_folder(&bundled))
+            .err()
+            .expect("refused")
+            .contains("twice"));
+    }
+
     /// Looked up by identity so adding a landmark cannot repoint a test.
     fn landmark(qid: &str) -> &'static Landmark {
         LANDMARKS
@@ -2697,7 +2956,7 @@ mod tests {
 
     #[test]
     fn every_landmark_height_is_its_models() {
-        for l in LANDMARKS {
+        for l in all() {
             let top = Model::load(l).unwrap().max_y + 1;
             assert_eq!(
                 l.height,
@@ -2710,7 +2969,7 @@ mod tests {
 
     #[test]
     fn every_landmark_asset_parses() {
-        for landmark in LANDMARKS {
+        for landmark in all() {
             let model = Model::load(landmark)
                 .unwrap_or_else(|e| panic!("{} failed to load: {e}", landmark.name));
             assert!(!model.voxels.is_empty(), "{} has no blocks", landmark.name);
@@ -2739,8 +2998,9 @@ mod tests {
     #[test]
     fn landmark_identities_are_unique() {
         // A building drawn more than once has turns no world can fit two of.
-        for (i, a) in LANDMARKS.iter().enumerate() {
-            for b in &LANDMARKS[i + 1..] {
+        let all = all();
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
                 if a.qid != b.qid || a.name != b.name {
                     assert!(
                         a.qid.is_empty() || a.qid != b.qid,
@@ -2785,7 +3045,7 @@ mod tests {
     #[test]
     fn landmark_models_stay_compact() {
         assert_eq!(std::mem::size_of::<(i16, i16, i16, u8)>(), 8);
-        for landmark in LANDMARKS {
+        for landmark in all() {
             let model = Model::load(landmark).expect("parses");
             let bytes = model.voxels.len() * std::mem::size_of::<(i16, i16, i16, u8)>()
                 + model.columns.len() * std::mem::size_of::<(u32, u32)>();
@@ -3256,6 +3516,83 @@ mod tests {
             assert!(far.placements.is_empty(), "at {rotation}");
             assert!(far.suppressed().is_empty(), "at {rotation}");
         }
+    }
+
+    // Every Arnis-DK model puts the block its anchor names on the anchor point's own cell, as the
+    // parser puts a node there; an anchor of C + 0.5 put it a cell west and north.
+    #[test]
+    fn folder_models_put_their_anchor_block_on_the_anchor_cell() {
+        let args = world_turned("55.67,12.56,55.68,12.58", 0.0);
+        all();
+        for landmark in FOLDER.get().into_iter().flatten().copied() {
+            let placement = LandmarkPlacement {
+                landmark,
+                world_x: 100,
+                world_z: -40,
+            };
+            let block = (
+                landmark.anchor_x.floor() as i32,
+                landmark.anchor_z.floor() as i32,
+            );
+            assert_eq!(
+                model_spots(&placement, &args, 100, -40),
+                vec![block],
+                "{}",
+                landmark.name
+            );
+        }
+    }
+
+    // An Overture footprint within a landmark's reach goes, as Hanstholm Fyr's shadow did; a mapped
+    // building at the same spot stays, as does an Overture footprint past the reach.
+    #[test]
+    fn overture_footprints_within_a_landmarks_reach_go() {
+        // Hanstholm Fyr is one of the Danish landmarks, read from their folder.
+        if !folder_given() {
+            return;
+        }
+        const HANSTHOLM_BBOX: &str = "57.11090,8.59525,57.11452,8.60186";
+        let ll = LLBBox::new(57.11090, 8.59525, 57.11452, 8.60186).unwrap();
+        let args = world_turned(HANSTHOLM_BBOX, 0.0);
+        let (_, xz) = crate::projection::ProjectionSpec::from_args(&args)
+            .transformer(&ll)
+            .unwrap();
+        let building = |id: u64, lat: f64, lon: f64, tags: &[(&str, &str)]| {
+            let (x, z) = world_anchor(lat, lon, ll, &args).unwrap();
+            ProcessedElement::Way(crate::osm_parser::ProcessedWay {
+                id,
+                nodes: vec![crate::osm_parser::ProcessedNode {
+                    id: 1,
+                    tags: HashMap::new(),
+                    x,
+                    z,
+                }],
+                tags: tags
+                    .iter()
+                    .map(|&(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            })
+        };
+        let overture = [("building", "yes"), ("source", "overture_maps")];
+        // The tower, the shadow 7 m east and 6 m north of it, a mapped shed on the same spot, and
+        // an Overture footprint 120 m north.
+        let elements = [
+            building(
+                456_191_103,
+                57.112_712_9,
+                8.598_554_1,
+                &[("building", "lighthouse"), ("wikidata", "Q723232")],
+            ),
+            building(2, 57.112_767, 8.598_670, &overture),
+            building(3, 57.112_767, 8.598_670, &[("building", "shed")]),
+            building(4, 57.113_790, 8.598_554, &overture),
+        ];
+        let scan = prescan(&elements, &xz, ll, &args, None);
+        assert_eq!(scan.placements.len(), 1);
+        assert!(scan.suppressed().contains(&("way", 456_191_103)));
+        assert!(scan.suppressed().contains(&("way", 2)));
+        assert!(!scan.suppressed().contains(&("way", 3)));
+        assert!(!scan.suppressed().contains(&("way", 4)));
     }
 
     // Entrances on what a landmark replaces set no door, matched by node: one shared with a building
@@ -3831,7 +4168,7 @@ mod tests {
     #[test]
     fn every_landmark_block_is_known() {
         use std::io::Read;
-        let files = LANDMARKS.iter().flat_map(|l| {
+        let files = all().into_iter().flat_map(|l| {
             let model = match l.model {
                 Source::Schem(b) | Source::SchemOnTerrain(b) | Source::Terrain(b) => Some(b),
                 Source::Built(_) | Source::OnTerrain(_) => None,

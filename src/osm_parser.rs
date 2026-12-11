@@ -65,7 +65,8 @@ const IGNORED_PREFIXES: &[&str] = &[
 ];
 
 /// Arnis-DK: the working tags of a Danish supplement (`danish_data/prepare.py`,
-/// `hedges.py`), which share Arnis' own namespace and are kept all the same.
+/// `hedges.py`) and of the bridge pylons `danish_landmarks` adds, which share Arnis' own
+/// namespace and are kept all the same.
 const DANISH_SUPPLEMENT_TAGS: &[&str] = &[
     "arnis:address",
     "arnis:bbr_id",
@@ -74,6 +75,7 @@ const DANISH_SUPPLEMENT_TAGS: &[&str] = &[
     "arnis:geodanmark_id",
     "arnis:hedge",
     "arnis:high_part",
+    "arnis:pylon_shape",
     "arnis:tower",
 ];
 
@@ -84,6 +86,10 @@ pub(crate) fn grb_prefix(value: &str) -> Option<&'static str> {
         .into_iter()
         .find(|p| value.trim_start().starts_with(p))
 }
+
+/// Arnis-DK: set on a way mapped `natural=coastline`, whose land lies on its left
+/// (`leisure::marina_water`).
+pub const COASTLINE_TAG: &str = "arnis:coastline";
 
 fn filter_tags(mut tags: HashMap<String, String>) -> HashMap<String, String> {
     // start_date is otherwise filtered, but on buildings the construction year picks the facade style.
@@ -149,6 +155,10 @@ fn filter_tags(mut tags: HashMap<String, String>) -> HashMap<String, String> {
         .get("natural")
         .is_some_and(|natural| is_landform(natural))
     {
+        // Arnis-DK: the coastline draws nothing, but says which side of a marina is sea.
+        if tags.get("natural").map(String::as_str) == Some("coastline") {
+            tags.insert(COASTLINE_TAG.to_string(), "yes".to_string());
+        }
         tags.remove("natural");
     }
     // A pool is a basin, not a lake, to everything that reads the tags.
