@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -173,6 +174,22 @@ class StoreTests(unittest.TestCase):
         os.utime(store.tile_path(self.dir / 'store', keys[0]), (old, old))
         fetched, _ = store.build(self.dir / 'store', keys, 'key', older_than=timedelta(days=30), transport=counting)
         self.assertEqual(fetched, [keys[0]])
+
+    def test_a_long_build_lets_go_of_the_tiles_it_has_saved(self):
+        class Doc(dict):
+            """A tile that can be watched: a plain dict takes no weak reference."""
+        seen, alive = [], []
+
+        def tile(key, *_):
+            alive.append(sum(ref() is not None for ref in seen))
+            doc = Doc(tile=key, schema=store.SCHEMA)
+            seen.append(weakref.ref(doc))
+            return doc
+        with patch.object(store, 'fetch_tile', tile):
+            fetched, failed = store.build(self.dir / 'store', [f'{i}_6000' for i in range(40)], 'key', workers=2)
+        self.assertEqual((len(fetched), failed), (40, []))
+        # The tile being saved by the other worker may be alive, and no more than that.
+        self.assertLessEqual(max(alive), 2)
 
     def test_refresh_fetches_old_stored_tiles_again_and_never_new_ones(self):
         keys = store.tile_keys(bbox_around(650900, 6150900, 651100, 6151100))

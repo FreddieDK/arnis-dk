@@ -122,14 +122,23 @@ def build(store, keys, api_key, token=None, workers=2, older_than=None, progress
         return not path.exists() or (cutoff is not None and path.stat().st_mtime < cutoff)
     todo = [key for key in dict.fromkeys(keys) if due(key)]
     failed = []
+
+    def keep(key):
+        """Fetches and saves one tile; returns what went wrong, or None. The tile itself is
+        not returned: a future holds its result until the run ends, and a refresh of some
+        thousand tiles, each tens of megabytes, ran a worker out of memory."""
+        try:
+            save(store, fetch_tile(key, api_key, token, transport, opener))
+        except Exception as error:  # noqa: BLE001 - one tile must not end a day-long build
+            return str(error)
+        return None
     if progress:
         progress('tiles', 0, len(todo))
     with ThreadPoolExecutor(max(1, workers)) as pool:
-        jobs = {pool.submit(fetch_tile, key, api_key, token, transport, opener): key for key in todo}
+        jobs = {pool.submit(keep, key): key for key in todo}
         for done, job in enumerate(as_completed(jobs), 1):
-            try:
-                save(store, job.result())
-            except Exception as error:  # noqa: BLE001 - one tile must not end a day-long build
+            error = job.result()
+            if error is not None:
                 failed.append(jobs[job])
                 log(f'Tile {jobs[job]} failed: {error}')
             if progress:
