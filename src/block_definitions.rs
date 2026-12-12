@@ -632,6 +632,9 @@ impl Block {
             533 => "waxed_exposed_copper_grate",
             534 => "waxed_weathered_cut_copper_slab",
             535 => "crimson_door",
+            536 => "acacia_planks",
+            537 => "acacia_stairs",
+            538 => "acacia_slab",
             _ => return None,
         })
         // Block ids are u16 handles; keep the name and property tables in sync
@@ -1749,6 +1752,10 @@ pub const LIGHT: Block = Block::new(47);
 pub const MANGROVE_PLANKS: Block = Block::new(488);
 pub const MANGROVE_STAIRS: Block = Block::new(489);
 pub const MANGROVE_SLAB: Block = Block::new(490);
+// Arnis-DK: the orange of Danish clay tile (`buildings::TILE_BRIGHT`).
+pub const ACACIA_PLANKS: Block = Block::new(536);
+pub const ACACIA_STAIRS: Block = Block::new(537);
+pub const ACACIA_SLAB: Block = Block::new(538);
 pub const DEEPSLATE_TILE_STAIRS: Block = Block::new(491);
 pub const NETHER_BRICK_SLAB: Block = Block::new(492);
 pub const WAXED_OXIDIZED_CUT_COPPER_SLAB: Block = Block::new(493);
@@ -1898,6 +1905,7 @@ pub fn get_stair_block_for_material(material: Block) -> Block {
 
         // Wood family
         MANGROVE_PLANKS => MANGROVE_STAIRS,
+        ACACIA_PLANKS => ACACIA_STAIRS,
         CHERRY_PLANKS => CHERRY_STAIRS,
         BIRCH_PLANKS => SMOOTH_SANDSTONE_STAIRS,
         OAK_PLANKS => OAK_STAIRS,
@@ -1995,6 +2003,7 @@ pub fn get_slab_block_for_material(material: Block) -> Block {
         DARK_PRISMARINE => DARK_PRISMARINE_SLAB,
         WAXED_OXIDIZED_COPPER => WAXED_OXIDIZED_CUT_COPPER_SLAB,
         MANGROVE_PLANKS => MANGROVE_SLAB,
+        ACACIA_PLANKS => ACACIA_SLAB,
         CHERRY_PLANKS => CHERRY_SLAB,
         BIRCH_PLANKS => CUT_SANDSTONE_SLAB,
         SANDSTONE | SMOOTH_SANDSTONE => STONE_BLOCK_SLAB,

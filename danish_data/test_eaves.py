@@ -57,13 +57,22 @@ class EaveTests(unittest.TestCase):
         self.assertEqual(penthouse, {eaves.TAG: '3.0', 'roof:shape': 'flat'})
 
     def test_what_was_not_measured_at_the_roof_says_nothing(self):
-        # Corners at the ground, not at the roof.
-        self.assertEqual(self.tags(gabled, row(outline(0, 0, 12, 8, 50.3))), {})
         # A house built after the scan: the model sees the ground where the roof should be.
         self.assertEqual(self.tags(lambda xs, ys: np.full(xs.shape, 0.2)), {})
         # No heights at all, and an outline too small to be more than a shed.
         self.assertEqual(eaves.measure([row('POLYGON ((0 0, 12 0, 12 8, 0 0))')], Heights(gabled)), {})
         self.assertEqual(eaves.measure([row(outline(0, 0, 3, 3, 53.0))], Heights(gabled)), {})
+
+    def test_a_roof_speaks_for_itself_where_the_corners_do_not(self):
+        # Corners at the ground, under a saddle roof of 3 to 6.5 m.
+        tags = self.tags(gabled, row(outline(0, 0, 12, 8, 50.3)))
+        self.assertAlmostEqual(float(tags[eaves.TAG]), 3.5, delta=0.6)
+        self.assertAlmostEqual(float(tags[eaves.TAG]) + float(tags['roof:height']), 6.3, delta=0.3)
+        # Bredgade 1, Thyborøn: low but for a corner, whatever the register counts.
+        self.assertEqual(eaves.tags({'eave': 3.0, 'top': 11.0, 'middle': 3.3, 'low': 3.0, 'upper': 3.6}, None, '4'),
+                         {eaves.TAG: '3.3', 'roof:shape': 'flat'})
+        # Bohrsgade 2, Copenhagen: a tower on its base stands at its storeys.
+        self.assertEqual(eaves.tags({'eave': 31.8, 'top': 100.4, 'middle': 33.0, 'low': 29.2, 'upper': 33.8}, None, '30'), {})
 
     def test_corners_shared_with_a_taller_neighbour_are_not_the_eaves(self):
         # A low house against a tall one: two of its corners at its own eaves, 3 m, and
@@ -77,16 +86,18 @@ class EaveTests(unittest.TestCase):
         self.assertAlmostEqual(float(tags[eaves.TAG]), 3.0, delta=0.6)
         self.assertAlmostEqual(float(tags[eaves.TAG]) + float(tags['roof:height']), 6.4, delta=0.3)
         # Tar paper lies flat, so a roof at several heights under it is not a slope.
-        self.assertEqual(eaves.tags(measured, 'tar_paper'), {})
+        flat = eaves.tags(measured, 'tar_paper')
+        self.assertAlmostEqual(float(flat[eaves.TAG]), 3.5, delta=0.6)
         # A garage against the same neighbour: its flat roof at 2.6 m is its height.
         garage = eaves.measure([low_house], Heights(lambda xs, ys: np.full(xs.shape, 2.6)))['geo-1']
         self.assertEqual(eaves.tags(garage), {eaves.TAG: '2.6', 'roof:shape': 'flat'})
-        # A measurement kept from before the low end was stored reads as it did.
-        self.assertEqual(eaves.tags({'eave': 9.0, 'top': 6.4, 'middle': 4.7}, 'roof_tiles'), {})
-        # One or two storeys fit under so low an eave; four do not, and the corners stand.
+        # A measurement kept from before the low end was stored reads off the roof too.
+        self.assertEqual(eaves.tags({'eave': 9.0, 'top': 6.4, 'middle': 4.7}, 'roof_tiles'),
+                         {eaves.TAG: '3.0', 'roof:height': '3.4'})
+        # One or two storeys fit under so low an eave; four do not, and the roof decides.
         for levels in (None, '1', '2'):
             self.assertAlmostEqual(float(eaves.tags(measured, 'roof_tiles', levels)[eaves.TAG]), 3.0, delta=0.6)
-        self.assertEqual(eaves.tags(measured, 'roof_tiles', '4'), {})
+        self.assertEqual(eaves.tags(measured, 'roof_tiles', '4'), eaves.roof_itself(measured))
 
     def test_a_building_of_two_heights_stands_at_the_height_most_of_it_has(self):
         # Shops of 3.5 m along the front, flats of 13 m over the back, under tar paper.
@@ -157,20 +168,28 @@ class EaveTests(unittest.TestCase):
         flats = eaves.measure([shops], Heights(lambda xs, ys: np.where(ys > 6, 13.0, 3.6)))['geo-1']
         self.assertEqual((flats['high_part']['eave'], flats['high_part']['higher']), (3.5, False))
 
-    def test_eaves_that_cannot_hold_the_storeys_are_not_used(self):
-        # Ryesgade, Aarhus: a street front of three storeys read at its low back buildings.
+    def test_eaves_that_cannot_hold_the_storeys_give_way_to_the_roof(self):
+        # Three storeys in the register, and nothing over 3.2 m on the laser.
         low = {'eave': 2.8, 'top': 3.2, 'middle': 3.0, 'low': 2.9, 'upper': 3.1}
-        self.assertEqual(eaves.tags(low, 'roof_tiles', '3'), {})
+        self.assertEqual(eaves.tags(low, 'roof_tiles', '3', '1905'), {eaves.TAG: '3.0', 'roof:shape': 'flat'})
+        # Ryesgade 10, Aarhus: a street front that holds them, with more back building than front.
+        front = {'eave': 5.0, 'top': 13.2, 'middle': 4.5, 'low': 1.2, 'upper': 10.9}
+        self.assertEqual(eaves.tags(front, 'roof_tiles', '3', '1874'), {})
+        # Ryesgade 8: its corners are low, and most of its roof stands at 13.7 m.
+        whole = {'eave': 4.5, 'top': 15.0, 'middle': 13.7, 'low': 11.6, 'upper': 14.2}
+        self.assertEqual(eaves.tags(whole, 'roof_tiles', '3', '1880'), {eaves.TAG: '12.4', 'roof:height': '2.6'})
+        # Built since the scan, it is the laser that is out of date.
+        self.assertEqual(eaves.tags(low, 'roof_tiles', '3', '2019-01-01'), {})
         # A house of one or two storeys read a little low stays as measured.
         for levels in ('1', '2'):
             self.assertEqual(eaves.tags(low, 'roof_tiles', levels), {eaves.TAG: '2.8', 'roof:shape': 'flat'})
         # Under a flat roof every storey counts; under a pitched one the top may lie in the roof.
         flat = {'eave': 6.0, 'top': 6.3, 'middle': 6.1, 'low': 6.0, 'upper': 6.2}
-        self.assertEqual(eaves.tags(flat, None, '3'), {})
+        self.assertEqual(eaves.tags(flat, None, '3'), {eaves.TAG: '6.1', 'roof:shape': 'flat'})
         self.assertEqual(eaves.tags(flat, None, '2'), {eaves.TAG: '6.0', 'roof:shape': 'flat'})
         pitched = {'eave': 5.2, 'top': 10.0, 'middle': 8.0, 'low': 6.0, 'upper': 9.0}
         self.assertIn(eaves.TAG, eaves.tags(pitched, 'tar_paper', '3'))
-        self.assertEqual(eaves.tags(pitched, 'tar_paper', '4'), {})
+        self.assertEqual(eaves.tags(pitched, 'tar_paper', '4'), {eaves.TAG: '6.0', 'roof:height': '4.0'})
         # Without a count, the measurement stands.
         self.assertEqual(eaves.tags(low, 'roof_tiles'), {eaves.TAG: '2.8', 'roof:shape': 'flat'})
 

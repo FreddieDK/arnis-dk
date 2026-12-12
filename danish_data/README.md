@@ -408,15 +408,24 @@ Slagelse, Odense and Aarhus two to three metres too tall at the median.
     27 in Ringsted (17). Slagelse's two before were the front at Nytorv and the tall
     brick block of the old works on Sdr. Stationsvej. The outline stepped aside for 23 of
     30 in Slagelse, 38 of 86 in Aarhus, 36 of 87 in Copenhagen and 18 of 26 in Ringsted.
-- **Eaves that cannot hold the storeys** the register counts were read off the wrong roof,
-  and the building stands at its storeys instead (`tags`): from three storeys, 2.4 m each
-  under a flat roof, and all but the top one at 2.5 m under a pitched one. Not a building
-  with a higher part, whose storeys are the part's. Three storeys in Aarhus came out as
-  eaves of 3 to 6 m, low boxes along a shopping street. In the test squares 6 buildings
-  in Slagelse, 28 in Aarhus, 30 in Copenhagen and 6 in Ringsted. A house of one or two
-  storeys read a little low is still a low house.
-- **Left alone:** outlines under 12 m², corners that were not surveyed at a roof (eaves
-  under 1.8 m), a roof the model saw a metre or more below its own eaves (built after the
+- **Corners that cannot be right** give way to the roof itself (`roof_itself`): corners at
+  the ground or far over the roof, and eaves that cannot hold the storeys the register
+  counts (from three storeys, 2.4 m each under a flat roof, and all but the top one at
+  2.5 m under a pitched one). The roof's middle lies halfway up an even slope, so the
+  eaves are as far under it as its top is over it; a roof with most of its ground far
+  under its top is flat, at the height most of it has. Until 12 December 2026 such a
+  building was not measured at all: Studsgade 16 in Aarhus was read at 6 m and is 14, and
+  Bredgade 1 in Thyborøn, 3.3 m with a corner of 11 and four storeys in the register,
+  stood 29 m tall. In central Copenhagen it is 262 buildings of 28,751. They stand at
+  their storeys still where
+  - a street front holds them and the back buildings are more than the front (Ryesgade 6
+    and 10 in Aarhus),
+  - a tower of 30 m or more stands on a base of less than half of that (Bohrsgade 2 in
+    Copenhagen), or
+  - the building is from 2014 or later and the laser saw something lower.
+  - Not a building with a higher part, whose storeys are the part's. A house of one or two
+    storeys read a little low is a low house.
+- **Left alone:** outlines under 12 m², a roof the model saw under 1.8 m (built after the
   scan), and any building that already maps a `height`, `roof:height` or `roof:shape`.
 - **A church's tower** is not its church's roof: the tower's footprint is left out.
 - **Needs the height model,** like hedges and towers. The tile store measures when it
@@ -460,9 +469,28 @@ In the generator (`danish_buildings`):
 - **An OpenStreetMap building** takes the measurement of the register building covering
   at least half of it. Where none does but the measured ones under it together do, as
   under two houses mapped as one outline, it takes the one in the middle by height.
+- **A roof shape mapped in OpenStreetMap** stays, over walls as tall as they were measured.
+  Thyborøn's houses are mapped `gabled`, and that alone left their height to a guess.
 - **What nobody measured** follows the same scale, so it does not stand over its
-  neighbours: a home with a storey count stands at 3 m a storey, and an untyped building
-  under 30 m² at 2.5 m, as a shed. Anything else is left to the generator.
+  neighbours: 3 m a storey, and 3.5 m where nobody counted them; an untyped building under
+  30 m² stands at 2.5 m, as a shed. Its pitched roof takes one to four rows by its span.
+  Left to the generator: churches, halls, works and silos (`ANY_HEIGHT`), building sites,
+  sights, and buildings over 400 m² that nobody counted storeys in.
+- **Colours.** The register's "mursten" is what a wall is built of, not what it looks like:
+  a rendered and painted house is brick in it, and so are nine in ten houses of an old
+  town. On the oblique photos one in three of 1,036 such houses in Rønne and Slagelse is
+  red. So their walls take Arnis' own palette, whole, as an undated house does
+  (`leave_colours_to_arnis`); about one in three comes out red.
+  - Drawn by address, so neighbours differ, an addition matches its house, and a house has
+    the same colour on every map. A row from 1930 or later is one colour along its street.
+  - A single house can be another colour than in life. Nothing the workers have says
+    which it is.
+  - Blocks of three storeys or more from 1990 on keep their realistic brick
+    (`modern_brick`). So do walls mapped in OpenStreetMap, sights, churches and castles,
+    and every wall the register calls something other than brick.
+- **Clay tile** is most often a bright orange (`TILE_BRIGHT`, acacia), as over Danish towns;
+  the other shades are laid in brick and granite stairs, and a town under them read as
+  brick all over.
 
 Slagelse, 1,271 buildings against the height model: the top of the median building was
 2.3 m too tall and is now 1.4 m; within 2 m went from 40 to 67 per cent, and more than

@@ -550,6 +550,7 @@ fn get_block_colors() -> FnvHashMap<&'static str, Rgb<u8>> {
         ("dark_oak_door", Rgb([67, 43, 20])),
         ("mangrove_log", Rgb([84, 66, 36])),
         ("mangrove_planks", Rgb([117, 54, 48])),
+        ("acacia_planks", Rgb([168, 90, 50])),
         ("cherry_log", Rgb([54, 33, 44])),
         ("cherry_planks", Rgb([226, 178, 172])),
         ("bamboo_block", Rgb([122, 129, 52])),

@@ -368,6 +368,36 @@ const STOREY_M: f64 = 3.0;
 /// An untyped building this small that nobody measured is a shed, and stands as one.
 const SHED_M2: f64 = 30.0;
 const SHED_EAVE_M: f64 = 2.5;
+/// Buildings whose height no storey count tells: halls, spires and tanks.
+const ANY_HEIGHT: [&str; 23] = [
+    "church",
+    "cathedral",
+    "chapel",
+    "religious",
+    "mosque",
+    "synagogue",
+    "castle",
+    "palace",
+    "tower",
+    "industrial",
+    "warehouse",
+    "hangar",
+    "manufacture",
+    "factory",
+    "stadium",
+    "grandstand",
+    "sports_hall",
+    "sports_centre",
+    "greenhouse",
+    "silo",
+    "storage_tank",
+    "ship",
+    "construction",
+];
+/// What stands at this height where nobody measured or counted it: one storey. Not a large
+/// building, which is as likely a new block the laser has not flown over.
+const UNKNOWN_EAVE_M: f64 = 3.5;
+const UNKNOWN_M2: f64 = 400.0;
 const HOMES: [&str; 10] = [
     "house",
     "detached",
@@ -381,9 +411,10 @@ const HOMES: [&str; 10] = [
     "cabin",
 ];
 
-/// Gives the homes that were not measured the eaves their storeys put them at. Returns how
-/// many buildings stand as measured, how many at their storeys, and how many are left to
-/// the generator.
+/// Gives the buildings that were not measured the eaves their storeys put them at, and those
+/// nobody counted either one storey: the generator's own guess is two to four and a tall
+/// roof. Returns how many stand as measured, how many at their storeys, and how many are
+/// left to the generator.
 fn level_the_unmeasured(elements: &mut [ProcessedElement], scale: f64) -> (usize, usize, usize) {
     let (mut measured, mut by_storeys, mut left) = (0, 0, 0);
     for element in elements {
@@ -401,22 +432,30 @@ fn level_the_unmeasured(elements: &mut [ProcessedElement], scale: f64) -> (usize
             measured += 1;
             continue;
         }
-        let home = tags
-            .get("building")
-            .is_some_and(|kind| HOMES.contains(&kind.as_str()));
+        let kind = tags.get("building").cloned().unwrap_or_default();
         let raised = tags.contains_key("min_height") || tags.contains_key("building:min_level");
-        let shed = tags.get("building").is_some_and(|kind| kind == "yes") && area < SHED_M2;
-        match counted_levels(tags).filter(|_| home && !raised) {
-            Some(levels) => {
-                tags.insert(EAVE_TAG.into(), format!("{:.1}", levels.floor() * STOREY_M));
-                by_storeys += 1;
-            }
-            None if shed && !raised => {
-                tags.insert(EAVE_TAG.into(), format!("{SHED_EAVE_M:.1}"));
-                by_storeys += 1;
-            }
-            None => left += 1,
+        let sight = ["historic", "heritage", "wikidata", "tourism"]
+            .iter()
+            .any(|key| tags.contains_key(*key));
+        if raised
+            || (!HOMES.contains(&kind.as_str()) && (sight || ANY_HEIGHT.contains(&kind.as_str())))
+        {
+            left += 1;
+            continue;
         }
+        let eave = match counted_levels(tags) {
+            // The storeys of the property on one of its sheds.
+            Some(levels) if levels >= 3.0 && area < SHED_M2 => SHED_EAVE_M,
+            Some(levels) => levels.floor() * STOREY_M,
+            None if kind == "yes" && area < SHED_M2 => SHED_EAVE_M,
+            None if area > UNKNOWN_M2 => {
+                left += 1;
+                continue;
+            }
+            None => UNKNOWN_EAVE_M,
+        };
+        tags.insert(EAVE_TAG.into(), format!("{eave:.1}"));
+        by_storeys += 1;
     }
     (measured, by_storeys, left)
 }
@@ -515,6 +554,123 @@ pub fn low_roof_rows(tags: &HashMap<String, String>, span: f64) -> Option<i32> {
     Some(rows.min(measured_roof_rows(tags)?))
 }
 
+/// The rows of a pitched roof nobody measured, over walls whose height is known: as a low
+/// house's, up to four.
+pub fn unmeasured_roof_rows(tags: &HashMap<String, String>, span: f64) -> Option<i32> {
+    measured_eave(tags)?;
+    let reach = ((span - 1.0) / 2.0).floor().max(1.0);
+    measured_rise(tags)
+        .is_none()
+        .then(|| ((reach * 0.74) as i32).clamp(1, 4))
+}
+
+/// On a building whose walls Arnis colours as it colours an unmapped one: "house", or
+/// "addition" on what is built on to another house and takes its colours.
+pub const PLAIN_TAG: &str = "arnis:plain";
+
+/// The wall of the building an element stands for is the register's "mursten" and nothing
+/// better is known of it. A big block from 1990 on is not among them: it has a pale brick of
+/// its own (`buildings::modern_brick`).
+fn only_called_brick(tags: &HashMap<String, String>) -> bool {
+    tags.get("building:material").is_some_and(|m| m == "brick")
+        && !crate::element_processing::buildings::modern_brick_block(tags)
+        && ![MAPPED_WALL_TAG, "building:colour", "building:part"]
+            .iter()
+            .chain(&["historic", "heritage", "wikidata", "tourism"])
+            .any(|key| tags.contains_key(*key))
+        && !matches!(
+            tags.get("building").map(String::as_str),
+            None | Some("church" | "cathedral" | "chapel" | "castle" | "palace")
+        )
+}
+
+/// What the colours of a house are drawn from: its address, so the houses of a block differ
+/// and a house keeps its colour from map to map. A row built in one year along one street
+/// draws as one.
+fn colour_seed(tags: &HashMap<String, String>) -> Option<u64> {
+    let address = tags.get("arnis:address")?;
+    let year = tags.get("start_date").and_then(|d| d.get(..4));
+    let row = matches!(
+        tags.get("building").map(String::as_str),
+        Some("terrace" | "semidetached_house" | "apartments")
+    ) && year.is_some_and(|y| y >= "1930");
+    // "Vesterhavsgade 42, 7680 Thyborøn" stands on Vesterhavsgade in 7680 Thyborøn.
+    let key = if row {
+        let (street, town) = address.split_once(',').unwrap_or((address, ""));
+        let street = street.trim_end_matches(|c: char| !c.is_whitespace());
+        format!("{street}{town} {}", year.unwrap_or_default())
+    } else {
+        address.clone()
+    };
+    // FNV-1a, stirred once more: two addresses differ in one digit.
+    let hash = key.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
+    });
+    Some((hash ^ (hash >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 8)
+}
+
+/// Leaves the colours of the houses the register calls brick to Arnis' own palette. The
+/// register's "mursten" is what a wall is built of, not what it looks like: a rendered and
+/// painted house is brick in it, and nine in ten houses of an old town are. Drawn as it says
+/// every old town was red; on the oblique photos of 2025 one in three of 1,036 such houses in
+/// Rønne and Slagelse is. Arnis' palette is the look Freddie wants in the older quarters, and
+/// realistic colours in the new ones (12 December 2026).
+///
+/// Runs after `share_looks`: what is built on to a house draws from the house's address.
+/// Returns how many buildings were left to the palette.
+pub fn leave_colours_to_arnis(elements: &mut [ProcessedElement]) -> usize {
+    let houses: HashMap<String, u64> = elements
+        .iter()
+        .filter(|e| matches!(e, ProcessedElement::Way(_)) && only_called_brick(e.tags()))
+        .filter_map(|e| Some((e.id().to_string(), colour_seed(e.tags())?)))
+        .collect();
+    let mut plain = 0;
+    for element in elements.iter_mut() {
+        let (id, tags) = match element {
+            ProcessedElement::Way(w) => (w.id.to_string(), &mut w.tags),
+            ProcessedElement::Relation(r) => (r.id.to_string(), &mut r.tags),
+            _ => continue,
+        };
+        if !only_called_brick(tags) {
+            continue;
+        }
+        let house = tags.get(LOOK_TAG).filter(|&look| *look != id).cloned();
+        // Built on to a house that keeps its own wall, it keeps that wall too.
+        let seed = match &house {
+            Some(house) => match houses.get(house) {
+                Some(&seed) => Some(seed),
+                None => continue,
+            },
+            None => colour_seed(tags),
+        };
+        if let Some(seed) = seed {
+            tags.insert(LOOK_TAG.into(), seed.to_string());
+        }
+        let what = if house.is_some() { "addition" } else { "house" };
+        tags.insert(PLAIN_TAG.into(), what.into());
+        tags.remove("building:material");
+        plain += 1;
+    }
+    plain
+}
+
+/// On a building whose wall material OpenStreetMap itself maps.
+const MAPPED_WALL_TAG: &str = "arnis:mapped_wall";
+
+/// Marks the buildings whose wall material is mapped, before the register lends its own.
+fn mark_mapped_walls(elements: &mut [ProcessedElement]) {
+    for element in elements {
+        let tags = match element {
+            ProcessedElement::Way(w) => &mut w.tags,
+            ProcessedElement::Relation(r) => &mut r.tags,
+            _ => continue,
+        };
+        if tags.contains_key("building:material") {
+            tags.insert(MAPPED_WALL_TAG.into(), "yes".into());
+        }
+    }
+}
+
 /// Whether the register or the map roofs a building with thatch.
 pub fn thatched(tags: &HashMap<String, String>) -> bool {
     tags.get("roof:material")
@@ -604,8 +760,9 @@ pub const HIGH_PART_TAG: &str = "arnis:high_part";
 /// What a building hands its high part: what its walls are made of, when it was built, and
 /// the block it was cut out of, which keeps its front calm. Not its roof covering, which the
 /// register gives for the whole building, nor its storeys.
-const HIGH_PART_INHERITS: [&str; 5] = [
+const HIGH_PART_INHERITS: [&str; 6] = [
     "building:material",
+    PLAIN_TAG,
     "building:colour",
     "building:facade:material",
     "start_date",
@@ -1595,8 +1752,10 @@ fn merge(
             }
         }
     }
-    // What was measured joins as one. A height or a roof OSM maps stays as mapped, and a
-    // part keeps its place in its building.
+    // What was measured joins as one. A height OSM maps stays as mapped, and a part keeps
+    // its place in its building. So does a roof's shape, over the eaves that were measured: in
+    // Thyborøn every house is mapped `gabled`, and left to the generator for it they stood
+    // three to ten metres too tall.
     for (i, lent) in lent {
         if split.contains_key(&i) {
             continue;
@@ -1609,21 +1768,24 @@ fn merge(
             ProcessedElement::Relation(r) => &mut r.tags,
             _ => continue,
         };
-        if [
-            "height",
-            "roof:height",
-            "roof:shape",
-            "building:part",
-            EAVE_TAG,
-        ]
-        .iter()
-        .any(|key| tags.contains_key(*key))
+        if ["height", "roof:height", "building:part", EAVE_TAG]
+            .iter()
+            .any(|key| tags.contains_key(*key))
         {
             continue;
         }
-        for (key, value) in MEASURED.into_iter().zip(measured) {
-            if let Some(value) = value {
-                tags.insert(key.into(), value);
+        let [eave, rise, shape] = measured;
+        let Some(eave) = eave else { continue };
+        tags.insert(EAVE_TAG.into(), eave);
+        match tags.get("roof:shape").map(String::as_str) {
+            None => {
+                tags.extend(rise.map(|r| ("roof:height".to_string(), r)));
+                tags.extend(shape.map(|s| ("roof:shape".to_string(), s)));
+            }
+            Some("flat") => {}
+            // Mapped with a slope the laser saw little of: as low a one as there is.
+            Some(_) => {
+                tags.insert("roof:height".into(), rise.unwrap_or_else(|| "1.0".into()));
             }
         }
     }
@@ -1733,12 +1895,15 @@ pub fn apply(
     let (high_parts, incoming): (Vec<_>, Vec<_>) = incoming
         .into_iter()
         .partition(|e| e.tags().contains_key(HIGH_PART_TAG));
+    mark_mapped_walls(elements);
     let (added, filled, skipped) = merge(elements, incoming, true);
     println!("Danish buildings: {added} added, {filled} enriched, {skipped} overlapping footprints omitted");
     let (measured, by_storeys, left) = level_the_unmeasured(elements, args.scale);
     println!("Danish heights: {measured} buildings as measured or mapped, {by_storeys} homes and sheds by their storeys, {left} left to the generator");
     let additions = share_looks(elements);
     println!("Danish additions: {additions} look like the house they are built on to");
+    let plain = leave_colours_to_arnis(elements);
+    println!("Danish walls: {plain} houses the register calls brick take Arnis' own colours");
     if !greenery.is_empty() {
         println!("Danish hedges and scrub: {}", greenery.len());
         elements.extend(greenery);
@@ -2271,6 +2436,59 @@ mod tests {
     }
 
     #[test]
+    fn houses_called_brick_take_arnis_colours_by_their_address() {
+        let house = |id, tags: &[(&str, &str)]| {
+            let mut b = building(id, 100 * id as i32, 0, 10);
+            if let ProcessedElement::Way(w) = &mut b {
+                w.tags.insert("building:material".into(), "brick".into());
+                w.tags
+                    .extend(tags.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            }
+            b
+        };
+        let at = |id, kind: &str, address: &str, year: &str| {
+            house(
+                id,
+                &[
+                    ("building", kind),
+                    ("arnis:address", address),
+                    ("start_date", year),
+                ],
+            )
+        };
+        let mut town = vec![
+            at(1, "house", "Bredgade 1, 7680 Thyborøn", "1890"),
+            at(2, "house", "Bredgade 3, 7680 Thyborøn", "1890"),
+            // Built on to number 1, as `share_looks` leaves it.
+            house(3, &[("building", "yes"), (LOOK_TAG, "1")]),
+            at(4, "terrace", "Havnevej 2, 7680 Thyborøn", "1950"),
+            at(5, "terrace", "Havnevej 4, 7680 Thyborøn", "1950"),
+            // Known for more than brick, or not a house of the older town.
+            house(6, &[("building:colour", "white")]),
+            house(7, &[(MAPPED_WALL_TAG, "yes")]),
+            house(8, &[("building", "church")]),
+            house(9, &[("heritage", "2")]),
+            house(10, &[("start_date", "2008"), ("building:levels", "5")]),
+            // Built on to the white one.
+            house(11, &[(LOOK_TAG, "6")]),
+        ];
+        assert_eq!(leave_colours_to_arnis(&mut town), 5);
+        let tag = |i: usize, key: &str| town[i].tags().get(key).map(String::as_str);
+        for i in 0..5 {
+            assert_eq!(tag(i, "building:material"), None, "{i}");
+        }
+        for i in 5..11 {
+            assert_eq!(tag(i, "building:material"), Some("brick"), "{i}");
+            assert_eq!(tag(i, PLAIN_TAG), None, "{i}");
+        }
+        assert_ne!(tag(0, LOOK_TAG), tag(1, LOOK_TAG), "neighbours differ");
+        assert_eq!(tag(0, LOOK_TAG), tag(2, LOOK_TAG), "an addition matches");
+        assert_eq!(tag(2, PLAIN_TAG), Some("addition"));
+        assert_eq!(tag(3, LOOK_TAG), tag(4, LOOK_TAG), "a row is one");
+        assert_eq!(tag(10, LOOK_TAG), Some("6"));
+    }
+
+    #[test]
     fn a_measured_height_joins_an_osm_building_unless_it_maps_its_own() {
         let measured = |id| {
             let mut dk = building(id, 0, 0, 10);
@@ -2284,14 +2502,30 @@ mod tests {
         merge(&mut elements, vec![measured(2)], true);
         assert_eq!(elements[0].tags()[EAVE_TAG], "3.1");
         assert_eq!(elements[0].tags()["roof:height"], "3.6");
-        let mut mapped = building(1, 0, 0, 10);
-        if let ProcessedElement::Way(w) = &mut mapped {
-            w.tags.insert("roof:shape".into(), "flat".into());
-        }
-        let mut elements = vec![mapped];
-        merge(&mut elements, vec![measured(2)], true);
-        assert!(!elements[0].tags().contains_key(EAVE_TAG));
-        assert!(!elements[0].tags().contains_key("roof:height"));
+        // A mapped shape of roof stays, over walls as tall as they were measured; a mapped
+        // height says it all.
+        let mapped = |key: &str, value: &str| {
+            let mut osm = building(1, 0, 0, 10);
+            if let ProcessedElement::Way(w) = &mut osm {
+                w.tags.insert(key.into(), value.into());
+            }
+            let mut elements = vec![osm];
+            merge(&mut elements, vec![measured(2)], true);
+            elements.remove(0).tags().clone()
+        };
+        let gabled = mapped("roof:shape", "gabled");
+        assert_eq!(
+            [
+                &gabled["roof:shape"],
+                &gabled[EAVE_TAG],
+                &gabled["roof:height"]
+            ],
+            ["gabled", "3.1", "3.6"]
+        );
+        let flat = mapped("roof:shape", "flat");
+        assert_eq!([&flat["roof:shape"], &flat[EAVE_TAG]], ["flat", "3.1"]);
+        assert!(!flat.contains_key("roof:height"));
+        assert!(!mapped("height", "9").contains_key(EAVE_TAG));
 
         // A house mapped as one outline with its carport: the house covers most of it and
         // lends it its measurement; the carport, a fifth of it, does not.
@@ -2313,8 +2547,9 @@ mod tests {
         );
         assert_eq!(elements.len(), 1);
         assert_eq!(elements[0].tags()[EAVE_TAG], "5.9");
-        // A home nobody measured stands at three metres a storey, like its neighbours; a
-        // hall, whose one storey may be any height, is left to the generator.
+        // A building nobody measured stands at three metres a storey, like its neighbours, and
+        // at one storey if nobody counted them. A hall, whose one storey may be any height, is
+        // left to the generator, and so is a large building nobody knows anything of.
         let kind = |id, kind: &str, levels: &str| {
             let mut b = building(id, 100 * id as i32, 0, 10);
             if let ProcessedElement::Way(way) = &mut b {
@@ -2329,8 +2564,13 @@ mod tests {
             kind(8, "industrial", "1"),
             building(9, 900, 0, 4),
             building(10, 1000, 0, 12),
+            building(11, 1100, 0, 30),
+            rect(12, 1200, 0, 5, 5),
         ];
-        assert_eq!(level_the_unmeasured(&mut town, 1.0), (1, 2, 2));
+        if let ProcessedElement::Way(way) = &mut town[6] {
+            way.tags.insert("building:levels".into(), "8".into());
+        }
+        assert_eq!(level_the_unmeasured(&mut town, 1.0), (1, 4, 2));
         assert_eq!(town[1].tags()[EAVE_TAG], "6.0");
         assert!(!town[2].tags().contains_key(EAVE_TAG));
         assert_eq!(
@@ -2338,7 +2578,13 @@ mod tests {
             "2.5",
             "an untyped building of 16 m2 is a shed"
         );
-        assert!(!town[4].tags().contains_key(EAVE_TAG));
+        assert_eq!(town[4].tags()[EAVE_TAG], "3.5");
+        assert!(!town[5].tags().contains_key(EAVE_TAG));
+        assert_eq!(
+            town[6].tags()[EAVE_TAG],
+            "2.5",
+            "a shed with the eight storeys of its property"
+        );
         // What a house is made of comes with it: the outline of house and carport is brick
         // like the house, and one whose halves differ takes neither.
         let made = |id, x, w, material: &str| {

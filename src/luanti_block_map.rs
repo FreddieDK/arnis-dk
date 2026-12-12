@@ -922,6 +922,9 @@ fn to_mineclonia_node(block: Block, props: Option<&Value>) -> LuantiNode {
         533 => "mcl_copper:block_exposed_cut",
         534 => "mcl_stairs:slab_copper_weathered_cut",
         // No crimson door in mcl_doors: the dark oak one.
+        536 => "mcl_trees:wood_acacia",
+        537 => return conv_stair(props, "mcl_stairs:stair_acacia"),
+        538 => "mcl_stairs:slab_acacia",
         535 => return conv_door(props, block.id(), "dark_oak"),
         _ => "mcl_core:stone",
     };

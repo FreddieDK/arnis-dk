@@ -22,7 +22,8 @@ world generation.
   ([Measured heights](danish_data/README.md#measured-heights)).
 - Walls and roofs in the register's materials and the
   [colours the oblique photos show](danish_data/README.md#facade-colours-from-oblique-photos).
-  A colour mapped in OpenStreetMap wins.
+  A colour mapped in OpenStreetMap wins. Older houses the register only calls brick take
+  Arnis' own mix of colours, as most of them are painted.
 - Calm fronts on small houses, plain low gables on low ones, additions that match their
   house, church towers, shopfronts where shops are mapped, café canopies on posts.
 - Tidier details: finished doorways, no holes beside windows, no loose roof edges, shop

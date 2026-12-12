@@ -2873,11 +2873,23 @@ impl BuildingStyle {
         let tagged = determine_wall_block_from_tags(element, category, rng);
         let wall_from_defaults =
             tagged.is_none() && preset.wall_block.is_none() && !wall_tags_mapped(&element.tags);
-        let wall_block = tagged.or(preset.wall_block).unwrap_or_else(|| {
+        // Arnis-DK: a house whose colours are left to Arnis draws from the whole palette, as an
+        // undated one does: the years the register knows narrow an old town to its brick.
+        // What is built on to a house draws as a house, whatever it is itself.
+        let (wall_category, wall_era, preset_wall) = match element
+            .tags
+            .get(crate::danish_buildings::PLAIN_TAG)
+            .map(String::as_str)
+        {
+            Some("addition") => (BuildingCategory::House, ArchEra::Unknown, None),
+            Some(_) => (category, ArchEra::Unknown, preset.wall_block),
+            None => (category, era, preset.wall_block),
+        };
+        let wall_block = tagged.or(preset_wall).unwrap_or_else(|| {
             determine_wall_block(
                 element,
-                category,
-                era,
+                wall_category,
+                wall_era,
                 climate,
                 building_height,
                 &roof_ctx,
@@ -6182,15 +6194,18 @@ fn modern_brick(
         "brick" | "bricks"
     );
     let coloured = tags.contains_key("building:colour") || tags.contains_key("colour");
-    let year = tags
-        .get("start_date")
-        .and_then(|d| d.trim().get(..4))
-        .and_then(|y| y.parse::<i32>().ok())?;
-    let levels = tags
-        .get("building:levels")
-        .and_then(|l| l.trim().parse::<f64>().ok())?;
-    (brick && !coloured && year >= MODERN_BRICK_FROM && levels >= MODERN_BRICK_LEVELS)
+    (brick && !coloured && modern_brick_block(tags))
         .then(|| MODERN_BRICK[rng.random_range(0..MODERN_BRICK.len())])
+}
+
+/// Arnis-DK: a block of three storeys or more from 1990 on, whose brick is mostly pale.
+pub fn modern_brick_block(tags: &HashMap<String, String>) -> bool {
+    let number = |key: &str, digits: usize| {
+        let text = tags.get(key)?.trim();
+        text.get(..digits.min(text.len()))?.parse::<f64>().ok()
+    };
+    number("start_date", 4).is_some_and(|year| year >= f64::from(MODERN_BRICK_FROM))
+        && number("building:levels", 8).is_some_and(|levels| levels >= MODERN_BRICK_LEVELS)
 }
 
 /// Facade materials a tagged colour is matched within.
@@ -11477,6 +11492,9 @@ const TILE_BRICK: Block = BRICK;
 const TILE_DARK: Block = MANGROVE_PLANKS;
 const TILE_BROWN: Block = NETHER_BRICK;
 const TILE_ORANGE: Block = TERRACOTTA;
+/// Arnis-DK: bright orange clay tile, the roof of nearly every old Danish town. The other
+/// shades are laid in brick and granite, and a town under them read as brick all over.
+const TILE_BRIGHT: Block = ACACIA_PLANKS;
 const SLATE: Block = COBBLED_DEEPSLATE;
 const SLATE_DARK: Block = DEEPSLATE_TILES;
 const GLAZED_BLACK: Block = POLISHED_BLACKSTONE_BRICKS;
@@ -11535,7 +11553,14 @@ fn patched_roof_block(roof: Block, roof_type: RoofType, mapped: bool) -> Block {
 
 /// The clay tile families, which `roof:material=tile` and warm `roof:colour`
 /// values choose among.
-const TILE_FAMILIES: [Block; 5] = [TILE_RED, TILE_BRICK, TILE_DARK, TILE_BROWN, TILE_ORANGE];
+const TILE_FAMILIES: [Block; 6] = [
+    TILE_RED,
+    TILE_BRICK,
+    TILE_DARK,
+    TILE_BROWN,
+    TILE_ORANGE,
+    TILE_BRIGHT,
+];
 
 type RoofPool = &'static [(Block, u8)];
 
@@ -12046,12 +12071,13 @@ fn tagged_roof_block(
 /// Arnis-DK: how often each clay tile is the one a tiled roof takes when nothing says
 /// which. Danish tile is red before it is dark; an even draw made two roofs in five dark
 /// red or near black.
-const TILE_SHARES: [(Block, u32); 5] = [
-    (TILE_BRICK, 40),
-    (TILE_ORANGE, 25),
-    (TILE_RED, 20),
-    (TILE_DARK, 10),
-    (TILE_BROWN, 5),
+const TILE_SHARES: [(Block, u32); 6] = [
+    (TILE_BRIGHT, 50),
+    (TILE_ORANGE, 15),
+    (TILE_BRICK, 12),
+    (TILE_RED, 10),
+    (TILE_DARK, 9),
+    (TILE_BROWN, 4),
 ];
 
 /// Arnis-DK: a shade of `family` for a roof whose colour is not known.
@@ -12153,7 +12179,8 @@ fn roof_material_family(material: &str) -> Option<&'static [Block]> {
 }
 
 /// Mean texture colour of the roof family blocks.
-const ROOF_SHADES: [(Block, (u8, u8, u8)); 10] = [
+const ROOF_SHADES: [(Block, (u8, u8, u8)); 11] = [
+    (TILE_BRIGHT, (168, 90, 50)),
     (TILE_RED, (143, 61, 46)),
     (TILE_BRICK, (150, 97, 83)),
     (TILE_DARK, (117, 54, 48)),
@@ -12246,7 +12273,7 @@ fn roof_distinct_from_wall(roof: Block, wall: Block, region: MaterialRegion) -> 
     } else if warm_tone.is_some() && region != MaterialRegion::BritishIsles {
         // Still clay tile, in a neighbouring shade.
         if wall == BRICK {
-            TILE_ORANGE
+            TILE_BRIGHT
         } else if warm_tone == Some(RED_TONE) {
             TILE_BRICK
         } else {
@@ -22044,6 +22071,7 @@ fn roof_slab_for_stair(stair: Block) -> Option<Block> {
         JUNGLE_STAIRS => JUNGLE_SLAB,
         CHERRY_STAIRS => CHERRY_SLAB,
         MANGROVE_STAIRS => MANGROVE_SLAB,
+        ACACIA_STAIRS => ACACIA_SLAB,
         CRIMSON_STAIRS => CRIMSON_SLAB,
         WARPED_STAIRS => WARPED_SLAB,
         BAMBOO_STAIRS => BAMBOO_SLAB,
@@ -24240,6 +24268,20 @@ fn roof_peak_cap(
             rows
         };
         return Some(span.map_or(rows, |s| rows.min((s.round() as i32).max(1))));
+    }
+    // Arnis-DK: a pitched roof nobody measured, over walls whose height is known.
+    let across = match roof_type {
+        RoofType::Gabled | RoofType::HalfHipped | RoofType::DutchGabled => {
+            Some(ridge.span_cells(config.width(), config.length()))
+        }
+        RoofType::Hipped => Some((config.width().min(config.length()) + 1) as f64),
+        _ => None,
+    };
+    if let Some(rows) = across
+        .filter(|_| !tags.contains_key("roof:height") && !tags.contains_key("roof:angle"))
+        .and_then(|s| crate::danish_buildings::unmeasured_roof_rows(tags, s / scale_factor))
+    {
+        return Some(multiply_scale(rows, scale_factor).max(1));
     }
     if let Some(m) = tags
         .get("roof:height")
@@ -31370,7 +31412,7 @@ mod style_tests {
                 wall,
                 &mut element_rng(1),
             );
-            assert_eq!(b, Some(TILE_ORANGE));
+            assert_eq!(b, Some(TILE_BRIGHT));
         }
         for seed in 0..50u64 {
             let b = roof(&[("roof:material", "roof_tiles")], None, seed).unwrap();
@@ -31387,7 +31429,7 @@ mod style_tests {
         for colour in ["#C97F62", "#9A6E53"] {
             let b = roof(&[("roof:colour", colour)], None, 1).unwrap();
             assert!(
-                matches!(b, TILE_ORANGE | TILE_BRICK),
+                matches!(b, TILE_ORANGE | TILE_BRICK | TILE_BRIGHT),
                 "{colour}: {}",
                 b.name()
             );

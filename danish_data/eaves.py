@@ -341,12 +341,12 @@ def own_eave(measure_of, roof_material=None, levels=None):
     return eave
 
 
-def tags(measure_of, roof_material=None, levels=None):
+def tags(measure_of, roof_material=None, levels=None, built=None):
     """The tags of a measured building; {} where the measurement says nothing."""
     eave = own_eave(measure_of, roof_material, levels)
     top, middle = measure_of['top'], measure_of['middle']
     if not MIN_EAVE_M <= eave <= MAX_EAVE_M or top < eave - MISSING_M:
-        return {}
+        return roof_itself(measure_of)
     part = measure_of.get('high_part') or {}
     # A building with a high part is the low roofs round it: flat, at the height most of
     # them stand at. At Nytorv the hall's roofs stand at several heights, which read as a
@@ -369,8 +369,36 @@ def tags(measure_of, roof_material=None, levels=None):
     if count and count >= MIN_CHECKED_STOREYS and not part.get('higher'):
         need = count * FLAT_STOREY_M if out.get('roof:shape') == 'flat' else (count - 1) * MIN_STOREY_M
         if eave < need:
-            return {}
+            # Built since the laser flew over: it saw what stood there before.
+            new = str(built or '')[:4] >= SCANNED_FROM and measure_of['top'] < need
+            # A street front that holds the storeys, with more low back buildings than front:
+            # Ryesgade 6 and 10 in Aarhus.
+            walls = count * FLAT_STOREY_M
+            front = measure_of['middle'] < walls <= measure_of.get('upper', measure_of['top'])
+            return {} if new or front else roof_itself(measure_of)
     return out
+
+
+# The first flights of the national height model are from this year.
+SCANNED_FROM = '2014'
+# What stands this far over a base of less than half its height is a tower.
+TOWER_M = 30.0
+
+
+def roof_itself(measure_of):
+    """The tags of a building whose corners say nothing of its height, read off its roof: what
+    the laser saw is nearer the truth than the register's storeys. Between an even slope's
+    eaves and its ridge its middle lies halfway. Where most of the roof stands far under its
+    top, the building is as low as most of it: Bredgade 1 in Thyborøn, 3.3 m with a corner of
+    11 m and four storeys in the register, stood 29 m tall. A tower on a low base is left to
+    its storeys: Bohrsgade 2 in Copenhagen is 100 m over a base of 33 m."""
+    top, middle = measure_of['top'], measure_of['middle']
+    if middle < MIN_EAVE_M or (top >= TOWER_M and middle < top / 2):
+        return {}
+    eave = 2 * middle - top
+    if top - eave < FLAT_RISE_M or eave < max(MIN_EAVE_M, middle / 2):
+        return {TAG: f'{middle:.1f}', 'roof:shape': 'flat'}
+    return {TAG: f'{eave:.1f}', 'roof:height': f'{top - eave:.1f}'}
 
 
 def high_part_tags(building, geodanmark_id, part):
@@ -434,7 +462,8 @@ def apply(supplement, measured):
         measure_of = measured.get(own.get('arnis:geodanmark_id'))
         if measure_of is None or 'building' not in own:
             continue
-        new = tags(measure_of, own.get('roof:material'), own.get('building:levels'))
+        new = tags(measure_of, own.get('roof:material'), own.get('building:levels'),
+                   own.get('start_date'))
         # A mapped height or roof stays as it is mapped.
         if not new or any(key in own for key in ('height', 'roof:height', 'roof:shape')):
             continue
