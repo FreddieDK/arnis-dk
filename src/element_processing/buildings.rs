@@ -3121,13 +3121,24 @@ impl BuildingStyle {
             _ => (roof_type, generate_roof),
         };
         // Arnis-DK: a roof measured to rise over its eaves is not a flat lid. A building
-        // closed in by others keeps the lid, as it does whatever a laser saw. A low house is
-        // built flat, as plain Arnis builds it (`danish_buildings::low_house`).
+        // closed in by others keeps the lid, as it does whatever a laser saw. A low house has
+        // a plain low gable (`danish_buildings::low_house`), its shed or garage a flat lid.
+        let low_house = crate::danish_buildings::low_house(&element.tags);
+        let small = (footprint_size as f64)
+            < crate::danish_buildings::LOW_ROOF_FROM_CELLS as f64 * roof_ctx.scale * roof_ctx.scale;
         let (roof_type, generate_roof) = if !element.tags.contains_key("roof:shape")
-            && (crate::danish_buildings::low_house(&element.tags)
+            && ((low_house && (small || roof_ctx.enclosed))
                 || crate::danish_buildings::flat_by_register(&element.tags))
         {
             (RoofType::Flat, false)
+        } else if !element.tags.contains_key("roof:shape")
+            && (low_house
+                || (matches!(roof_type, RoofType::Mansard | RoofType::Gambrel)
+                    && crate::danish_buildings::too_low_for_a_mansard(&element.tags)))
+        {
+            // Arnis gives some large old blocks a mansard; under a roof measured to rise
+            // three or four metres that was a steep band cut off flat.
+            (RoofType::Gabled, true)
         } else if roof_type == RoofType::Flat
             && !element.tags.contains_key("roof:shape")
             && !roof_ctx.enclosed
@@ -16731,6 +16742,9 @@ pub fn generate_buildings(
     // Arnis-DK: the houses of one block roll alike, so the row reads as one street.
     let block_house = crate::danish_buildings::block_of(&element.tags);
     let group_seed = block_house.map_or(group_seed, |block| block ^ 0xDA00_B10C_4005_E5ED);
+    // Arnis-DK: and what is built on to a house looks like the house.
+    let group_seed = crate::danish_buildings::look_of(&element.tags)
+        .map_or(group_seed, |house| house ^ 0xDA00_0100_C0DE_0001);
     let floor_cycle = floor_cycle_for(
         building_type,
         &element.tags,
@@ -24195,10 +24209,10 @@ fn roof_peak_cap(
     ridge: &RidgeFrame,
     scale_factor: f64,
 ) -> Option<i32> {
-    // Arnis-DK: a measured roof tops out where it was measured, but a low house keeps to
-    // Arnis' own pitch (`danish_buildings::low_house`); its roof:height is the measurement's.
+    // Arnis-DK: a measured roof tops out where it was measured, but a low house has a plain
+    // low one (`danish_buildings::low_roof_rows`).
     let low_house = crate::danish_buildings::low_house(tags);
-    if let Some(rows) = crate::danish_buildings::measured_roof_rows(tags).filter(|_| !low_house) {
+    if let Some(rows) = crate::danish_buildings::measured_roof_rows(tags) {
         // Arnis-DK: no steeper than a roof rising as far as it spans, about 63 degrees. A
         // narrow house beside a taller one was measured to the neighbour's top.
         let span = match roof_type {
@@ -24210,13 +24224,27 @@ fn roof_peak_cap(
             RoofType::Hipped => Some((config.width().min(config.length()) + 1) as f64),
             _ => None,
         };
+        let rows = match span.filter(|_| low_house) {
+            Some(s) => crate::danish_buildings::low_roof_rows(tags, s / scale_factor)?,
+            None => rows,
+        };
         let rows = multiply_scale(rows, scale_factor).max(1);
+        // A roof a little short of 1:1 is laid 1:1 and stopped at its height, which leaves
+        // its top flat over a third of the house. It goes on to the ridge, a row or two up.
+        let reach = span
+            .filter(|_| !matches!(roof_type, RoofType::Mansard | RoofType::Gambrel))
+            .map_or(0, |s| ((s - 1.0) / 2.0).floor() as i32);
+        let rows = if rows < reach && 4 * rows >= 3 * reach {
+            reach
+        } else {
+            rows
+        };
         return Some(span.map_or(rows, |s| rows.min((s.round() as i32).max(1))));
     }
     if let Some(m) = tags
         .get("roof:height")
         .and_then(|v| v.trim_end_matches('m').trim().parse::<f64>().ok())
-        .filter(|m| *m > 0.0 && !low_house)
+        .filter(|m| *m > 0.0)
     {
         return Some(multiply_scale(m.round() as i32, scale_factor).max(1));
     }
@@ -29700,14 +29728,19 @@ mod style_tests {
         roof_peak_cap(&tags, rt, &peak_cap_config(w, l), &ridge, 1.0)
     }
 
-    // Arnis-DK: a low house measured with a roof as tall as its walls keeps to Arnis' own
-    // pitch; a block of flats keeps the roof it was measured with.
+    // Arnis-DK: a low house measured with a roof as tall as its walls has a plain low one;
+    // a block of flats keeps the roof it was measured with.
     #[test]
-    fn a_low_house_keeps_to_arnis_own_roof() {
-        let low = [("arnis:eave", "3.9"), ("roof:height", "3.5")];
-        assert_eq!(cap(&low, RoofType::Gabled, 8, 9, None), None);
+    fn a_low_house_has_a_low_roof() {
+        let low = [("arnis:eave", "2.9"), ("roof:height", "4.6")];
+        assert_eq!(cap(&low, RoofType::Gabled, 8, 9, None), Some(2));
+        assert_eq!(cap(&low, RoofType::Gabled, 13, 20, None), Some(3));
         let flats = [("arnis:eave", "9.8"), ("roof:height", "4.4")];
         assert_eq!(cap(&flats, RoofType::Gabled, 16, 30, None), Some(3));
+        // Three rows over a half-span of four would stop flat a row short of the ridge.
+        let town = [("arnis:eave", "9.5"), ("roof:height", "4.1")];
+        assert_eq!(cap(&town, RoofType::Gabled, 9, 12, None), Some(4));
+        assert_eq!(cap(&town, RoofType::Mansard, 9, 12, None), Some(3));
         // A roof:height mapped in OSM, on a house nobody measured, still wins.
         assert_eq!(
             cap(&[("roof:height", "3.5")], RoofType::Gabled, 8, 9, None),
@@ -30324,49 +30357,80 @@ mod style_tests {
         }
     }
 
-    // Arnis-DK: a measured low house is built flat, as plain Arnis builds most houses; a
-    // house a storey taller keeps the pitched roof it was measured with.
+    // Arnis-DK: a measured low house has a gable, never the flat roof plain Arnis draws for
+    // most houses; its shed stays flat. A house a storey taller keeps its measured roof.
     #[test]
-    fn a_measured_low_house_is_flat_and_a_taller_one_pitched() {
+    fn a_measured_low_house_has_a_gable_and_its_shed_a_flat_roof() {
         use crate::element_processing::building_test_support::rect_way;
         let ctx = RoofContext {
             region: BuildingRegion::Europe,
             scale: 1.0,
             ..RoofContext::default()
         };
-        let roof = |eave: &str, levels: &str| {
+        let draw = |kind: &str,
+                    eave: &str,
+                    rise: &str,
+                    levels: &str,
+                    width: i32,
+                    era: ArchEra,
+                    id: u64| {
             let tags: &[(&str, &str)] = &[
-                ("building", "house"),
+                ("building", kind),
                 ("building:levels", levels),
                 ("arnis:eave", eave),
-                ("roof:height", "3.5"),
+                ("roof:height", rise),
                 ("roof:material", "roof_tiles"),
             ];
-            let way = rect_way(77, 20, 20, 30, 28, tags);
-            let (h, tall) = calculate_building_height(&way, "house", 0, 1.0, None, 3, 99, 77);
+            let way = rect_way(id, 20, 20, 20 + width, 28, tags);
+            let cells = ((width + 1) * 9) as usize;
+            let (h, tall) = calculate_building_height(&way, kind, 0, 1.0, None, 3, cells, id);
             let category =
-                BuildingCategory::from_element(&way, tall, h, 77, 1.0, BuildingRegion::Europe);
+                BuildingCategory::from_element(&way, tall, h, id, 1.0, BuildingRegion::Europe);
             let preset = BuildingStylePreset::for_category(category);
-            let mut rng = element_rng(77);
+            let mut rng = element_rng(id);
             BuildingStyle::resolve(
                 &preset,
                 &way,
-                "house",
+                kind,
                 category,
-                ArchEra::Unknown,
+                era,
                 Climate::Temperate,
                 DetailTier::Standard,
                 h,
                 false,
-                99,
-                77,
+                cells,
+                id,
                 ctx,
                 &mut rng,
             )
             .roof_type
         };
-        assert_eq!(roof("3.9", "1"), RoofType::Flat);
-        assert_ne!(roof("6.2", "2"), RoofType::Flat);
+        let roof = |eave: &str, levels: &str, width: i32| {
+            draw("house", eave, "3.5", levels, width, ArchEra::Unknown, 77)
+        };
+        assert_eq!(roof("3.9", "1", 10), RoofType::Gabled);
+        assert_eq!(roof("2.6", "1", 3), RoofType::Flat);
+        assert_ne!(roof("6.2", "2", 10), RoofType::Flat);
+        // Over the ids that draw a mansard or a barn roof, a rise of 3.5 m never holds one.
+        let town_house = |id: u64, rise: &str| {
+            draw(
+                "apartments",
+                "15.2",
+                rise,
+                "5",
+                50,
+                ArchEra::HistoricOrnate,
+                id,
+            )
+        };
+        for seed in 0..120 {
+            let shape = town_house(seed, "3.5");
+            assert!(
+                !matches!(shape, RoofType::Mansard | RoofType::Gambrel),
+                "{seed}"
+            );
+        }
+        assert!((0..120).any(|seed| town_house(seed, "6.5") == RoofType::Mansard));
     }
 
     // Arnis-DK: a block the register roofs with built-up felt (a flat roof) stays flat under a
@@ -31519,9 +31583,20 @@ mod style_tests {
             );
         }
         // An office of glass keeps its tinted curtain wall.
-        let way = rect_way(3, 0, 0, 6, 4, &[("building", "office"), ("building:material", "glass")]);
-        assert!(determine_wall_block_from_tags(&way, BuildingCategory::Office, &mut element_rng(1))
-            .is_some_and(is_glass_wall));
+        let way = rect_way(
+            3,
+            0,
+            0,
+            6,
+            4,
+            &[("building", "office"), ("building:material", "glass")],
+        );
+        assert!(determine_wall_block_from_tags(
+            &way,
+            BuildingCategory::Office,
+            &mut element_rng(1)
+        )
+        .is_some_and(is_glass_wall));
     }
 
     #[test]
@@ -32437,17 +32512,21 @@ mod facade_integration_tests {
         editor.set_ground_marks_only(true);
         for way in [
             rect_way(1, 10, 10, 20, 18, &[("building", "house")]),
-            rect_way(2, 40, 10, 50, 18, &[("building", "detached"), ("building:levels", "2")]),
+            rect_way(
+                2,
+                40,
+                10,
+                50,
+                18,
+                &[("building", "detached"), ("building:levels", "2")],
+            ),
             rect_way(4, 100, 10, 110, 18, &[("building", "retail")]),
         ] {
             run_building(&mut editor, &way, &empty, &empty);
         }
         editor.set_ground_marks_only(false);
-        let marked = |mark: GroundMark, x: i32| {
-            editor
-                .ground_marks(mark)
-                .is_some_and(|m| m.contains(x, 14))
-        };
+        let marked =
+            |mark: GroundMark, x: i32| editor.ground_marks(mark).is_some_and(|m| m.contains(x, 14));
         assert!(marked(GroundMark::Dwelling, 15), "house");
         assert!(marked(GroundMark::House, 15), "mapped as a house");
         assert!(marked(GroundMark::Dwelling, 45), "detached house");
@@ -33303,7 +33382,9 @@ mod facade_integration_tests {
             let way = rect_way(79, 10, 10, 16, 14, tags);
             let mut editor = test_editor(&xz);
             run_building(&mut editor, &way, &road, &footprints);
-            let top = editor.highest_block_between(13, 12, 0, 200).expect("a roof");
+            let top = editor
+                .highest_block_between(13, 12, 0, 200)
+                .expect("a roof");
             // The middle of the long south wall, a row under the roof.
             let side = editor.get_block_absolute(13, top - 1, 10);
             (top, side.is_some_and(|b| b != AIR))
@@ -33313,11 +33394,18 @@ mod facade_integration_tests {
         let (low, low_side) = build(&[("building", "carport"), ("arnis:eave", "2.4")]);
         assert!(!low_side, "a carport is open at its sides");
         let (high, _) = build(&[("building", "carport"), ("arnis:eave", "4.1")]);
-        assert_eq!(high - low, 1, "4.1 m stands a row over 2.4 m (three rows at the least)");
+        assert_eq!(
+            high - low,
+            1,
+            "4.1 m stands a row over 2.4 m (three rows at the least)"
+        );
         let (canopy, _) = build(&[("building", "roof"), ("arnis:eave", "2.4")]);
         assert_eq!(canopy, low);
         let (unmeasured, _) = build(&[("building", "carport")]);
-        assert_eq!(unmeasured, low, "a carport is three rows without a measurement");
+        assert_eq!(
+            unmeasured, low,
+            "a carport is three rows without a measurement"
+        );
         assert!(garage_top >= low);
     }
 

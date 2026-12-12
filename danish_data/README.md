@@ -436,17 +436,27 @@ In the generator (`danish_buildings`):
     windows, door and sign are drawn for it.
 - **The roof** tops out where it was measured, and one measured to rise is never built
   flat. A mansard too: its steep band and top stay under the measured or mapped rise,
-  where Arnis built a band of four blocks and a top of six whatever was measured. Its shape stays the generator's choice. It rises no more than it spans, about
+  where Arnis built a band of four blocks and a top of six whatever was measured. Its shape
+  stays the generator's choice, but for a mansard or a barn roof measured to rise less than
+  5 m, which is a gable: Arnis gives some large old blocks a mansard, and under a low roof it
+  was a steep band cut off flat (`too_low_for_a_mansard`). A roof measured a row or two short
+  of 45 degrees goes on up to its ridge; stopped where it was measured, its top lay flat over
+  a third of the house. It rises no more than it spans, about
   63 degrees: a narrow house beside a taller one was measured to the neighbour's top.
 - **A flat roof under tile or thatch,** measured or mapped, takes the colour measured on
   it, else the plain flat roof (`flat_under_a_pitched_covering`). The register's covering
   belongs to a pitched roof the building may not have.
 - **A low house** (walls of five rows or fewer under a measured pitched roof) keeps the
-  measured walls and gets a flat roof, as plain Arnis builds most houses (`low_house`). A
-  house of one storey has a roof as tall as its walls; built a block a metre that read as
-  a roof with a house under it, and even at Arnis' own pitch it looked heavier than the
-  plain box beside it. Where OSM maps a roof shape the shape stays, at Arnis' own pitch.
-  In Slagelse 600 of the 1,037 measured pitched roofs are such houses.
+  measured walls and gets a plain low gable: one to three rows by its span, in slabs, up to
+  a ridge (`low_house`, `low_roof_rows`). Its real roof is as tall as its walls; built a
+  block a metre that read as a roof with a house under it. From 8 to 12 December 2026 such
+  a house was flat, which suited a villa road in Slagelse; in Rønne, where nine houses in
+  ten are low and tiled, three in four of the pitched roofs went flat. Now 4 per cent do
+  there, and 3 in Slagelse. A shed or garage under 40 m² stays flat.
+- **An addition** looks like its house (`share_looks`). The register keeps a wing, an
+  extension or a lean-to as a building of its own, and each drew its own brick and tile, so
+  one house stood as two. Buildings that share an address and a wall are drawn from one
+  seed. An addition whose walls or roof the register says nothing about takes the house's.
 - **An OpenStreetMap building** takes the measurement of the register building covering
   at least half of it. Where none does but the measured ones under it together do, as
   under two houses mapped as one outline, it takes the one in the middle by height.

@@ -480,11 +480,11 @@ pub fn measured_walls(tags: &HashMap<String, String>) -> Option<i32> {
 /// A low house: measured walls of at most this many rows.
 pub const LOW_HOUSE_WALLS: i32 = 5;
 
-/// Whether a measured building is a low house: one storey under a pitched roof. It is built
-/// with its measured walls and a flat roof, as plain Arnis builds most houses. Its roof is
-/// as tall as its walls; built a block a metre that read as a roof with a house under it,
-/// and in a stepped pitch it looked heavier than the plain box beside it. Where OSM maps a
-/// roof shape the shape stays, at Arnis' own pitch, at most 0.6 of the walls.
+/// Whether a measured building is a low house: one storey under a pitched roof. Its roof is
+/// as tall as its walls; built a block a metre that read as a roof with a house under it. It
+/// is built with its measured walls and a plain low gable (`low_roof_rows`). For four days
+/// it had a flat roof, which suits a villa road; but Rønne, where nine houses in ten are
+/// low and tiled, lost nearly every pitched roof it has.
 ///
 /// A thatched house is not one: its tall roof is what it is known by, and the register
 /// says it has one (no flat roof is thatched). It keeps the roof measured over it.
@@ -492,6 +492,27 @@ pub fn low_house(tags: &HashMap<String, String>) -> bool {
     measured_rise(tags).is_some()
         && measured_walls(tags).is_some_and(|w| w <= LOW_HOUSE_WALLS)
         && !thatched(tags)
+}
+
+/// A mansard is a storey in the roof: a steep band of some three metres and a flatter top
+/// over it. Measured lower than this it is none, and drawn as one it is a band with a lid.
+const MANSARD_RISE_M: f64 = 5.0;
+
+/// Whether a building was measured with a roof too low to be a mansard.
+pub fn too_low_for_a_mansard(tags: &HashMap<String, String>) -> bool {
+    measured_rise(tags).is_some_and(|rise| rise < MANSARD_RISE_M)
+}
+
+/// A low house of fewer cells than this is a shed or a garage, and keeps a flat roof.
+pub const LOW_ROOF_FROM_CELLS: usize = 40;
+
+/// The rows of a low house's roof across `span` cells: one to three, and always so few that
+/// it is laid in slabs, a smooth slope that closes in a ridge rather than a flight of steps.
+/// Never more than was measured.
+pub fn low_roof_rows(tags: &HashMap<String, String>, span: f64) -> Option<i32> {
+    let reach = ((span - 1.0) / 2.0).floor().max(1.0);
+    let rows = ((reach * 0.74) as i32).clamp(1, 3);
+    Some(rows.min(measured_roof_rows(tags)?))
 }
 
 /// Whether the register or the map roofs a building with thatch.
@@ -623,6 +644,153 @@ const PARTY_WALL_BLOCKS: usize = 3;
 /// And their eaves, where both were measured, stand within this of each other, in metres.
 const SAME_EAVES_M: f64 = 1.0;
 
+/// How many blocks of wall each two of `ways` share: those both outlines run through.
+fn shared_walls(ways: &[&ProcessedWay]) -> HashMap<(usize, usize), usize> {
+    walls_within(ways, 0)
+}
+
+/// The same, where the second outline may run up to `gap` blocks beside the first: two
+/// outlines drawn on their own seldom meet in the same blocks.
+fn walls_within(ways: &[&ProcessedWay], gap: i32) -> HashMap<(usize, usize), usize> {
+    let mut on_cell: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, way) in ways.iter().enumerate() {
+        let mut cells: HashSet<(i32, i32)> = HashSet::new();
+        for pair in way.nodes.windows(2) {
+            for (x, _, z) in
+                crate::bresenham::bresenham_line(pair[0].x, 0, pair[0].z, pair[1].x, 0, pair[1].z)
+            {
+                cells.insert((x, z));
+            }
+        }
+        for cell in cells {
+            on_cell.entry(cell).or_default().push(i);
+        }
+    }
+    let mut shared: HashMap<(usize, usize), usize> = HashMap::new();
+    for (&(x, z), on) in &on_cell {
+        for &a in on {
+            // Every other way with a wall here or beside here, once for this block.
+            let near: HashSet<usize> = (-gap..=gap)
+                .flat_map(|dx| (-gap..=gap).map(move |dz| (x + dx, z + dz)))
+                .filter_map(|cell| on_cell.get(&cell))
+                .flatten()
+                .copied()
+                .filter(|&b| b > a)
+                .collect();
+            for b in near {
+                *shared.entry((a, b)).or_default() += 1;
+            }
+        }
+    }
+    shared
+}
+
+/// The first of the row `i` belongs to, in a list where each names an earlier one.
+fn root(row: &mut [usize], mut i: usize) -> usize {
+    while row[i] != i {
+        row[i] = row[row[i]];
+        i = row[i];
+    }
+    i
+}
+
+/// On a house and what is built on to it, under one address: the id of the house. The
+/// building code draws their walls, roof and windows from one seed, so they match.
+pub const LOOK_TAG: &str = "arnis:look";
+
+/// The house a building looks like, where it is a part of one.
+pub fn look_of(tags: &HashMap<String, String>) -> Option<u64> {
+    tags.get(LOOK_TAG)?.parse().ok()
+}
+
+/// Gives a house and the buildings on to it at the same address one look. The register
+/// keeps an extension, a wing or a lean-to as a building of its own; each drew its own brick
+/// and its own tile, and one house stood as two. In central Rønne 518 pairs share an address
+/// and a wall. What the register says an addition is made of stays; where it says nothing,
+/// the house's walls and roof go on. Returns how many additions took their house's look.
+pub fn share_looks(elements: &mut [ProcessedElement]) -> usize {
+    let at: Vec<usize> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, element)| {
+            let tags = element.tags();
+            matches!(element, ProcessedElement::Way(_))
+                && tags.contains_key("arnis:address")
+                && !tags.contains_key("building:part")
+                && !matches!(
+                    tags.get("building").map(String::as_str),
+                    None | Some("greenhouse" | "carport" | "roof")
+                )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let ways: Vec<&ProcessedWay> = at
+        .iter()
+        .filter_map(|&i| match &elements[i] {
+            ProcessedElement::Way(way) => Some(way),
+            _ => None,
+        })
+        .collect();
+    let mut house: Vec<usize> = (0..ways.len()).collect();
+    for (&(a, b), &blocks) in &walls_within(&ways, 1) {
+        if blocks >= PARTY_WALL_BLOCKS
+            && ways[a].tags.get("arnis:address") == ways[b].tags.get("arnis:address")
+        {
+            let (ra, rb) = (root(&mut house, a), root(&mut house, b));
+            if ra != rb {
+                house[ra.max(rb)] = ra.min(rb);
+            }
+        }
+    }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..ways.len() {
+        let r = root(&mut house, i);
+        groups.entry(r).or_default().push(i);
+    }
+    let ground = |i: usize| Polygon::new(ring(ways[i]), vec![]).unsigned_area();
+    let mut looks: Vec<(usize, Vec<(String, String)>)> = Vec::new();
+    let mut additions = 0;
+    for members in groups.into_values().filter(|members| members.len() > 1) {
+        // The house is the one the register counts storeys in, the largest of them.
+        let Some(&main) = members.iter().max_by(|&&a, &&b| {
+            let lived_in = |i: usize| ways[i].tags.contains_key("building:levels");
+            lived_in(a)
+                .cmp(&lived_in(b))
+                .then(ground(a).total_cmp(&ground(b)))
+                .then(ways[b].id.cmp(&ways[a].id))
+        }) else {
+            continue;
+        };
+        let tags = &ways[main].tags;
+        let block = tags.get(BLOCK_HOUSE_TAG);
+        if block.is_none() {
+            looks.push((at[main], vec![(LOOK_TAG.into(), ways[main].id.to_string())]));
+        }
+        for &i in members.iter().filter(|&&i| i != main) {
+            let own = &ways[i].tags;
+            // A house of a block looks like its block, and so does what is built on to it.
+            let mut takes = vec![match block {
+                Some(block) => (BLOCK_HOUSE_TAG.to_string(), block.clone()),
+                None => (LOOK_TAG.to_string(), ways[main].id.to_string()),
+            }];
+            let flat = own.get("roof:shape").is_some_and(|shape| shape == "flat");
+            for (key, wanted) in [("building:material", true), ("roof:material", !flat)] {
+                if let Some(value) = tags.get(key).filter(|_| wanted && !own.contains_key(key)) {
+                    takes.push((key.to_string(), value.clone()));
+                }
+            }
+            looks.push((at[i], takes));
+            additions += 1;
+        }
+    }
+    for (i, takes) in looks {
+        if let ProcessedElement::Way(way) = &mut elements[i] {
+            way.tags.extend(takes);
+        }
+    }
+    additions
+}
+
 /// What says two neighbours were built as one: the year, what they are made of, and
 /// where the register counts them, their storeys.
 fn built_as(tags: &HashMap<String, String>) -> Option<(String, String, Option<String>)> {
@@ -671,39 +839,10 @@ pub fn agree_on_walls(
         })
         .collect();
 
-    // Which houses share wall: the blocks their outlines both run through.
-    let mut on_cell: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-    for (i, house) in houses.iter().enumerate() {
-        let mut cells: HashSet<(i32, i32)> = HashSet::new();
-        for pair in house.way.nodes.windows(2) {
-            for (x, _, z) in
-                crate::bresenham::bresenham_line(pair[0].x, 0, pair[0].z, pair[1].x, 0, pair[1].z)
-            {
-                cells.insert((x, z));
-            }
-        }
-        for cell in cells {
-            on_cell.entry(cell).or_default().push(i);
-        }
-    }
-    let mut shared: HashMap<(usize, usize), usize> = HashMap::new();
-    for on in on_cell.values().filter(|on| on.len() > 1) {
-        for (n, &a) in on.iter().enumerate() {
-            for &b in &on[n + 1..] {
-                *shared.entry((a.min(b), a.max(b))).or_default() += 1;
-            }
-        }
-    }
+    let shared = shared_walls(&houses.iter().map(|house| house.way).collect::<Vec<_>>());
 
     // Rows: neighbours built as one, joined up.
     let mut row: Vec<usize> = (0..houses.len()).collect();
-    fn root(row: &mut [usize], mut i: usize) -> usize {
-        while row[i] != i {
-            row[i] = row[row[i]];
-            i = row[i];
-        }
-        i
-    }
     for (&(a, b), &blocks) in &shared {
         let (one, other) = (&houses[a], &houses[b]);
         let eaves_agree = match (one.eave, other.eave) {
@@ -1598,6 +1737,8 @@ pub fn apply(
     println!("Danish buildings: {added} added, {filled} enriched, {skipped} overlapping footprints omitted");
     let (measured, by_storeys, left) = level_the_unmeasured(elements, args.scale);
     println!("Danish heights: {measured} buildings as measured or mapped, {by_storeys} homes and sheds by their storeys, {left} left to the generator");
+    let additions = share_looks(elements);
+    println!("Danish additions: {additions} look like the house they are built on to");
     if !greenery.is_empty() {
         println!("Danish hedges and scrub: {}", greenery.len());
         elements.extend(greenery);
@@ -1629,6 +1770,61 @@ mod tests {
 
     fn building(id: u64, x: i32, z: i32, size: i32) -> ProcessedElement {
         rect(id, x, z, size, size)
+    }
+
+    /// Rønne: a house, the wing on to it and the shed across the yard, all one address, and
+    /// the neighbour wall to wall with another.
+    #[test]
+    fn what_is_built_on_to_a_house_looks_like_it() {
+        let at = |mut e: ProcessedElement, address: &str, more: &[(&str, &str)]| {
+            if let ProcessedElement::Way(w) = &mut e {
+                w.tags.insert("arnis:address".into(), address.into());
+                w.tags.extend(tags_of(more));
+            }
+            e
+        };
+        let house = [
+            ("building:levels", "1"),
+            ("building:material", "brick"),
+            ("roof:material", "roof_tiles"),
+        ];
+        let mut elements = vec![
+            at(rect(1, 0, 0, 6, 8), "Vej 1", &[]),
+            at(rect(2, 6, 0, 10, 8), "Vej 1", &house),
+            at(rect(3, 30, 0, 5, 5), "Vej 1", &[]),
+            at(rect(4, 16, 0, 10, 8), "Vej 3", &house),
+            at(
+                // Drawn on its own, a block off the house.
+                rect(5, 6, 9, 5, 5),
+                "Vej 1",
+                &[("building:material", "wood"), ("roof:shape", "flat")],
+            ),
+        ];
+        assert_eq!(share_looks(&mut elements), 2);
+        let look = |i: usize| look_of(elements[i].tags());
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(look),
+            [Some(2), Some(2), None, None, Some(2)]
+        );
+        let tag = |i: usize, key: &str| elements[i].tags().get(key).cloned();
+        assert_eq!(tag(0, "building:material").as_deref(), Some("brick"));
+        assert_eq!(tag(0, "roof:material").as_deref(), Some("roof_tiles"));
+        // What the register says of an addition stays, and a flat one takes no tile.
+        assert_eq!(tag(4, "building:material").as_deref(), Some("wood"));
+        assert_eq!(tag(4, "roof:material"), None);
+        // On to a house that was cut out of a block, it looks like the block.
+        for e in &mut elements {
+            if let ProcessedElement::Way(w) = e {
+                w.tags.remove(LOOK_TAG);
+            }
+        }
+        mark_block_house(&mut elements[1], 77);
+        share_looks(&mut elements);
+        assert_eq!(
+            [0, 1, 2].map(|i: usize| block_of(elements[i].tags())),
+            [Some(77), Some(77), None]
+        );
+        assert!(elements.iter().all(|e| look_of(e.tags()).is_none()));
     }
 
     fn rect(id: u64, x: i32, z: i32, w: i32, h: i32) -> ProcessedElement {
@@ -2014,8 +2210,15 @@ mod tests {
             (Some(3), Some(4))
         );
         assert_eq!(measured_rise(&house), Some(4.6));
-        // Its roof is left to Arnis' own pitch; a block of flats keeps the one measured.
+        // Its roof is a low gable by its span; a block of flats keeps the one measured.
         assert!(low_house(&house));
+        let rows = |span: f64| low_roof_rows(&house, span);
+        assert_eq!(
+            [4.0, 6.0, 7.0, 9.0, 11.0, 16.0].map(rows),
+            [1, 1, 2, 2, 3, 3].map(Some)
+        );
+        let barely = tags(&[(EAVE_TAG, "2.9"), ("roof:height", "1.6")]);
+        assert_eq!(low_roof_rows(&barely, 16.0), Some(1));
         assert!(!low_house(&tags(&[
             (EAVE_TAG, "9.8"),
             ("roof:height", "4.4")
@@ -2034,7 +2237,10 @@ mod tests {
         ]);
         assert!(!low_house(&thatched_house));
         assert_eq!(
-            (measured_walls(&thatched_house), measured_roof_rows(&thatched_house)),
+            (
+                measured_walls(&thatched_house),
+                measured_roof_rows(&thatched_house)
+            ),
             (Some(3), Some(3))
         );
         // A flat roof's deck lies on the walls: a garage stays three rows, a block of
