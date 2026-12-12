@@ -74,6 +74,15 @@ class EaveTests(unittest.TestCase):
         # Bohrsgade 2, Copenhagen: a tower on its base stands at its storeys.
         self.assertEqual(eaves.tags({'eave': 31.8, 'top': 100.4, 'middle': 33.0, 'low': 29.2, 'upper': 33.8}, None, '30'), {})
 
+    def test_a_sliver_of_a_taller_neighbour_is_not_the_ridge(self):
+        # Danmarksgade 21A, Fredericia.
+        shop = {'eave': 6.0, 'top': 18.4, 'middle': 7.5, 'low': 2.9, 'upper': 8.2}
+        self.assertEqual(eaves.tags(shop, 'fibercement', '2'), {eaves.TAG: '6.0', 'roof:height': '3.1'})
+        # Saddle and hipped roofs keep the ridge they were measured with.
+        for upper in (8.3, 7.0):
+            steep = {'eave': 4.0, 'top': 9.5, 'middle': 6.5, 'low': 4.2, 'upper': upper}
+            self.assertEqual(eaves.tags(steep, 'roof_tiles', '1'), {eaves.TAG: '4.0', 'roof:height': '5.5'})
+
     def test_corners_shared_with_a_taller_neighbour_are_not_the_eaves(self):
         # A low house against a tall one: two of its corners at its own eaves, 3 m, and
         # the rest at the neighbour's, 9 m.

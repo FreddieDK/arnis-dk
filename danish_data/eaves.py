@@ -341,6 +341,25 @@ def own_eave(measure_of, roof_material=None, levels=None):
     return eave
 
 
+# On a saddle roof three quarters of the ground lies under three quarters of the rise, on a
+# hipped one under half of it. A top this many times as far over the eaves, and this far over
+# them all, is no ridge.
+STRAY_TOP = 2.2
+STRAY_TOP_M = 3.0
+RIDGE_OVER_UPPER = 1.4
+
+
+def rise_of(measure_of, eave):
+    """How far the roof rises over its eaves. A sliver of a taller neighbour inside the outline,
+    or a tree over it, is the top the laser saw and not the ridge: Danmarksgade 21A in
+    Fredericia has its roof at 8 m, against a house of 18 m, and got a spire of 12 m."""
+    top, upper = measure_of['top'], measure_of.get('upper')
+    rise = top - eave
+    if upper is not None and top - upper > STRAY_TOP_M and rise > STRAY_TOP * max(upper - eave, 0):
+        return max(upper - eave, 0) * RIDGE_OVER_UPPER
+    return rise
+
+
 def tags(measure_of, roof_material=None, levels=None, built=None):
     """The tags of a measured building; {} where the measurement says nothing."""
     eave = own_eave(measure_of, roof_material, levels)
@@ -353,7 +372,7 @@ def tags(measure_of, roof_material=None, levels=None, built=None):
     # slope, and the register's tile, the front's, laid it in tile.
     if part.get('host_flat', 'higher' not in part and bool(part)):
         return {TAG: f'{max(eave, middle):.1f}', 'roof:shape': 'flat'}
-    rise = top - eave
+    rise = rise_of(measure_of, eave)
     out = {TAG: f'{eave:.1f}'}
     if rise < FLAT_RISE_M or middle - eave < FLAT_MIDDLE_M:
         out['roof:shape'] = 'flat'

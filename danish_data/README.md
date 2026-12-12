@@ -408,6 +408,12 @@ Slagelse, Odense and Aarhus two to three metres too tall at the median.
     27 in Ringsted (17). Slagelse's two before were the front at Nytorv and the tall
     brick block of the old works on Sdr. Stationsvej. The outline stepped aside for 23 of
     30 in Slagelse, 38 of 86 in Aarhus, 36 of 87 in Copenhagen and 18 of 26 in Ringsted.
+- **A top that cannot be the ridge** (`rise_of`): a sliver of a taller neighbour inside the
+  outline, or a tree over it. Where the top lies more than 2.2 times as far over the eaves
+  as three quarters of the roof does, the roof rises 1.4 times as far as those instead.
+  Danmarksgade 21A in Fredericia, its roof at 8 m, got one of 12 m over walls of 6. It is
+  6 buildings of 2,116 in Fredericia, 6 in Rønne, 9 in Slagelse and 229 of 15,762 in
+  central Copenhagen.
 - **Corners that cannot be right** give way to the roof itself (`roof_itself`): corners at
   the ground or far over the roof, and eaves that cannot hold the storeys the register
   counts (from three storeys, 2.4 m each under a flat roof, and all but the top one at
