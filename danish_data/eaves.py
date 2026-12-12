@@ -365,7 +365,7 @@ def tags(measure_of, roof_material=None, levels=None, built=None):
     eave = own_eave(measure_of, roof_material, levels)
     top, middle = measure_of['top'], measure_of['middle']
     if not MIN_EAVE_M <= eave <= MAX_EAVE_M or top < eave - MISSING_M:
-        return roof_itself(measure_of)
+        return roof_itself(measure_of, roof_material, levels)
     part = measure_of.get('high_part') or {}
     # A building with a high part is the low roofs round it: flat, at the height most of
     # them stand at. At Nytorv the hall's roofs stand at several heights, which read as a
@@ -394,7 +394,7 @@ def tags(measure_of, roof_material=None, levels=None, built=None):
             # Ryesgade 6 and 10 in Aarhus.
             walls = count * FLAT_STOREY_M
             front = measure_of['middle'] < walls <= measure_of.get('upper', measure_of['top'])
-            return {} if new or front else roof_itself(measure_of)
+            return {} if new or front else roof_itself(measure_of, roof_material, levels)
     return out
 
 
@@ -402,9 +402,13 @@ def tags(measure_of, roof_material=None, levels=None, built=None):
 SCANNED_FROM = '2014'
 # What stands this far over a base of less than half its height is a tower.
 TOWER_M = 30.0
+# A roof whose low end lies this far under three quarters of it is steep, not flat, unless its
+# covering is one laid flat.
+STEEP_M = 5.0
+FLAT_COVERINGS = ('tar_paper', 'built_up', 'metal')
 
 
-def roof_itself(measure_of):
+def roof_itself(measure_of, roof_material=None, levels=None):
     """The tags of a building whose corners say nothing of its height, read off its roof: what
     the laser saw is nearer the truth than the register's storeys. Between an even slope's
     eaves and its ridge its middle lies halfway. Where most of the roof stands far under its
@@ -416,6 +420,17 @@ def roof_itself(measure_of):
         return {}
     eave = 2 * middle - top
     if top - eave < FLAT_RISE_M or eave < max(MIN_EAVE_M, middle / 2):
+        # Sankt Mortens Kirke in Randers: a steep roof from 10 m to 28 over a nave and its
+        # aisles, whose middle says nothing of where it starts.
+        low, upper = measure_of.get('low'), measure_of.get('upper')
+        if low is not None and upper - low >= STEEP_M and roof_material not in FLAT_COVERINGS:
+            # Over walls at least half as tall as it, or it is a shed under a neighbour or a tree.
+            # Hipped: the outline of such a building is a nave with its porch and chancel, and a
+            # saddle roof as steep as that over it came out in spikes.
+            under = round(low - LOW_OVER_EAVE_M, 1)
+            rise = rise_of(measure_of, under)
+            if under >= max(MIN_EAVE_M, rise / 2) and holds_storeys(under, levels):
+                return {TAG: f'{under:.1f}', 'roof:shape': 'hipped', 'roof:height': f'{rise:.1f}'}
         return {TAG: f'{middle:.1f}', 'roof:shape': 'flat'}
     return {TAG: f'{eave:.1f}', 'roof:height': f'{top - eave:.1f}'}
 

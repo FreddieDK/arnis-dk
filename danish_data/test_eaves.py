@@ -74,6 +74,17 @@ class EaveTests(unittest.TestCase):
         # Bohrsgade 2, Copenhagen: a tower on its base stands at its storeys.
         self.assertEqual(eaves.tags({'eave': 31.8, 'top': 100.4, 'middle': 33.0, 'low': 29.2, 'upper': 33.8}, None, '30'), {})
 
+    def test_a_steep_roof_is_not_flat_for_its_corners(self):
+        # Sankt Mortens Kirke, Randers: corners at the ground.
+        church = {'eave': 0.0, 'top': 28.5, 'middle': 17.6, 'low': 10.9, 'upper': 20.7}
+        self.assertEqual(eaves.tags(church, None, '1', '1530'),
+                         {eaves.TAG: '10.3', 'roof:shape': 'hipped', 'roof:height': '18.2'})
+        # Under tar paper it is flat roofs at several heights.
+        self.assertEqual(eaves.tags(church, 'tar_paper', '1', '1960'), {eaves.TAG: '17.6', 'roof:shape': 'flat'})
+        # A small building under a tree or against a tall neighbour gets no spire.
+        shed = {'eave': 0.5, 'top': 15.3, 'middle': 3.0, 'low': 2.6, 'upper': 8.9}
+        self.assertEqual(eaves.tags(shed, None), {eaves.TAG: '3.0', 'roof:shape': 'flat'})
+
     def test_a_sliver_of_a_taller_neighbour_is_not_the_ridge(self):
         # Danmarksgade 21A, Fredericia.
         shop = {'eave': 6.0, 'top': 18.4, 'middle': 7.5, 'low': 2.9, 'upper': 8.2}

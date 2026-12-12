@@ -419,7 +419,10 @@ Slagelse, Odense and Aarhus two to three metres too tall at the median.
   counts (from three storeys, 2.4 m each under a flat roof, and all but the top one at
   2.5 m under a pitched one). The roof's middle lies halfway up an even slope, so the
   eaves are as far under it as its top is over it; a roof with most of its ground far
-  under its top is flat, at the height most of it has. Until 12 December 2026 such a
+  under its top is flat, at the height most of it has. Not where the low end of the roof
+  lies 5 m and more under three quarters of it, over walls at least half as tall as it, and
+  its covering is not one laid flat: that is a steep roof, hipped from its low end (Sankt
+  Mortens Kirke in Randers). Until 12 December 2026 such a
   building was not measured at all: Studsgade 16 in Aarhus was read at 6 m and is 14, and
   Bredgade 1 in Thyborøn, 3.3 m with a corner of 11 and four storeys in the register,
   stood 29 m tall. In central Copenhagen it is 262 buildings of 28,751. They stand at
