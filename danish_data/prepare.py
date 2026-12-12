@@ -33,6 +33,10 @@ USES = {"110": "farm", "120": "detached", "130": "terrace", "131": "terrace",
         "910": "garage", "920": "carport", "930": "shed", "940": "greenhouse", "950": "roof"}
 
 
+# Made once: a town has tens of thousands of entrances, and making it takes a millisecond.
+TO_WGS84 = Transformer.from_crs(25832, 4326, always_xy=True)
+
+
 def identity(value):
     return str(value or "").strip().rstrip("/").rsplit("/", 1)[-1].lower()
 
@@ -57,7 +61,7 @@ def entrance_tags(address, geodanmark_id, geometry, at):
         p = force_2d(from_wkt(position.get('wkt', '')))
         if p.geom_type != 'Point' or p.is_empty or not p.is_valid:
             return {}
-        lon, lat = Transformer.from_crs(25832, 4326, always_xy=True).transform(p.x, p.y)
+        lon, lat = TO_WGS84.transform(p.x, p.y)
         if not (math.isfinite(lon) and math.isfinite(lat)):
             return {}
         # The official point belongs inside this building, typically ~3 m in.

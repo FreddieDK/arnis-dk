@@ -32,7 +32,7 @@ from pyproj import Transformer
 from shapely import from_wkt
 from shapely.geometry import Polygon, box
 
-from fetch import AREA_KM2, atomic_json, bounds, fetch, load_key, progress_printer, request_page
+from fetch import AREA_KM2, atomic_json, bounds, fetch, load_key, progress_printer, request_page, snapshot_time
 from prepare import identity, prepare
 import canopies
 import eaves
@@ -94,10 +94,16 @@ def fetch_tile(key, api_key, token=None, transport=request_page, opener=None):
     x0, y0, x1, y1 = square(key)
     wkt = f'POLYGON (({x0} {y0},{x1} {y0},{x1} {y1},{x0} {y1},{x0} {y0}))'
     west, south, east, north = TO_WGS84.transform_bounds(x0, y0, x1, y1, densify_pts=21)
-    outlines, bbr, dar, at = fetch([south, west, north, east], api_key, None, transport, areas=[wkt])
-    hedge_rows = hedges.download('GEODKV_Hegn', FIELDS + ' hegnstype', wkt, at, api_key, transport)
-    scrub_rows = hedges.download('GEODKV_KratBevoksning', FIELDS, wkt, at, api_key, transport)
+    at = snapshot_time()
     heights = hedges.height_model(token, opener, api_key)
+    # A player waits for a new tile: the registers come while the hedges' heights do.
+    with ThreadPoolExecutor(1) as pool:
+        registers = pool.submit(fetch, [south, west, north, east], api_key, at, transport, areas=[wkt])
+        hedge_rows = hedges.download('GEODKV_Hegn', FIELDS + ' hegnstype', wkt, at, api_key, transport)
+        scrub_rows = hedges.download('GEODKV_KratBevoksning', FIELDS, wkt, at, api_key, transport)
+        if heights is not None:
+            heights.prefetch(hedges.untyped_bands(hedge_rows))
+        outlines, bbr, dar, at = registers.result()
     shares = hedges.measure(hedge_rows, outlines, at, heights)
     # Church towers are measured while the height model is at hand, as the hedges are.
     found = towers.find(outlines, bbr, at)

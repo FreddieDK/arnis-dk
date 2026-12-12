@@ -27,7 +27,7 @@ from shapely.geometry import LineString, Polygon
 from shapely.strtree import STRtree
 from shapely.ops import transform, unary_union
 
-from fetch import counted, envelopes, request_page, unique
+from fetch import PAGE_ROWS, counted, envelopes, request_page, unique
 import mcdk_cache
 from prepare import active
 
@@ -51,7 +51,7 @@ WCS_IN_CACHE = 'https://api.dataforsyningen.dk/dhm_wcs_DAF'
 RETRY_DELAYS = (2, 4, 8)
 # Tiles downloaded at the same time. One tile is a few seconds of waiting on the WCS;
 # a 4 x 4 km town needs about 25 of them.
-TILE_WORKERS = 4
+TILE_WORKERS = 8
 TAG = 'geodanmark'
 
 
@@ -71,7 +71,7 @@ def load_token(path=None):
 
 def download(entity, fields, wkt, at, key, transport=request_page):
     query = f'''query Rows($where: {entity}FilterInput!, $at: DafDateTime!, $after: String) {{
-      {entity}(first: 100, after: $after, registreringstid: $at, virkningstid: $at, where: $where) {{
+      {entity}(first: {PAGE_ROWS}, after: $after, registreringstid: $at, virkningstid: $at, where: $where) {{
         nodes {{ {fields} }} pageInfo {{ hasNextPage endCursor }}
       }}
     }}'''
@@ -230,17 +230,22 @@ class HeightModel:
 
 
 def growth_share(line, heights, buildings):
-    """Share of the band along `line` that has growth, leaving out cells under buildings."""
+    """Share of the band along `line` that has growth, leaving out cells under `buildings`,
+    an STRtree of their footprints, or None."""
     band = line.buffer(BAND_HALF_WIDTH_M)
     x0, y0, x1, y1 = band.bounds
     gx, gy = np.meshgrid(np.arange(x0, x1, RESOLUTION_M / 2), np.arange(y0, y1, RESOLUTION_M / 2))
     xs, ys = gx.ravel(), gy.ravel()
     inside = shapely.contains_xy(band, xs, ys)
+    xs, ys = xs[inside], ys[inside]
     if buildings is not None:
-        inside &= ~shapely.contains_xy(buildings, xs, ys)
-    if inside.sum() < 3:
+        # Only the few buildings the band touches: a town's whole union is thousands.
+        for i in buildings.query(band):
+            clear = ~shapely.contains_xy(buildings.geometries[i], xs, ys)
+            xs, ys = xs[clear], ys[clear]
+    if len(xs) < 3:
         return None
-    values = heights.sample(xs[inside], ys[inside])
+    values = heights.sample(xs, ys)
     values = values[~np.isnan(values)]
     if len(values) < 3:
         return None
@@ -266,6 +271,21 @@ def _footprints(building_rows, at):
     return footprints
 
 
+def _nearby(footprints):
+    """An index of the buildings in `footprints`, each prepared for point tests, or None."""
+    if footprints is None:
+        return None
+    pieces = _pieces(footprints)
+    shapely.prepare(pieces)
+    return STRtree(pieces)
+
+
+def untyped_bands(hedge_rows):
+    """The bands measure() looks at in the height model, one per untyped hedge line."""
+    return [force_2d(from_wkt(row['geometri']['wkt'])).buffer(BAND_HALF_WIDTH_M)
+            for row in hedge_rows if row.get('hegnstype') == UNTYPED]
+
+
 def measure(hedge_rows, building_rows, at, heights, progress=None):
     """Growth share along each untyped hedge line, by GeoDanmark id, as select() measures
     it; None where too little was measurable. Kept with the rows, the shares let select()
@@ -274,11 +294,11 @@ def measure(hedge_rows, building_rows, at, heights, progress=None):
     untyped = sorted((r for r in hedge_rows if r.get('hegnstype') == UNTYPED), key=lambda r: r['id_lokalId'])
     if heights is None or not untyped:
         return {}
-    footprints = _footprints(building_rows, at)
+    buildings = _nearby(_footprints(building_rows, at))
     lines = [force_2d(from_wkt(r['geometri']['wkt'])) for r in untyped]
     if hasattr(heights, 'prefetch'):
         heights.prefetch((line.buffer(BAND_HALF_WIDTH_M) for line in lines), progress)
-    return {row['id_lokalId']: growth_share(line, heights, footprints)
+    return {row['id_lokalId']: growth_share(line, heights, buildings)
             for row, line in counted(zip(untyped, lines), 'selecting', len(untyped), progress)}
 
 
@@ -287,6 +307,7 @@ def select(hedge_rows, scrub_rows, building_rows, at, heights=None, progress=Non
     measured in `heights`, or looked up in `shares` from measure(). `progress` hears the
     height-model tiles (heights) and each hedge line (selecting)."""
     footprints = _footprints(building_rows, at)
+    buildings = _nearby(footprints)
     keep_out = footprints.buffer(BUILDING_CLEARANCE_M) if footprints is not None else None
     if footprints is not None:
         # A town has thousands of each. The point test gets a prepared index, and a
@@ -313,7 +334,7 @@ def select(hedge_rows, scrub_rows, building_rows, at, heights=None, progress=Non
             if shares is not None:
                 share = shares.get(row['id_lokalId'])
             else:
-                share = growth_share(line, heights, footprints) if heights is not None else None
+                share = growth_share(line, heights, buildings) if heights is not None else None
             if share is None:
                 counts['untyped_unmeasured'] += 1
                 continue

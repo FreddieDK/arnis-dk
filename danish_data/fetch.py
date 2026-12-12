@@ -54,6 +54,8 @@ AREA_KM2 = 100
 # Requests in flight at once. A 4 x 4 km town asks for hundreds of batches, each
 # mostly waiting on the service; four at a time keeps the load modest.
 WORKERS = 4
+# Rows a page: Datafordeler answers 1000 about as fast as 100.
+PAGE_ROWS = 1000
 
 
 def bounds(value, limit=REQUEST_KM2):
@@ -161,7 +163,7 @@ def request_page(register, query, variables, key):
 def download_rows(register, where, at, key, transport=request_page):
     entity = ENTITIES[register]
     query = f'''query Buildings($where: {entity}FilterInput!, $at: DafDateTime!, $after: String) {{
-      {entity}(first: 100, after: $after, registreringstid: $at, virkningstid: $at, where: $where) {{
+      {entity}(first: {PAGE_ROWS}, after: $after, registreringstid: $at, virkningstid: $at, where: $where) {{
         nodes {{ {FIELDS[register]} }} pageInfo {{ hasNextPage endCursor }}
       }}
     }}'''
@@ -226,15 +228,20 @@ def linked_rows(register, ids, at, key, transport, field='id_lokalId', phase=Non
         return [row for rows in results for row in rows]
 
 
+def snapshot_time():
+    """The moment the registers are asked about. The MCDK cache keys a query on its body, the
+    moment included: through the cache it is the start of this UTC month, so the same
+    question is answered from the cache all month."""
+    return mcdk_cache.snapshot() if mcdk_cache.enabled() else datetime.now(timezone.utc)
+
+
 def fetch(bbox, key, at=None, transport=request_page, progress=None, areas=None):
     """Buildings, BBR and DAR for `bbox`. `progress(phase, done, total)` hears each finished
     request in the phases buildings, bbr, addresses, building-addresses and entrances.
     `areas` replaces the building queries' rectangles with given EPSG:25832 WKT polygons
     of at most REQUEST_KM2 each, such as one tile of a local store."""
     bbox = bounds(','.join(map(str, bbox)), AREA_KM2)
-    # The MCDK cache keys a query on its body, `at` included: through the cache, the start of
-    # this UTC month, so the same question is answered from the cache all month.
-    at = at or (mcdk_cache.snapshot() if mcdk_cache.enabled() else datetime.now(timezone.utc))
+    at = at or snapshot_time()
     if at.tzinfo is None:
         raise ValueError('Snapshot time must have a timezone')
     def tile_rows(wkt):
@@ -295,7 +302,8 @@ def atomic_json(path, document):
     handle, temporary = tempfile.mkstemp(prefix=path.name+'.', suffix='.tmp', dir=path.parent)
     try:
         with os.fdopen(handle, 'w', encoding='utf-8') as stream:
-            json.dump(document, stream, ensure_ascii=False, allow_nan=False)
+            # dumps() and not dump(): only it uses the C encoder, several times as fast.
+            stream.write(json.dumps(document, ensure_ascii=False, allow_nan=False))
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
