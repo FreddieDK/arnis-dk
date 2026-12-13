@@ -441,6 +441,11 @@ Slagelse, Odense and Aarhus two to three metres too tall at the median.
     storeys read a little low is a low house.
 - **Left alone:** outlines under 12 m², a roof the model saw under 1.8 m (built after the
   scan), and any building that already maps a `height`, `roof:height` or `roof:shape`.
+- **A church has one roof** (`arnis:whole_roof`, `roof_churches_whole`). The middle of a wide
+  saddle roof over nave and aisles read as a high part on a flat building: Sankt Mikkels
+  Kirke in Slagelse had a block between two flat roofs. Where OpenStreetMap maps a church
+  the high part goes, and one saddle roof runs from its eaves to the top of that part. It
+  is one of the 25 churches in the five towns looked at.
 - **A flat high part.** Under roofing felt (`tar_paper`, `built_up`) what
   stands less than 5 m over a high part's eaves is its plant, and the part is flat under
   the building's covering. The wing of three storeys at Zealand, Slagelse, has vents of
@@ -501,7 +506,8 @@ In the generator (`danish_buildings`):
   the ground (`entrance_floor`).
 - **No grass by lot.** Arnis plants a quarter of Europe's flat roofs from 1990 on and a few
   older ones, and lays moss on a fifth of the rest. The register says which are planted
-  (`green_roof`), so the others are grey.
+  (`green_roof`), so the others are grey. Nor is a metal roof laid in iron blocks, near
+  white; it is zinc grey.
 - **Colours.** The register's "mursten" is what a wall is built of, not what it looks like:
   a rendered and painted house is brick in it, and so are nine in ten houses of an old
   town. On the oblique photos one in three of 1,036 such houses in Rønne and Slagelse is

@@ -459,6 +459,11 @@ def roof_itself(measure_of, roof_material=None, levels=None):
     return {TAG: f'{eave:.1f}', 'roof:height': f'{top - eave:.1f}'}
 
 
+# On a building with a high part: its own eaves and the rise from there to the top of the part,
+# for a church, whose nave and aisles lie under one roof. Only OpenStreetMap knows a church.
+WHOLE_TAG = 'arnis:whole_roof'
+
+
 def high_part_tags(building, geodanmark_id, part, roof_material=None):
     """The tags of a building's high part, or None when its heights make none: what the
     building is, which building it stands in, and how tall it and its roof stand. A high
@@ -539,6 +544,9 @@ def apply(supplement, measured):
                                             own.get('roof:material'))
         if part_tags:
             parts.append((part_tags, high['ring']))
+            whole = own_eave(measure_of, own.get('roof:material'), own.get('building:levels'))
+            if high.get('higher') and MIN_EAVE_M <= whole < high['top']:
+                own[WHOLE_TAG] = f"{whole:.1f}+{high['top'] - whole:.1f}@{own['arnis:geodanmark_id']}"
     if tagged:
         supplement['arnis_dk'].setdefault('counts', {})['measured_heights'] = tagged
     if two:

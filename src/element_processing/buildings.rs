@@ -12263,6 +12263,16 @@ fn from_the_register(tags: &HashMap<String, String>) -> bool {
     tags.keys().any(|key| key.starts_with("arnis:"))
 }
 
+/// Arnis-DK: the register's metal roofs are steel, zinc and lead weathered to grey. Arnis lays
+/// one in four of them in iron blocks, near white: Sankt Mikkels Kirke, Slagelse, was one.
+fn grey_for_bare_iron(roof: Block, tags: &HashMap<String, String>) -> Block {
+    if roof == IRON_BLOCK && !tags.contains_key("roof:colour") && from_the_register(tags) {
+        ZINC
+    } else {
+        roof
+    }
+}
+
 /// A roof in the wall's own tone merges with it into one lump. Brick tile over
 /// pink granite moves to the red clay shade, and zinc over a grey wall becomes
 /// slate. Red tile lays its slope in brick stairs just as brick tile does, so
@@ -17447,6 +17457,7 @@ pub fn generate_buildings(
     // block, else a membrane for the region (shared by the parts of a group).
     let roof_cover = mapped_roof_block(&element.tags, group_seed)
         .or(style.roof_block)
+        .map(|block| grey_for_bare_iron(block, &element.tags))
         .map(RoofMembrane::uniform)
         .unwrap_or_else(|| {
             let cover = rooftops::pick_membrane(
@@ -25337,6 +25348,7 @@ fn generate_roof(
     {
         config.roof_block = roof_distinct_from_wall(TILE_BRIGHT, wall_block, materials);
     }
+    config.roof_block = grey_for_bare_iron(config.roof_block, &element.tags);
     if crate::element_processing::surfaces::patches() {
         config.roof_block =
             patched_roof_block(config.roof_block, roof_type, osm_roof_block.is_some());

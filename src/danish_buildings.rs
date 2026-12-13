@@ -283,7 +283,7 @@ pub fn calm_front(tags: &HashMap<String, String>, footprint_blocks: usize, scale
 pub const EAVE_TAG: &str = "arnis:eave";
 
 /// What was measured of a building: its eaves, and its roof's rise or that it is flat.
-const MEASURED: [&str; 3] = [EAVE_TAG, "roof:height", "roof:shape"];
+const MEASURED: [&str; 4] = [EAVE_TAG, "roof:height", "roof:shape", WHOLE_ROOF_TAG];
 /// An OSM building drawn otherwise than the register draws it takes the measurement of the
 /// register building that covers at least this share of it: a house mapped with its
 /// carport stands as tall as the house, and a shed mapped a little off as tall as the shed.
@@ -293,7 +293,7 @@ const MEASURED: [&str; 3] = [EAVE_TAG, "roof:height", "roof:shape"];
 const COVERS_MOST: f64 = 0.5;
 
 /// What a register building measured lends the OSM building it covers `share` of.
-type Lent = (f64, [Option<String>; 3]);
+type Lent = (f64, [Option<String>; 4]);
 
 /// What the walls and roof of an OSM building without a register building of its own are
 /// made of, when it was built and how many storeys it has: what the register says of most
@@ -336,7 +336,7 @@ fn most_of(shares: &[(f64, Option<String>)]) -> Option<String> {
 }
 
 /// The measurement an OSM building takes from those lent to it, if they cover enough.
-fn lent_measurement(mut lent: Vec<Lent>) -> Option<[Option<String>; 3]> {
+fn lent_measurement(mut lent: Vec<Lent>) -> Option<[Option<String>; 4]> {
     let eave = |l: &Lent| {
         l.1[0]
             .as_ref()
@@ -1200,6 +1200,58 @@ fn attach_towers(
     attach_parts(elements, towers, scale, TOWER_TAG, &TOWER_INHERITS, true)
 }
 
+/// On a register building with a high part: its own eaves and the rise from there to the top
+/// of that part, in metres, and its number in the register: "7.3+11.1@1026151974".
+const WHOLE_ROOF_TAG: &str = "arnis:whole_roof";
+
+/// Arnis-DK: gives a church one roof over nave and aisles. Its nave was measured as a high
+/// part, and the aisles round it as a flat building: Sankt Mikkels Kirke in Slagelse, one
+/// slope from 7 m to 18, stood with a white flat roof either side of a block. Only
+/// OpenStreetMap knows a church, so it is done after the merge. A roof or height mapped there
+/// wins. Returns the high parts that are left.
+fn roof_churches_whole(
+    elements: &mut [ProcessedElement],
+    high_parts: Vec<ProcessedElement>,
+) -> Vec<ProcessedElement> {
+    let mut roofed: HashSet<String> = HashSet::new();
+    for element in elements {
+        let tags = match element {
+            ProcessedElement::Way(w) => &mut w.tags,
+            ProcessedElement::Relation(r) => &mut r.tags,
+            _ => continue,
+        };
+        let church = matches!(
+            tags.get("building").map(String::as_str),
+            Some("church" | "cathedral" | "chapel")
+        );
+        let Some(whole) = tags.remove(WHOLE_ROOF_TAG).filter(|_| church) else {
+            continue;
+        };
+        let Some(((eave, rise), id)) = whole
+            .split_once('@')
+            .and_then(|(roof, id)| Some((roof.split_once('+')?, id)))
+        else {
+            continue;
+        };
+        if tags.contains_key("height") || tags.get("roof:shape").is_some_and(|s| s != "flat") {
+            continue;
+        }
+        tags.insert(EAVE_TAG.into(), eave.into());
+        tags.insert("roof:height".into(), rise.into());
+        tags.insert("roof:shape".into(), "gabled".into());
+        roofed.insert(id.to_string());
+    }
+    high_parts
+        .into_iter()
+        .filter(|part| {
+            !part
+                .tags()
+                .get(HIGH_PART_TAG)
+                .is_some_and(|id| roofed.contains(id))
+        })
+        .collect()
+}
+
 /// Arnis-DK: as `attach_towers`, for the high parts the supplement measured in lower
 /// buildings. A high part with no building under it is left out: it is a piece of one.
 fn attach_high_parts(
@@ -1774,9 +1826,10 @@ fn merge(
         {
             continue;
         }
-        let [eave, rise, shape] = measured;
+        let [eave, rise, shape, whole] = measured;
         let Some(eave) = eave else { continue };
         tags.insert(EAVE_TAG.into(), eave);
+        tags.extend(whole.map(|w| (WHOLE_ROOF_TAG.to_string(), w)));
         match tags.get("roof:shape").map(String::as_str) {
             None => {
                 tags.extend(rise.map(|r| ("roof:height".to_string(), r)));
@@ -1897,6 +1950,7 @@ pub fn apply(
         .partition(|e| e.tags().contains_key(HIGH_PART_TAG));
     mark_mapped_walls(elements);
     let (added, filled, skipped) = merge(elements, incoming, true);
+    let high_parts = roof_churches_whole(elements, high_parts);
     println!("Danish buildings: {added} added, {filled} enriched, {skipped} overlapping footprints omitted");
     let (measured, by_storeys, left) = level_the_unmeasured(elements, args.scale);
     println!("Danish heights: {measured} buildings as measured or mapped, {by_storeys} homes and sheds by their storeys, {left} left to the generator");
@@ -2433,6 +2487,40 @@ mod tests {
         );
         assert_eq!(measured_walls(&tags(&[(EAVE_TAG, "0.2")])), None);
         assert_eq!(measured_storeys(&tags(&[("building:levels", "2")])), None);
+    }
+
+    /// Sankt Mikkels Kirke, Slagelse: a nave measured as a high part over flat aisles.
+    #[test]
+    fn a_church_has_one_roof_over_nave_and_aisles() {
+        let tagged = |mut e: ProcessedElement, tags: &[(&str, &str)]| {
+            if let ProcessedElement::Way(w) = &mut e {
+                w.tags
+                    .extend(tags.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            }
+            e
+        };
+        let built = |kind: &str| {
+            let mut elements = vec![tagged(building(1, 0, 0, 20), &[("building", kind)])];
+            let measured = tagged(
+                building(2, 0, 0, 20),
+                &[
+                    (EAVE_TAG, "10.4"),
+                    ("roof:shape", "flat"),
+                    (WHOLE_ROOF_TAG, "7.3+11.1@77"),
+                ],
+            );
+            merge(&mut elements, vec![measured], true);
+            let nave = tagged(
+                building(3, 5, 5, 8),
+                &[(HIGH_PART_TAG, "77"), ("height", "18.4")],
+            );
+            let left = roof_churches_whole(&mut elements, vec![nave]).len();
+            let tag = |key: &str| elements[0].tags().get(key).cloned().unwrap_or_default();
+            (left, tag(EAVE_TAG), tag("roof:shape"), tag("roof:height"))
+        };
+        let of = |left, a: &str, b: &str, c: &str| (left, a.into(), b.into(), c.into());
+        assert_eq!(built("church"), of(0, "7.3", "gabled", "11.1"));
+        assert_eq!(built("school"), of(1, "10.4", "flat", ""));
     }
 
     #[test]

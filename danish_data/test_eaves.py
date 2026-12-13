@@ -265,6 +265,16 @@ class EaveTests(unittest.TestCase):
         self.assertEqual(supplement['arnis_dk']['counts']['measured_heights'], 1)
         self.assertEqual(eaves.add(supplement, [], None), 0, 'no height model, no measurement')
 
+    def test_a_high_part_tells_the_whole_roof_for_a_church(self):
+        # Sankt Mikkels Kirke, Slagelse: eaves at 7.3 m, the top of its middle at 18.4.
+        ring = [[0, 0], [8, 0], [8, 20], [0, 20]]
+        measured = {'eave': 7.3, 'top': 15.1, 'middle': 10.4, 'low': 7.1, 'upper': 11.5,
+                    'high_part': {'ring': ring, 'eave': 14.7, 'top': 18.4, 'higher': True, 'host_flat': True}}
+        supplement = {'arnis_dk': {'counts': {}}, 'elements': [
+            {'type': 'way', 'id': 1, 'nodes': [], 'tags': {'building': 'yes', 'arnis:geodanmark_id': '77', 'roof:material': 'metal'}}]}
+        self.assertEqual(eaves.apply(supplement, {'77': measured}), 1)
+        self.assertEqual(supplement['elements'][0]['tags'][eaves.WHOLE_TAG], '7.3+11.1@77')
+
 
 if __name__ == '__main__':
     unittest.main()
