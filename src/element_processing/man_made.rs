@@ -193,6 +193,9 @@ pub(crate) fn top_over_roof_m(metres: f64, roof_m: f64, scale: f64) -> f64 {
     let roof = (roof_m * scale).round();
     if roof > 0.0 && blocks > roof + 1.0 {
         metres
+    } else if roof > 0.0 && blocks >= 15.0 && blocks >= 0.8 * roof {
+        // Arnis-DK: the same structure mapped twice, as in `rise_above`.
+        roof_m + 2.0 / scale
     } else {
         roof_m + metres
     }
@@ -200,12 +203,15 @@ pub(crate) fn top_over_roof_m(metres: f64, roof_m: f64, scale: f64) -> f64 {
 
 /// Blocks a feature rises above `base`. OSM heights count from the ground, so on a roof
 /// a height taller than the building reaches that height overall; a shorter one is the
-/// feature's own.
+/// feature's own. Arnis-DK: not a tall one that ends about where the building does, which is
+/// the same structure mapped twice and has nothing left to rise.
 fn rise_above(metres: f64, scale: f64, ground: i32, base: i32, min: i32) -> i32 {
     let blocks = (metres * scale).round() as i32;
     let roof = base - ground;
     let own = if roof > 0 && blocks > roof + 1 {
         blocks - roof
+    } else if blocks >= 15 && 5 * blocks >= 4 * roof && roof > 0 {
+        min
     } else {
         blocks
     };

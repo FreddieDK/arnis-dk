@@ -1200,6 +1200,126 @@ fn attach_towers(
     attach_parts(elements, towers, scale, TOWER_TAG, &TOWER_INHERITS, true)
 }
 
+/// A building wider than this is no chimney, in square metres.
+const CHIMNEY_M2: f64 = 250.0;
+
+/// Arnis-DK: draws each chimney once. Amagerværket's two, of 151 m, are mapped as a
+/// `building=chimney` and as a chimney node inside it, and the register has others as
+/// buildings of their own. Arnis built the building, windows and all, and stood the whole
+/// chimney on its roof: 300 m of it. A building that is the chimney goes, and the chimney
+/// takes its width and, where none is mapped, its height; a `building=chimney` with no node
+/// becomes a chimney. A house keeps the chimney on its roof. Returns how many buildings went.
+pub fn draw_chimneys_once(elements: &mut Vec<ProcessedElement>, scale: f64) -> usize {
+    let metres = |tags: &HashMap<String, String>, key: &str| {
+        tags.get(key)
+            .and_then(|v| v.trim().trim_end_matches('m').trim().parse::<f64>().ok())
+            .filter(|m| m.is_finite() && *m > 0.0)
+    };
+    // H.C. Ørsted Værket's chimneys are mapped with an estimate, 110 m and 88, and stood 40.
+    for element in elements.iter_mut() {
+        if let ProcessedElement::Node(n) = element {
+            if n.tags.get("man_made").is_some_and(|m| m == "chimney")
+                && !n.tags.contains_key("height")
+            {
+                if let Some(estimate) = metres(&n.tags, "est_height") {
+                    n.tags.insert("height".into(), format!("{estimate}"));
+                }
+            }
+        }
+    }
+    let nodes: Vec<(usize, geo::Point<f64>, Option<f64>)> = elements
+        .iter()
+        .enumerate()
+        .filter_map(|(i, element)| match element {
+            ProcessedElement::Node(n) if n.tags.get("man_made").is_some_and(|m| m == "chimney") => {
+                let at = geo::Point::new(f64::from(n.x), f64::from(n.z));
+                Some((i, at, metres(&n.tags, "height")))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut gone: HashSet<usize> = HashSet::new();
+    let mut widths: Vec<(usize, f64, Option<f64>)> = Vec::new();
+    let mut become_chimneys: Vec<usize> = Vec::new();
+    for (i, element) in elements.iter().enumerate() {
+        let tags = element.tags();
+        let Some(shape) = footprint(element) else {
+            continue;
+        };
+        let area = shape.unsigned_area() / (scale * scale);
+        if area > CHIMNEY_M2 || tags.contains_key("min_height") {
+            continue;
+        }
+        let called_so = [("building", "chimney"), ("building:part", "chimney")]
+            .iter()
+            .chain(&[("man_made", "chimney")])
+            .any(|(key, value)| tags.get(*key).is_some_and(|v| v == value));
+        let tall = metres(tags, "height")
+            .or_else(|| Some(metres(tags, EAVE_TAG)? + metres(tags, "roof:height").unwrap_or(0.0)));
+        let node = nodes
+            .iter()
+            .find(|(_, at, _)| shape.contains(at) || (area < 12.0 && near(&shape, at, 3.0)));
+        match node {
+            Some(&(n, _, mapped)) => {
+                // The building is the chimney where the map says so, where it is no larger
+                // than a flue, or where it stands most of the way up to its top.
+                let stands_as_high =
+                    tall.is_some_and(|t| t >= 15.0 && mapped.is_none_or(|m| t >= 0.6 * m));
+                let slender = tall.is_some_and(|t| t > 2.2 * area.sqrt());
+                if called_so || area < 12.0 || (stands_as_high && slender) {
+                    gone.insert(i);
+                    widths.push((n, 2.0 * (area / std::f64::consts::PI).sqrt(), tall));
+                }
+            }
+            None if called_so && tall.is_some_and(|t| t >= 10.0) => become_chimneys.push(i),
+            None => {}
+        }
+    }
+    for (n, width, tall) in widths {
+        if let ProcessedElement::Node(node) = &mut elements[n] {
+            if width >= 2.0 && !node.tags.contains_key("diameter") {
+                node.tags.insert("diameter".into(), format!("{width:.1}"));
+            }
+            if let (false, Some(tall)) = (
+                node.tags.contains_key("height"),
+                tall.filter(|t| *t >= 10.0),
+            ) {
+                node.tags.insert("height".into(), format!("{tall:.1}"));
+            }
+        }
+    }
+    let turned = become_chimneys.len();
+    for i in become_chimneys {
+        let tall = metres(elements[i].tags(), "height").or_else(|| {
+            let tags = elements[i].tags();
+            Some(metres(tags, EAVE_TAG)? + metres(tags, "roof:height").unwrap_or(0.0))
+        });
+        let tags = match &mut elements[i] {
+            ProcessedElement::Way(w) => &mut w.tags,
+            ProcessedElement::Relation(r) => &mut r.tags,
+            _ => continue,
+        };
+        tags.retain(|key, _| !key.starts_with("building") && !key.starts_with("roof:"));
+        tags.insert("man_made".into(), "chimney".into());
+        tags.extend(tall.map(|t| ("height".to_string(), format!("{t:.1}"))));
+    }
+    let removed = gone.len();
+    let mut at = 0;
+    elements.retain(|_| {
+        at += 1;
+        !gone.contains(&(at - 1))
+    });
+    removed + turned
+}
+
+/// Whether `at` lies within `reach` blocks of the box round `shape`.
+fn near(shape: &MultiPolygon<f64>, at: &geo::Point<f64>, reach: f64) -> bool {
+    shape.bounding_rect().is_some_and(|b| {
+        (b.min().x - reach..=b.max().x + reach).contains(&at.x())
+            && (b.min().y - reach..=b.max().y + reach).contains(&at.y())
+    })
+}
+
 /// On a register building with a high part: its own eaves and the rise from there to the top
 /// of that part, in metres, and its number in the register: "7.3+11.1@1026151974".
 const WHOLE_ROOF_TAG: &str = "arnis:whole_roof";
@@ -1951,6 +2071,10 @@ pub fn apply(
     mark_mapped_walls(elements);
     let (added, filled, skipped) = merge(elements, incoming, true);
     let high_parts = roof_churches_whole(elements, high_parts);
+    let chimneys = draw_chimneys_once(elements, args.scale);
+    if chimneys > 0 {
+        println!("Danish chimneys: {chimneys} mapped as buildings too are drawn once");
+    }
     println!("Danish buildings: {added} added, {filled} enriched, {skipped} overlapping footprints omitted");
     let (measured, by_storeys, left) = level_the_unmeasured(elements, args.scale);
     println!("Danish heights: {measured} buildings as measured or mapped, {by_storeys} homes and sheds by their storeys, {left} left to the generator");
@@ -2487,6 +2611,84 @@ mod tests {
         );
         assert_eq!(measured_walls(&tags(&[(EAVE_TAG, "0.2")])), None);
         assert_eq!(measured_storeys(&tags(&[("building:levels", "2")])), None);
+    }
+
+    /// Amagerværket: a building=chimney with the chimney's node in it.
+    #[test]
+    fn a_chimney_mapped_as_a_building_too_is_drawn_once() {
+        let tagged = |mut e: ProcessedElement, tags: &[(&str, &str)]| {
+            if let ProcessedElement::Way(w) = &mut e {
+                w.tags
+                    .extend(tags.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            }
+            e
+        };
+        let chimney = |x: i32, z: i32, height: Option<&str>| {
+            let mut tags = HashMap::from([("man_made".to_string(), "chimney".to_string())]);
+            tags.extend(height.map(|h| ("height".to_string(), h.to_string())));
+            ProcessedElement::Node(ProcessedNode {
+                id: 900 + x as u64,
+                tags,
+                x,
+                z,
+            })
+        };
+        let mut town = vec![
+            tagged(
+                building(1, 0, 0, 10),
+                &[("building", "chimney"), ("height", "151")],
+            ),
+            chimney(5, 5, Some("153")),
+            // The register's own building for a chimney nobody gave a height.
+            tagged(
+                building(2, 100, 0, 8),
+                &[("building", "yes"), (EAVE_TAG, "79.7")],
+            ),
+            chimney(104, 4, None),
+            // A house with a chimney on its roof, and a works with one in it.
+            tagged(
+                building(3, 200, 0, 10),
+                &[("building", "house"), (EAVE_TAG, "3.0")],
+            ),
+            chimney(205, 5, None),
+            tagged(
+                building(4, 300, 0, 40),
+                &[("building", "industrial"), (EAVE_TAG, "20.0")],
+            ),
+            chimney(320, 20, Some("60")),
+            chimney(360, 5, None),
+            // One mapped as a building alone.
+            tagged(
+                building(5, 400, 0, 6),
+                &[("building", "chimney"), ("height", "45")],
+            ),
+        ];
+        if let ProcessedElement::Node(n) = &mut town[8] {
+            n.tags.insert("est_height".into(), "110 m".into());
+        }
+        assert_eq!(draw_chimneys_once(&mut town, 1.0), 3);
+        let buildings: Vec<u64> = town
+            .iter()
+            .filter(|e| e.tags().contains_key("building"))
+            .map(|e| e.id())
+            .collect();
+        assert_eq!(buildings, [3, 4], "the house and the works stay");
+        let at = |x: i32| {
+            town.iter()
+                .find(|e| matches!(e, ProcessedElement::Node(n) if n.x == x))
+                .unwrap()
+                .tags()
+        };
+        assert_eq!(at(5)["height"], "153");
+        assert_eq!(at(5)["diameter"], "11.3");
+        assert_eq!(at(104)["height"], "79.7");
+        assert!(!at(205).contains_key("diameter"));
+        assert_eq!(at(360)["height"], "110");
+        let alone = town.last().unwrap().tags();
+        assert_eq!(
+            (&*alone["man_made"], &*alone["height"]),
+            ("chimney", "45.0")
+        );
     }
 
     /// Sankt Mikkels Kirke, Slagelse: a nave measured as a high part over flat aisles.

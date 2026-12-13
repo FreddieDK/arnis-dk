@@ -504,6 +504,12 @@ In the generator (`danish_buildings`):
   ZBC in Slagelse, 160 m long, 14 entrances had both, the upper one 3 m up the wall. Where
   steps reach the ground the door stays at the floor, and where they do not it stands at
   the ground (`entrance_floor`).
+- **A chimney is drawn once** (`draw_chimneys_once`). Amagerværket's two are mapped both as a
+  `building=chimney` of 151 m and as a chimney node of 153, and the register has others as
+  buildings. Arnis stood the one on the roof of the other, 300 m up. A building that is the
+  chimney goes; a house keeps the chimney on its roof. Where only an estimate is mapped
+  (`est_height`, H.C. Ørsted Værket) the chimney takes that. All 27 chimneys of a 6 × 6 km
+  map of Copenhagen were measured: those with a mapped height stand within 2 m of it.
 - **No grass by lot.** Arnis plants a quarter of Europe's flat roofs from 1990 on and a few
   older ones, and lays moss on a fifth of the rest. The register says which are planted
   (`green_roof`), so the others are grey. Nor is a metal roof laid in iron blocks, near
