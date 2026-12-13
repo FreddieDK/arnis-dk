@@ -9747,13 +9747,32 @@ fn plan_doorstep_steps(
     Some(steps)
 }
 
-/// Places a planned entrance: door leaves (overwriting the wall), threshold,
+/// Arnis-DK: the floor a mapped entrance opens onto, as a level under its door. That is the
+/// building's own where the ground lies level with it or steps reach down to it, and the
+/// ground in front where they do not. A building stands at the highest ground under it, and
+/// along ZBC in Slagelse, 160 m long, the ground falls 3 m: its main entrance hung there.
+fn entrance_floor(editor: &WorldEditor, plan: &EntrancePlan, config: &BuildingConfig) -> i32 {
+    let floor = config.start_y_offset;
+    let (nx, nz) = plan.normal;
+    match editor.terrain_level(plan.x + nx, plan.z + nz) {
+        Some(ground)
+            if floor - ground >= DOORSTEP_MAX_STEPS
+                && plan_doorstep_steps(editor, (plan.x, plan.z), plan.normal, floor).is_none() =>
+        {
+            ground
+        }
+        _ => floor,
+    }
+}
+
+/// Places a planned entrance over `floor`: door leaves (overwriting the wall), threshold,
 /// doorstep stairs down to terrain, and optional canopy/lantern dressing.
 fn render_entrance(
     editor: &mut WorldEditor,
     plan: &EntrancePlan,
     config: &BuildingConfig,
     args: &Args,
+    floor: i32,
 ) {
     let (nx, nz) = plan.normal;
     let facing = facing_for_normal(nx, nz);
@@ -9779,7 +9798,7 @@ fn render_entrance(
         editor.set_block_with_properties_absolute(
             lower,
             *dx,
-            config.start_y_offset + 1 + config.abs_terrain_offset,
+            floor + 1 + config.abs_terrain_offset,
             *dz,
             None,
             Some(&[]),
@@ -9787,7 +9806,7 @@ fn render_entrance(
         editor.set_block_with_properties_absolute(
             upper,
             *dx,
-            config.start_y_offset + 2 + config.abs_terrain_offset,
+            floor + 2 + config.abs_terrain_offset,
             *dz,
             None,
             Some(&[]),
@@ -9801,7 +9820,7 @@ fn render_entrance(
             editor.set_block_absolute(
                 threshold,
                 dx + nx,
-                config.start_y_offset + config.abs_terrain_offset,
+                floor + config.abs_terrain_offset,
                 dz + nz,
                 None,
                 None,
@@ -9811,9 +9830,7 @@ fn render_entrance(
         // Doorstep stairs bridging a terrain drop in front of the door, but
         // only where the run lands on the ground: see `plan_doorstep_steps`.
         if args.terrain() && config.is_ground_level {
-            if let Some(steps) =
-                plan_doorstep_steps(editor, (*dx, *dz), (nx, nz), config.start_y_offset)
-            {
+            if let Some(steps) = plan_doorstep_steps(editor, (*dx, *dz), (nx, nz), floor) {
                 let stair_base = get_stair_block_for_material(threshold);
                 // Ascend toward the door: high side of each step faces inward.
                 let stair_facing = match facing_for_normal(-nx, -nz) {
@@ -9857,7 +9874,7 @@ fn render_entrance(
             editor.set_block_with_properties_absolute(
                 make_closed_trapdoor(plan.style.trapdoor_block(), facing, "top"),
                 cx,
-                config.start_y_offset + 3 + config.abs_terrain_offset,
+                floor + 3 + config.abs_terrain_offset,
                 cz,
                 Some(&[AIR]),
                 None,
@@ -9870,7 +9887,7 @@ fn render_entrance(
         editor.set_block_with_properties_absolute(
             make_closed_trapdoor(plan.style.trapdoor_block(), facing, "top"),
             lx,
-            config.start_y_offset + 4 + config.abs_terrain_offset,
+            floor + 4 + config.abs_terrain_offset,
             lz,
             Some(&[AIR]),
             None,
@@ -9878,7 +9895,7 @@ fn render_entrance(
         editor.set_block_with_properties_absolute(
             make_prop_block(LANTERN, &[("hanging", "true")]),
             lx,
-            config.start_y_offset + 3 + config.abs_terrain_offset,
+            floor + 3 + config.abs_terrain_offset,
             lz,
             Some(&[AIR]),
             None,
@@ -12239,6 +12256,11 @@ fn roof_family_for_colour(rgb: (u8, u8, u8), rng: &mut impl Rng) -> Block {
         (block, d) if d <= 0.17 => block,
         _ => crate::block_palette::roof_block_for_color(rgb, rng),
     }
+}
+
+/// Arnis-DK: whether the Danish register or height model says anything of a building.
+fn from_the_register(tags: &HashMap<String, String>) -> bool {
+    tags.keys().any(|key| key.starts_with("arnis:"))
 }
 
 /// A roof in the wall's own tone merges with it into one lump. Brick tile over
@@ -17427,14 +17449,21 @@ pub fn generate_buildings(
         .or(style.roof_block)
         .map(RoofMembrane::uniform)
         .unwrap_or_else(|| {
-            rooftops::pick_membrane(
+            let cover = rooftops::pick_membrane(
                 roof_ctx.region,
                 roof_ctx.materials,
                 category,
                 era,
                 building_height,
                 group_seed,
-            )
+            );
+            // Arnis-DK: the register says which roofs are planted (`green_roof`). Drawn by lot,
+            // a school and a block of shops in Slagelse had grass all over.
+            if cover.has_moss() && from_the_register(&element.tags) {
+                RoofMembrane::plain_grey(group_seed)
+            } else {
+                cover
+            }
         });
     // Massing the data does not show (a podium and tower, a setback crown)
     // stays with the skyscraper presets and mapped roof shapes, which ran the
@@ -18642,8 +18671,30 @@ pub fn generate_buildings(
     }
 
     // Entrance doors overwrite the freshly built wall columns.
+    let mut door_floors: FnvHashMap<(i32, i32), i32> = FnvHashMap::default();
     for plan in &entrance_plans {
-        render_entrance(editor, plan, &config, args);
+        let mapped = outline.nodes.iter().any(|node| {
+            (node.x, node.z) == (plan.x, plan.z)
+                && (node.tags.contains_key("door") || node.tags.contains_key("entrance"))
+        });
+        if !mapped || !args.terrain() {
+            render_entrance(editor, plan, &config, args, config.start_y_offset);
+            continue;
+        }
+        // Arnis-DK: the mapped node sets a door of its own at the ground. Where the floor lies
+        // higher the two stood over each other, on ZBC in Slagelse at 14 entrances.
+        let floor = entrance_floor(editor, plan, &config);
+        if let Some(ground) = editor.terrain_level(plan.x, plan.z) {
+            let wall = config.base_course_block.unwrap_or(config.wall_block);
+            for (y, door) in [(1, DARK_OAK_DOOR_LOWER), (2, DARK_OAK_DOOR_UPPER)] {
+                if ground + y <= floor {
+                    editor.set_block(wall, plan.x, y, plan.z, Some(&[door]), None);
+                }
+            }
+        }
+        render_entrance(editor, plan, &config, args, floor);
+        editor.step_door_in(plan.x, plan.z);
+        door_floors.insert((plan.x, plan.z), floor);
     }
     // A mapped entrance node sets a door of its own where it was mapped,
     // which the stepped wall no longer overwrites: the building's door
@@ -19206,10 +19257,14 @@ pub fn generate_buildings(
     // Arnis-DK: a diagonal raster wall may only touch a door at a corner. A cardinal
     // doorway needs full jambs on both sides, after decoration has finished.
     for plan in &entrance_plans {
+        let floor = door_floors
+            .get(&(plan.x, plan.z))
+            .copied()
+            .unwrap_or(config.start_y_offset);
         finish_doorway(
             editor,
             plan,
-            config.start_y_offset + config.abs_terrain_offset + 1,
+            floor + config.abs_terrain_offset + 1,
             config.wall_block,
             effective_passages,
         );
@@ -25273,6 +25328,14 @@ fn generate_roof(
         };
     } else if let Some(override_block) = roof_block_override {
         config.roof_block = override_block;
+    }
+    // Arnis-DK: the old dark tile is laid in nether brick, a purple near black no Danish roof
+    // has. Slagelse Bibliotek, red on the aerial photo, drew it by lot.
+    if config.roof_block == TILE_BROWN
+        && !element.tags.contains_key("roof:colour")
+        && from_the_register(&element.tags)
+    {
+        config.roof_block = roof_distinct_from_wall(TILE_BRIGHT, wall_block, materials);
     }
     if crate::element_processing::surfaces::patches() {
         config.roof_block =
@@ -33648,6 +33711,81 @@ mod facade_integration_tests {
         assert!(!editor.check_for_block(30, 0, 32, Some(&[GRAY_CONCRETE])));
     }
 
+    /// Arnis-DK: a tiled house the register knows never gets the near black tile.
+    #[test]
+    fn a_register_house_gets_no_nether_brick_roof() {
+        let xz = XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap();
+        let road = bitmap_with_rect(&xz, 0, 12, 59, 14);
+        let footprints = CoordinateBitmap::new(&xz);
+        let dark = |register: bool| {
+            (0..120u64)
+                .filter(|id| {
+                    let mut tags = vec![
+                        ("building", "house"),
+                        ("building:levels", "2"),
+                        ("roof:shape", "gabled"),
+                        ("roof:material", "roof_tiles"),
+                    ];
+                    if register {
+                        tags.push(("arnis:geodanmark_id", "1"));
+                    }
+                    let way = rect_way(1300 + id, 20, 20, 40, 32, &tags);
+                    let mut editor = test_editor(&xz);
+                    run_building(&mut editor, &way, &road, &footprints);
+                    (4..30).any(|y| {
+                        (20..33).any(|z| {
+                            editor.check_for_block(
+                                30,
+                                y,
+                                z,
+                                Some(&[NETHER_BRICK, NETHER_BRICK_STAIRS, NETHER_BRICK_SLAB]),
+                            )
+                        })
+                    })
+                })
+                .count()
+        };
+        assert_eq!(dark(true), 0);
+        assert!(dark(false) > 0, "the lot still falls elsewhere");
+    }
+
+    /// Arnis-DK: no grass or moss by lot on the roof of a building the register knows.
+    #[test]
+    fn a_register_building_gets_no_planted_roof_by_lot() {
+        let xz = XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap();
+        let road = bitmap_with_rect(&xz, 0, 12, 59, 14);
+        let footprints = CoordinateBitmap::new(&xz);
+        let planted = |register: bool| {
+            (0..40u64)
+                .filter(|id| {
+                    let mut tags = vec![
+                        ("building", "office"),
+                        ("building:levels", "3"),
+                        ("roof:shape", "flat"),
+                        ("start_date", "2015"),
+                    ];
+                    if register {
+                        tags.push(("arnis:geodanmark_id", "1"));
+                    }
+                    let way = rect_way(900 + id, 20, 20, 44, 40, &tags);
+                    let mut editor = test_editor(&xz);
+                    run_building(&mut editor, &way, &road, &footprints);
+                    let green = (24..40)
+                        .flat_map(|x| (24..36).map(move |z| (x, z)))
+                        .filter(|&(x, z)| {
+                            (4..30).any(|y| {
+                                editor.check_for_block(x, y, z, Some(&[MOSS_BLOCK, GRASS_BLOCK]))
+                            })
+                        })
+                        .count();
+                    green > 0
+                })
+                .count()
+        };
+        assert_eq!(planted(true), 0);
+        assert!(planted(false) > 0, "the lot still falls elsewhere");
+    }
+
     /// Arnis-DK: a house cut out of a block keeps its windows and doors and loses the
     /// dressing a narrow front has no room for.
     #[test]
@@ -35906,6 +36044,33 @@ mod doorstep_tests {
         wall_has_glass: bool,
     }
 
+    fn generate_one(editor: &mut WorldEditor, way: &ProcessedWay, road: &CoordinateBitmap) {
+        let xz = XZBBox::rect_from_min_max(0, 0, MAX_X, MAX_Z).unwrap();
+        let footprints = CoordinateBitmap::new(&xz);
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4", "--ground-level", "0"]);
+        let cache = FloodFillCache::new();
+        let passages = CoordinateBitmap::new_empty();
+        let groups: FnvHashMap<u64, Vec<u64>> = FnvHashMap::default();
+        let ctx = BuildingContext {
+            flood_fill_cache: &cache,
+            building_passages: &passages,
+            rail_passages: crate::element_processing::railways::RailPassages::none(),
+            road_mask: road,
+            building_footprints: &footprints,
+            group_members: &groups,
+            relation_part_groups: &Default::default(),
+            neighbour_heights: crate::element_processing::buildings::no_neighbour_heights(),
+            party_tops: crate::element_processing::buildings::no_party_tops(),
+            inset_plan: crate::element_processing::buildings::no_inset_plan(),
+            row_runs: crate::element_processing::buildings::no_row_runs(),
+            interior_uses:
+                crate::element_processing::subprocessor::interior::InteriorUseIndex::empty(),
+            streets: None,
+            eras: None,
+        };
+        generate_buildings(editor, way, &args, None, None, &ctx, way.id);
+    }
+
     /// Generates one house over terrain that steps from `outside_y` in front of
     /// the north wall up to `inside_y` under the building, then reads the door
     /// and the cells of its doorstep run back out of the world.
@@ -35919,7 +36084,6 @@ mod doorstep_tests {
     fn build_with(inside_y: i32, outside_y: i32, presets: bool, sunk: bool) -> Fixture {
         let xz = XZBBox::rect_from_min_max(0, 0, MAX_X, MAX_Z).unwrap();
         let road = bitmap_with_rect(&xz, 0, 12, MAX_X, 14);
-        let footprints = CoordinateBitmap::new(&xz);
         // Flat-roofed, so the wall stands on the outline where the ground steps.
         let way = rect_way(
             4242,
@@ -35954,28 +36118,7 @@ mod doorstep_tests {
         editor.set_ground(Arc::new(crate::ground::Ground::new_elevation_test(
             heights, WORLD_W, WORLD_L,
         )));
-        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4", "--ground-level", "0"]);
-        let cache = FloodFillCache::new();
-        let passages = CoordinateBitmap::new_empty();
-        let groups: FnvHashMap<u64, Vec<u64>> = FnvHashMap::default();
-        let ctx = BuildingContext {
-            flood_fill_cache: &cache,
-            building_passages: &passages,
-            rail_passages: crate::element_processing::railways::RailPassages::none(),
-            road_mask: &road,
-            building_footprints: &footprints,
-            group_members: &groups,
-            relation_part_groups: &Default::default(),
-            neighbour_heights: crate::element_processing::buildings::no_neighbour_heights(),
-            party_tops: crate::element_processing::buildings::no_party_tops(),
-            inset_plan: crate::element_processing::buildings::no_inset_plan(),
-            row_runs: crate::element_processing::buildings::no_row_runs(),
-            interior_uses:
-                crate::element_processing::subprocessor::interior::InteriorUseIndex::empty(),
-            streets: None,
-            eras: None,
-        };
-        generate_buildings(&mut editor, &way, &args, None, None, &ctx, way.id);
+        generate_one(&mut editor, &way, &road);
 
         // Every outline node stands on the inside terrace, and the floor is the
         // highest terrain under the outline, so the floor is `inside_y` even
@@ -36083,6 +36226,68 @@ mod doorstep_tests {
             threshold.block.is_some() && !threshold.hangs(),
             "the threshold sits on the ground in front of the door: {threshold:?}"
         );
+    }
+
+    /// Arnis-DK: a mapped entrance has one door. The mapped node set one at the ground and
+    /// the building one at its floor, and on ZBC in Slagelse they stood over each other.
+    #[test]
+    fn a_mapped_entrance_below_the_floor_has_one_door() {
+        let _guard = crate::mapillary::facades::TEST_GLOBALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Steps reach down one and two blocks; from three the door is at the ground.
+        for (inside, door_at) in [(0, 1), (1, 2), (2, 3), (3, 1), (5, 1)] {
+            let xz = XZBBox::rect_from_min_max(0, 0, MAX_X, MAX_Z).unwrap();
+            let road = bitmap_with_rect(&xz, 0, 12, MAX_X, 14);
+            let mut way = rect_way(
+                4242,
+                22,
+                WALL_Z,
+                52,
+                34,
+                &[("building", "school"), ("roof:shape", "flat")],
+            );
+            let entrance = ProcessedNode {
+                id: 7,
+                tags: [("entrance".to_string(), "main".to_string())]
+                    .into_iter()
+                    .collect(),
+                x: 36,
+                z: WALL_Z,
+            };
+            let at = way
+                .nodes
+                .windows(2)
+                .position(|w| w.iter().all(|n| n.z == WALL_Z))
+                .unwrap();
+            way.nodes.insert(at + 1, entrance.clone());
+            let mut editor = test_editor(&xz);
+            let heights = (0..WORLD_L)
+                .map(|z| {
+                    let y = if z as i32 <= WALL_Z { 0 } else { inside };
+                    vec![y as f32; WORLD_W]
+                })
+                .collect();
+            editor.set_ground(Arc::new(crate::ground::Ground::new_elevation_test(
+                heights, WORLD_W, WORLD_L,
+            )));
+            // An entrance is placed before its building.
+            crate::element_processing::doors::generate_doors(&mut editor, &entrance);
+            generate_one(&mut editor, &way, &road);
+            crate::element_processing::doors::generate_doors(&mut editor, &entrance);
+            let doors: Vec<i32> = (-2..=12)
+                .filter(|&y| {
+                    editor
+                        .get_block_absolute(36, y, WALL_Z)
+                        .is_some_and(|b| b.name().ends_with("_door"))
+                })
+                .collect();
+            assert_eq!(
+                doors,
+                [door_at, door_at + 1],
+                "floor {inside} over the ground"
+            );
+        }
     }
 
     /// A door straight onto a lowered street leaves the street's old level open.

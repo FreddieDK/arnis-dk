@@ -74,6 +74,14 @@ class EaveTests(unittest.TestCase):
         # Bohrsgade 2, Copenhagen: a tower on its base stands at its storeys.
         self.assertEqual(eaves.tags({'eave': 31.8, 'top': 100.4, 'middle': 33.0, 'low': 29.2, 'upper': 33.8}, None, '30'), {})
 
+    def test_a_tiled_roof_that_climbs_is_pitched(self):
+        # Slagelse Bibliotek: wings with their eaves at several heights.
+        library = {'eave': 7.9, 'top': 11.7, 'middle': 8.1, 'low': 4.5, 'upper': 9.5}
+        self.assertEqual(eaves.tags(library, 'roof_tiles', '2', '1984'), {eaves.TAG: '7.9', 'roof:height': '3.8'})
+        # Tar paper at two heights is two flat roofs, and so is a modern block's "tile".
+        for material, levels, built in (('tar_paper', '2', '1984'), ('roof_tiles', '3', '2012')):
+            self.assertEqual(eaves.tags(library, material, levels, built), {eaves.TAG: '7.9', 'roof:shape': 'flat'})
+
     def test_a_steep_roof_is_not_flat_for_its_corners(self):
         # Sankt Mortens Kirke, Randers: corners at the ground.
         church = {'eave': 0.0, 'top': 28.5, 'middle': 17.6, 'low': 10.9, 'upper': 20.7}
@@ -153,6 +161,13 @@ class EaveTests(unittest.TestCase):
         self.assertEqual(tags['height'], f"{part['top']:.1f}")
         # A roof of 4 m holds no storey: a saddle roof.
         self.assertEqual(eaves.high_part_tags('retail', 'geo-1', {**part, 'top': 18.0})['roof:shape'], 'gabled')
+        # Vents on a flat roof are no ridge: the wing of Zealand, Slagelse.
+        wing = {'eave': 11.2, 'top': 13.6, 'higher': True}
+        self.assertEqual(eaves.high_part_tags('yes', 'geo-2', wing, 'built_up'),
+                         {'building:part': 'yes', eaves.HIGH_TAG: 'geo-2', 'roof:shape': 'flat', 'height': '11.2',
+                          'roof:material': 'built_up'})
+        for material in ('roof_tiles', 'metal'):
+            self.assertEqual(eaves.high_part_tags('yes', 'geo-2', wing, material)['roof:shape'], 'gabled')
         # A tall saddle roof's ridge has no corners up there, and is no part.
         barn = row(outline(0, 0, 40, 16, 54.0))
         ridge = eaves.measure([barn], Heights(lambda xs, ys: 4.0 + 10.0 * (1 - np.abs(ys - 8) / 8)))['geo-1']

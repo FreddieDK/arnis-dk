@@ -408,6 +408,11 @@ Slagelse, Odense and Aarhus two to three metres too tall at the median.
     27 in Ringsted (17). Slagelse's two before were the front at Nytorv and the tall
     brick block of the old works on Sdr. Stationsvej. The outline stepped aside for 23 of
     30 in Slagelse, 38 of 86 in Aarhus, 36 of 87 in Copenhagen and 18 of 26 in Ringsted.
+- **A tiled roof that climbs** 1.5 m or more is pitched even where its middle lies no higher
+  than its corners (`tiled_slope`), as on a house with wings whose eaves lie at several
+  heights. Slagelse Bibliotek, red tile from 8 m to 12, stood flat and grey. Ten of twelve
+  such buildings have a pitched roof on the aerial photos. Blocks of three storeys or more
+  from 1990 on stay flat.
 - **A top that cannot be the ridge** (`rise_of`): a sliver of a taller neighbour inside the
   outline, or a tree over it. Where the top lies more than 2.2 times as far over the eaves
   as three quarters of the roof does, the roof rises 1.4 times as far as those instead.
@@ -436,6 +441,10 @@ Slagelse, Odense and Aarhus two to three metres too tall at the median.
     storeys read a little low is a low house.
 - **Left alone:** outlines under 12 m², a roof the model saw under 1.8 m (built after the
   scan), and any building that already maps a `height`, `roof:height` or `roof:shape`.
+- **A flat high part.** Under roofing felt (`tar_paper`, `built_up`) what
+  stands less than 5 m over a high part's eaves is its plant, and the part is flat under
+  the building's covering. The wing of three storeys at Zealand, Slagelse, has vents of
+  2.4 m, and got a dark tiled saddle roof over them.
 - **A church's tower** is not its church's roof: the tower's footprint is left out.
 - **Needs the height model,** like hedges and towers. The tile store measures when it
   fetches a tile; a tile kept from before has none until it is fetched again.
@@ -485,6 +494,14 @@ In the generator (`danish_buildings`):
   30 m² stands at 2.5 m, as a shed. Its pitched roof takes one to four rows by its span.
   Left to the generator: churches, halls, works and silos (`ANY_HEIGHT`), building sites,
   sights, and buildings over 400 m² that nobody counted storeys in.
+- **One door to an entrance.** The entrance node mapped in OpenStreetMap sets a door at the
+  ground and the building one at its floor, which is at the highest ground under it. Along
+  ZBC in Slagelse, 160 m long, 14 entrances had both, the upper one 3 m up the wall. Where
+  steps reach the ground the door stays at the floor, and where they do not it stands at
+  the ground (`entrance_floor`).
+- **No grass by lot.** Arnis plants a quarter of Europe's flat roofs from 1990 on and a few
+  older ones, and lays moss on a fifth of the rest. The register says which are planted
+  (`green_roof`), so the others are grey.
 - **Colours.** The register's "mursten" is what a wall is built of, not what it looks like:
   a rendered and painted house is brick in it, and so are nine in ten houses of an old
   town. On the oblique photos one in three of 1,036 such houses in Rønne and Slagelse is
@@ -499,7 +516,8 @@ In the generator (`danish_buildings`):
     and every wall the register calls something other than brick.
 - **Clay tile** is most often a bright orange (`TILE_BRIGHT`, acacia), as over Danish towns;
   the other shades are laid in brick and granite stairs, and a town under them read as
-  brick all over.
+  brick all over. Never nether brick, a purple near black, which lay on 6 per cent of the
+  roofs in Slagelse.
 
 Slagelse, 1,271 buildings against the height model: the top of the median building was
 2.3 m too tall and is now 1.4 m; within 2 m went from 40 to 67 per cent, and more than

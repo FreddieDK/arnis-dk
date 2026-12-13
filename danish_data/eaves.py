@@ -360,6 +360,28 @@ def rise_of(measure_of, eave):
     return rise
 
 
+# Coverings only laid on a slope. Fibre cement and slate-like sheets lie on low ones too.
+TILED = ('roof_tiles', 'thatch', 'slate')
+MODERN_FROM = '1990'
+
+
+def tiled_slope(measure_of, roof_material, levels, built):
+    """Whether a roof whose middle lies no higher than its corners is a slope all the same: the
+    register calls it tiled and the model shows it climbing. A house with wings has its corners
+    at several eaves. Slagelse Bibliotek, under red tile from 8 m to 12, stood flat and grey; on
+    the aerial photos 10 of 12 such buildings have a pitched roof. Not a block of three storeys
+    or more from 1990 on, whose "tile" may be brick laid flat (Howitzvej 32, Frederiksberg)."""
+    low, upper = measure_of.get('low'), measure_of.get('upper')
+    if (roof_material not in TILED or low is None or upper is None or upper - low < SLOPED_M
+            or measure_of['middle'] < measure_of['eave']):
+        return False
+    try:
+        tall = float(levels) >= MIN_CHECKED_STOREYS
+    except (TypeError, ValueError):
+        tall = False
+    return not (tall and str(built or '')[:4] >= MODERN_FROM)
+
+
 def tags(measure_of, roof_material=None, levels=None, built=None):
     """The tags of a measured building; {} where the measurement says nothing."""
     eave = own_eave(measure_of, roof_material, levels)
@@ -374,7 +396,8 @@ def tags(measure_of, roof_material=None, levels=None, built=None):
         return {TAG: f'{max(eave, middle):.1f}', 'roof:shape': 'flat'}
     rise = rise_of(measure_of, eave)
     out = {TAG: f'{eave:.1f}'}
-    if rise < FLAT_RISE_M or middle - eave < FLAT_MIDDLE_M:
+    if rise < FLAT_RISE_M or (middle - eave < FLAT_MIDDLE_M
+                              and not tiled_slope(measure_of, roof_material, levels, built)):
         out['roof:shape'] = 'flat'
     elif rise <= MAX_RISE_M:
         out['roof:height'] = f'{rise:.1f}'
@@ -405,7 +428,8 @@ TOWER_M = 30.0
 # A roof whose low end lies this far under three quarters of it is steep, not flat, unless its
 # covering is one laid flat.
 STEEP_M = 5.0
-FLAT_COVERINGS = ('tar_paper', 'built_up', 'metal')
+ROOFING_FELT = ('tar_paper', 'built_up')
+FLAT_COVERINGS = (*ROOFING_FELT, 'metal')
 
 
 def roof_itself(measure_of, roof_material=None, levels=None):
@@ -435,24 +459,30 @@ def roof_itself(measure_of, roof_material=None, levels=None):
     return {TAG: f'{eave:.1f}', 'roof:height': f'{top - eave:.1f}'}
 
 
-def high_part_tags(building, geodanmark_id, part):
+def high_part_tags(building, geodanmark_id, part, roof_material=None):
     """The tags of a building's high part, or None when its heights make none: what the
     building is, which building it stands in, and how tall it and its roof stand. A high
     part's roof that holds a storey is a mansard, as on the town blocks round a square, any
     other a saddle roof; its covering is left to the generator, as the register's is the
-    whole building's."""
+    whole building's. A flat one keeps the register's where that is laid flat."""
     eave, top = part['eave'], part['top']
     if not MIN_EAVE_M <= eave <= MAX_EAVE_M or top < eave - MISSING_M:
         return None
     out = {'building:part': building or 'yes', HIGH_TAG: geodanmark_id}
     roof = top - eave
-    if HIGH_MIN_ROOF_M <= roof <= MAX_RISE_M:
+    # Under a covering laid flat it is the plant on the roof that stands over the eaves: the wing
+    # of three storeys at Zealand, Slagelse, has vents of 2.4 m and got a tiled saddle roof.
+    # Not sheet metal, which the nave of Sankt Mikkels Kirke has on a slope.
+    low = roof_material in ROOFING_FELT and roof < MANSARD_MIN_ROOF_M
+    if HIGH_MIN_ROOF_M <= roof <= MAX_RISE_M and not low:
         out['roof:shape'] = 'mansard' if part.get('higher', True) and roof >= MANSARD_MIN_ROOF_M else 'gabled'
         out['roof:height'] = f'{roof:.1f}'
         out['height'] = f'{top:.1f}'
     else:
         out['roof:shape'] = 'flat'
         out['height'] = f'{eave:.1f}'
+        if roof_material in ROOFING_FELT:
+            out['roof:material'] = roof_material
     return out
 
 
@@ -505,7 +535,8 @@ def apply(supplement, measured):
         tagged += 1
         two += bool(measure_of.get('two_heights'))
         high = measure_of.get('high_part')
-        part_tags = high and high_part_tags(own.get('building'), own['arnis:geodanmark_id'], high)
+        part_tags = high and high_part_tags(own.get('building'), own['arnis:geodanmark_id'], high,
+                                            own.get('roof:material'))
         if part_tags:
             parts.append((part_tags, high['ring']))
     if tagged:

@@ -73,6 +73,25 @@ impl RoofMembrane {
         }
     }
 
+    /// Arnis-DK: the weathered grey of a plain European flat roof.
+    pub(crate) fn plain_grey(seed: u64) -> Self {
+        let options = MEMBRANES[EU_GREY];
+        let (base, patch, repair) = options[(seed % options.len() as u64) as usize];
+        Self {
+            base,
+            patch,
+            repair,
+            margin: None,
+            seed,
+        }
+    }
+
+    /// Arnis-DK: planted, or old gravel with moss on it, which covered three fifths of a
+    /// small roof.
+    pub(crate) fn has_moss(&self) -> bool {
+        [self.base, self.patch, self.repair].contains(&MOSS_BLOCK)
+    }
+
     /// Planted (extensive green roof): it carries little plant.
     pub(crate) fn is_green(&self) -> bool {
         self.base == MOSS_BLOCK
