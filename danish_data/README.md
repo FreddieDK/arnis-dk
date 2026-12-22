@@ -672,6 +672,8 @@ python danish_data/store.py supplement --store DIR --bbox S,W,N,E --output build
 - **`store.py supplement`** tags the buildings `arnis:wall` (`red`, `yellow` or `#rrggbb`) and
   `arnis:roof_colour`, gives what is built on to a house the house's colours and the houses of
   one build one wall. `--colours` defaults to the environment's `ARNIS_DK_COLOURS`.
+  A clay tile roof that is grey in the photo is black tile, which the generator does not
+  have: it is given as `concrete_tiles`, laid in dark grey.
 - **What OpenStreetMap maps goes first**: a `building:colour`, `building:material` or
   `roof:colour` there, and the landmark table.
 

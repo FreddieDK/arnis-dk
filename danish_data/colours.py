@@ -31,11 +31,12 @@ are needed to measure, nothing to look up.
 """
 import argparse
 from collections import Counter, OrderedDict, deque
-from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, BrokenExecutor, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 import gzip
 import json
 import math
+import multiprocessing
 import os
 from pathlib import Path
 import struct
@@ -753,8 +754,11 @@ def step_aside():
 
 
 def start_worker():
+    import signal
     import warnings
     step_aside()
+    # Ctrl+C is for the run itself, which then ends its workers (`stop_now`).
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     warnings.filterwarnings('ignore')
     # The photos are read over HTTP, one overview in one go.
     for name, value in (('GDAL_DISABLE_READDIR_ON_OPEN', 'EMPTY_DIR'), ('CPL_VSIL_CURL_ALLOWED_EXTENSIONS', '.tif'),
@@ -762,6 +766,14 @@ def start_worker():
                         ('GDAL_HTTP_TIMEOUT', '120'), ('GDAL_CACHEMAX', '64'),
                         ('CPL_VSIL_CURL_CACHE_SIZE', '16777216'), ('CPL_VSIL_CURL_NON_CACHED', '/vsicurl/')):
         os.environ.setdefault(name, value)
+
+
+def stop_now(code):
+    """Ends the run and its workers at once, whatever they are waiting for. Nothing is lost
+    but the tiles at hand: a tile is written whole or not at all."""
+    for child in multiprocessing.active_children():
+        child.terminate()
+    os._exit(code)
 
 
 def run_tile(work, key, credentials, collection):
@@ -780,6 +792,16 @@ def run_tile(work, key, credentials, collection):
 def country_keys():
     x0, y0, x1, y1 = COUNTRY
     return [f'{x // 1000}_{y // 1000}' for x in range(x0, x1, TILE_M) for y in range(y0, y1, TILE_M)]
+
+
+def as_they_finish(jobs):
+    """The jobs of the set or dict `jobs` as they finish, those put into it meanwhile
+    included. It looks up every second: Windows lets no Ctrl+C through to a wait without
+    an end."""
+    while jobs:
+        done = wait(jobs, timeout=1, return_when=FIRST_COMPLETED).done
+        if done:
+            yield next(iter(done))
 
 
 def census_path(work):
@@ -813,12 +835,17 @@ def census(work, api_key, transport=request_page, workers=6, log=print):
         if not ask((x, y, x + side, y + side)):
             return dict.fromkeys(keys, 0)
         return {key: int(ask(square(key))) for key in keys}
-    with ThreadPoolExecutor(workers) as pool:
-        for done, found in enumerate(pool.map(look, blocks.items()), 1):
-            known.update(found)
+    pool = ThreadPoolExecutor(workers)
+    try:
+        jobs = {pool.submit(look, item) for item in blocks.items()}
+        for done, job in enumerate(as_they_finish(jobs), 1):
+            jobs.remove(job)
+            known.update(job.result())
             if done % 50 == 0 or done == len(blocks):
                 write_atomic(path, json.dumps(known).encode())
                 log(f'Looking for land: {done}/{len(blocks)} squares', flush=True)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return [key for key in country_keys() if known.get(key)]
 
 
@@ -835,7 +862,8 @@ def measure(work, keys, credentials, workers=2, collection=COLLECTION, log=print
     failed = []
     while queue:
         # A worker is made anew now and then: GDAL and numpy hold on to memory over days.
-        with ProcessPoolExecutor(max(1, workers), initializer=start_worker, max_tasks_per_child=25) as pool:
+        pool = ProcessPoolExecutor(max(1, workers), initializer=start_worker, max_tasks_per_child=25)
+        try:
             waiting = {}
             broken = False
             while waiting or (queue and not broken):
@@ -848,7 +876,7 @@ def measure(work, keys, credentials, workers=2, collection=COLLECTION, log=print
                         broken = True
                 if not waiting:
                     break
-                job = next(as_completed(waiting))
+                job = next(as_they_finish(waiting))
                 key = waiting.pop(job)
                 try:
                     count, seconds = job.result()
@@ -869,6 +897,8 @@ def measure(work, keys, credentials, workers=2, collection=COLLECTION, log=print
                 left = (time.time() - started) / done * (len(todo) - done)
                 log(f'{key}: {count} buildings in {seconds:.0f} s; {done}/{len(todo)} tiles, {houses} buildings, '
                     f'about {timedelta(seconds=round(left))} left', flush=True)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     return done, failed
 
 
@@ -975,15 +1005,20 @@ WALL_TAG = 'arnis:wall'
 ROOF_TAG = 'arnis:roof_colour'
 
 
-def tags(entry):
+def tags(entry, roof_material=None):
     """The tags of a building from its entry in the model: `arnis:wall` is "red", "yellow" or
-    the colour of its paint as #rrggbb."""
+    the colour of its paint as #rrggbb. A clay tile roof that is grey here is black tile: a
+    red one is known by its sunlit side (`roof_colour`), whatever lies in the shade. The
+    generator lays clay in reds alone and takes a grey one for red in the shade, so a black
+    roof is given as concrete tiles, which it has in dark grey."""
     wall, colour, roof = entry
     found = {}
     if wall:
         found[WALL_TAG] = '#%02x%02x%02x' % colour if wall == 'paint' else wall
     if roof:
         found[ROOF_TAG] = '#%02x%02x%02x' % roof
+        if roof_material == 'roof_tiles' and not is_warm(roof):
+            found['roof:material'] = 'concrete_tiles'
     return found
 
 
@@ -1095,7 +1130,7 @@ def apply(supplement, model, keys):
         own = element.get('tags') or {}
         entry = known.get(own.get('arnis:geodanmark_id')) if 'building' in own else None
         if entry is not None:
-            own.update(tags(entry))
+            own.update(tags(entry, own.get('roof:material')))
             tagged += 1
     if tagged:
         agree(supplement)
@@ -1142,6 +1177,7 @@ def main(argv=None):
             keys = [key for value in boxes for key in tile_keys(bounds(value, math.inf))]
             if args.all:
                 keys += census(args.work, load_key(args.credentials_file))
+            print('Ctrl+C stops the run; the same command goes on where it stopped.', flush=True)
             done, failed = measure(args.work, list(dict.fromkeys(keys)), args.credentials_file, args.workers,
                                    args.collection, limit=args.limit)
             print(f'{done} tiles measured, {len(failed)} failed.')
@@ -1164,6 +1200,9 @@ def main(argv=None):
                             print(key, tags(entry))
                 for key in sorted(left):
                     print(key, 'not in the model')
+    except KeyboardInterrupt:
+        print('Stopped. Run the same command again to go on.', flush=True)
+        stop_now(130)
     except (ValueError, OSError, KeyError) as error:
         parser.exit(1, f'Colours failed: {error}\n')
 

@@ -127,6 +127,13 @@ class ModelFile(unittest.TestCase):
         # A map that only touches the next tile finds a building on the border too.
         self.assertIn('17', model.around(['651_6150']))
 
+    def test_a_grey_tiled_roof_is_black_tile(self):
+        grey, red = (None, None, (120, 122, 124)), (None, None, (200, 110, 60))
+        self.assertEqual(colours.tags(grey, 'roof_tiles'),
+                         {'arnis:roof_colour': '#787a7c', 'roof:material': 'concrete_tiles'})
+        self.assertEqual(colours.tags(grey, 'fibercement'), {'arnis:roof_colour': '#787a7c'})
+        self.assertEqual(colours.tags(red, 'roof_tiles'), {'arnis:roof_colour': '#c86e3c'})
+
     def supplement(self, houses):
         elements, node = [], 0
         for number, (x0, y0, x1, y1, own) in enumerate(houses):
