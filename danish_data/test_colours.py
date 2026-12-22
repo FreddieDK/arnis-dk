@@ -71,7 +71,7 @@ class Verdict(unittest.TestCase):
 
     def test_the_main_colour_is_one_that_is_there(self):
         cells = np.array([WHITE] * 12 + [RED] * 9 + [(60, 80, 50)] * 5, dtype=np.float32)
-        colour, share = colours.main_colour(cells)
+        colour, share, _ = colours.main_colour(cells)
         self.assertEqual(tuple(colour), WHITE)
         self.assertEqual(share, 46)
 
@@ -84,6 +84,16 @@ class Verdict(unittest.TestCase):
         grey = colours.roof_verdict(slate, sky)
         self.assertLess(max(grey) - min(grey), 6)
         self.assertGreater(colours.roof_verdict((40, 90, 190), sky)[2], grey[2])
+
+    def test_a_roof_in_two_coverings_is_what_most_of_it_is(self):
+        def verdict(whole, share, red, rest):
+            return colours.roof_verdict([*whole, share, *red, *rest])
+        orange, shade, slate = (240, 140, 20), (30, 15, 22), (74, 72, 70)
+        self.assertEqual(verdict(orange, 65, orange, shade), orange)
+        # A third in the sun and the rest in the shade is a red roof; beside slate it is not.
+        self.assertEqual(verdict(shade, 35, orange, shade), orange)
+        self.assertLess(max(verdict(orange, 35, orange, slate)), 80)
+        self.assertEqual(verdict(orange, 55, orange, slate), orange)
 
     def test_the_roof_over_a_wall_is_left_out(self):
         def wall(tops):

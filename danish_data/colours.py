@@ -55,7 +55,7 @@ import hedges
 import photo_fit
 import skraafoto_facades as facades
 
-MEASURED_SCHEMA = 'arnis-dk.colours-measured/1'
+MEASURED_SCHEMA = 'arnis-dk.colours-measured/2'
 SCHEMA = 'arnis-dk.colours/1'
 COLLECTION = 'skraafotos2025'
 TILE_M = 3000
@@ -73,7 +73,11 @@ DETAIL_NADIR = 8
 # Pixels a metre of wall is sampled at, and the size of a height cell and tile, to match.
 PX_PER_M = 3
 HEIGHT_RES_M = 0.8
-HEIGHT_TILE_PX = 250
+HEIGHT_TILE_PX = 500
+# Height tiles fetched at once by one worker, and the seconds between tries of one. The service
+# turned away more than it answered with seven workers asking for eight each.
+HEIGHT_READERS = 2
+HEIGHT_RETRIES = (2, 5, 15, 40, 90)
 # Heights are fetched this far round every building: the houses that hide it from a camera or
 # from the sun.
 HEIGHT_REACH_M = 40.0
@@ -331,7 +335,7 @@ def rings_of(key, shape, utm, edge):
     return rings
 
 
-def heights_for(shapes, token, api_key, workers=8):
+def heights_for(shapes, token, api_key, workers=HEIGHT_READERS):
     """The height model with every tile round `shapes` fetched, side by side."""
     heights = facades.Heights(token, api_key, res=HEIGHT_RES_M, px=HEIGHT_TILE_PX)
     keys = set()
@@ -367,21 +371,39 @@ def bare_wall(w, eave):
 
 
 def main_colour(cells):
-    """The colour most of `cells` share, and the part of them that does, in per cent. The
-    median of them all lies between wall, shrub and the neighbour's roof, where nothing has
+    """The colour most of `cells` share, the part of them that does, in per cent, and which
+    they are. The median of them all lies between wall, shrub and the neighbour's roof, where nothing has
     that colour; this is the middle of the densest group. Light and shade count for less
     than hue."""
     lab = facades.oklab_from_srgb(cells) * np.array([0.6, 1.0, 1.0], dtype=np.float32)
     some = lab[np.linspace(0, len(lab) - 1, min(len(lab), 400)).astype(int)]
     near = np.linalg.norm(some[:, None] - some[None], axis=2) < SAME_COLOUR
     group = np.linalg.norm(lab - some[near.sum(axis=1).argmax()], axis=1) < SAME_COLOUR
-    return np.median(cells[group], axis=0), round(100 * float(group.mean()))
+    return np.median(cells[group], axis=0), round(100 * float(group.mean())), group
+
+
+def roof_reading(ring, utm, heights, photo):
+    """What the straight-down photo shows of a roof: [r, g, b of the whole (`roof_colour`), per
+    cent of it that is red or brown, r, g, b of that part, r, g, b of the rest], a part that
+    is not there as the whole. One roof in two coverings, or a street's houses under one
+    outline, is told from a red roof in the shade by them."""
+    whole = facades.roof_colour(ring, utm, heights, photo)
+    if whole is None:
+        return None
+    pixels = facades.restore_chroma(facades.roof_pixels(ring, utm, heights, photo))
+    warm = (pixels[:, 0] > pixels[:, 1]) & (pixels[:, 1] >= pixels[:, 2] * 0.9) \
+        & (pixels[:, 0] - pixels[:, 2] >= 0.25 * pixels[:, 0])
+    found = [*whole, 100 * float(warm.mean())]
+    for part in (warm, ~warm):
+        found += list(np.median(pixels[part], axis=0)) if part.sum() >= 4 else list(whole)
+    return [int(v) for v in np.clip(found, 0, 255).round()]
 
 
 def measured_walls(walls, light, streets, utm):
     """What a building's walls say in the tile's light, once for each of READINGS: [r, g, b,
-    square metres looked at, per cent of them in that colour], or None where it has no such
-    wall. The verdict on them is `pack`'s."""
+    square metres looked at, per cent of them in that colour, and r, g, b, per cent of the
+    next colour, where a tenth has one], or None where it has no such wall. The verdict on
+    them is `pack`'s."""
     cells, lit, front = [], [], []
     for a, b, w in walls:
         finished = facades.finish_wall(w, light)[0].reshape(-1, 4)
@@ -395,8 +417,12 @@ def measured_walls(walls, light, streets, utm):
         if which.sum() < MIN_CELLS:
             found.append(None)
             continue
-        colour, share = main_colour(cells[which])
-        found.append([*(int(v) for v in colour.round()), int(which.sum()), share])
+        colour, share, group = main_colour(cells[which])
+        reading = [*(int(v) for v in colour.round()), int(which.sum()), share]
+        if (~group).sum() >= max(MIN_CELLS, 0.1 * len(group)):
+            other, of_rest, _ = main_colour(cells[which][~group])
+            reading += [*(int(v) for v in other.round()), round(of_rest * float((~group).mean()))]
+        found.append(reading)
     return found
 
 
@@ -486,7 +512,7 @@ def measure_tile(key, api_key, token, collection=COLLECTION, near=None, transpor
 
     def sample(name):
         try:
-            return facades.sample_building(rings[name], utm, heights, index, PX_PER_M)
+            return facades.sample_building(rings[name], utm, heights, index, PX_PER_M, roof_reading)
         except Exception as error:  # noqa: BLE001 - one odd outline must not end a tile
             failed[f'{type(error).__name__}: {error}'[:120]] += 1
             return [], None
@@ -530,7 +556,7 @@ def measure_tile(key, api_key, token, collection=COLLECTION, near=None, transpor
             row.get('byg021BygningensAnvendelse') and str(row['byg021BygningensAnvendelse']),
             round(mine[name][1].area),
             measured_walls(walls, light, streets, utm) if walls else None,
-            None if roof is None else [int(v) for v in np.clip(roof, 0, 255).round()]]
+            roof]
     doc['turns'] = {flight: [round(v, 6) for v in turn] for flight, turn in fits.usual().items()}
     doc['photos'] = [len(fits.done), fits.unfitted]
     doc['failed'] = dict(failed)
@@ -643,6 +669,22 @@ def wall_verdict(readings, material, use):
     return (kind, best[kind][1]) if kind != 'dark' and count >= SURE_LEAD * sum(votes.values()) else None
 
 
+# Per cent of a roof that is red or brown from where on it is a red one; and where the rest of
+# it is so dark that it can only be shade.
+RED_ROOF_SHARE = 42
+RED_ROOF_SHARE_IN_SHADE = 25
+ROOF_SHADE = 50
+
+
+def red_roof(reading):
+    """Whether a `roof_reading` is of a red or brown roof. The shaded slope of a red one is
+    near black; a grey rest that is lighter is a covering of its own."""
+    share, red, rest = reading[3], reading[4:7], reading[7:10]
+    _, saturation, value = hsv(red)
+    clear = saturation >= 0.45 and value >= 0.45
+    return share >= (RED_ROOF_SHARE_IN_SHADE if clear and max(rest) < ROOF_SHADE else RED_ROOF_SHARE)
+
+
 def is_warm(rgb):
     hue, saturation, _ = hsv(rgb)
     return saturation >= 0.15 and not 80.0 <= hue < 330.0
@@ -664,6 +706,11 @@ def roof_verdict(rgb, sky=None):
     loses the tint of the `sky` and the saturation that was given back for tiles."""
     if rgb is None:
         return None
+    if len(rgb) > 3:
+        red = red_roof(rgb)
+        whole, part = rgb[:3], rgb[4:7] if red else rgb[7:10]
+        # The whole's colour is its sunlit side's, unless that is the shade or the other covering.
+        rgb = whole if is_warm(whole) == red and max(whole) >= 0.7 * max(part) else part
     if is_warm(rgb):
         _, saturation, value = hsv(rgb)
         return None if growth(rgb) or (0.16 <= value < 0.30 and saturation >= 0.25) else tuple(rgb)
@@ -760,6 +807,7 @@ def start_worker():
     # Ctrl+C is for the run itself, which then ends its workers (`stop_now`).
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     warnings.filterwarnings('ignore')
+    hedges.RETRY_DELAYS = HEIGHT_RETRIES
     # The photos are read over HTTP, one overview in one go.
     for name, value in (('GDAL_DISABLE_READDIR_ON_OPEN', 'EMPTY_DIR'), ('CPL_VSIL_CURL_ALLOWED_EXTENSIONS', '.tif'),
                         ('GDAL_HTTP_MERGE_CONSECUTIVE_RANGES', 'YES'), ('GDAL_HTTP_MULTIRANGE', 'YES'),
@@ -860,6 +908,8 @@ def measure(work, keys, credentials, workers=2, collection=COLLECTION, log=print
     started, houses, done = time.time(), 0, 0
     tries, queue, in_a_row = Counter(), deque(todo), 0
     failed = []
+    # The workers are the parallel part; numpy's own threads on top of them only got in the way.
+    os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
     while queue:
         # A worker is made anew now and then: GDAL and numpy hold on to memory over days.
         pool = ProcessPoolExecutor(max(1, workers), initializer=start_worker, max_tasks_per_child=25)
@@ -916,7 +966,7 @@ def packed(doc):
     """A measured tile as records in the order of their ids, and what they hold."""
     counts = Counter()
     records = []
-    sky = sky_on_roofs([entry[4] for entry in doc['buildings'].values() if entry[4]])
+    sky = sky_on_roofs([entry[4][-3:] for entry in doc['buildings'].values() if entry[4]])
     for name, (material, use, _, readings, roof) in doc['buildings'].items():
         counts['buildings'] += 1
         wall, roof = wall_verdict(readings, material, use), roof_verdict(roof, sky)

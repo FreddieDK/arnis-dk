@@ -1005,19 +1005,8 @@ def finish_wall(w, light):
     return cells.reshape(rows, cols, 4), texture.reshape(rows * n, cols * n, 4)
 
 
-def roof_colour(ring, utm, heights, photo):
-    """The roof's colour from the straight-down photo, with the saturation restored.
-    Without it the roof took the facade's block, so a white house got a white roof.
-
-    A roof whose sunlit slope is red or orange takes that slope's colour: the median of
-    the brighter half of its pixels, without the brightest tenth. The median of both
-    slopes, used alone before, fell into the shaded one wherever the shade is deep: in
-    Slagelse only three tiled roofs in ten then measured orange or red, and one in three
-    came out black, blue or grey. The brightest pixels are left out as they are washed out
-    in the photo; taken alone they turned Nyhavn's red tiles pale pink.
-
-    Any other roof keeps the median of all its pixels. A grey roof is grey on both slopes,
-    and its sunlit slope alone would make dark slate read as light zinc."""
+def roof_pixels(ring, utm, heights, photo):
+    """The roof's pixels in the straight-down photo, two a metre; None with fewer than eight."""
     poly = Polygon([utm[nid] for nid in ring]).buffer(-0.8)
     if poly.is_empty:
         return None
@@ -1035,6 +1024,25 @@ def roof_colour(ring, utm, heights, photo):
     rgb = photo.sample(xs[on_roof], ys[on_roof], top[on_roof])
     rgb = rgb[~np.isnan(rgb).any(axis=1)]
     if len(rgb) < 8:
+        return None
+    return rgb
+
+
+def roof_colour(ring, utm, heights, photo):
+    """The roof's colour from the straight-down photo, with the saturation restored.
+    Without it the roof took the facade's block, so a white house got a white roof.
+
+    A roof whose sunlit slope is red or orange takes that slope's colour: the median of
+    the brighter half of its pixels, without the brightest tenth. The median of both
+    slopes, used alone before, fell into the shaded one wherever the shade is deep: in
+    Slagelse only three tiled roofs in ten then measured orange or red, and one in three
+    came out black, blue or grey. The brightest pixels are left out as they are washed out
+    in the photo; taken alone they turned Nyhavn's red tiles pale pink.
+
+    Any other roof keeps the median of all its pixels. A grey roof is grey on both slopes,
+    and its sunlit slope alone would make dark slate read as light zinc."""
+    rgb = roof_pixels(ring, utm, heights, photo)
+    if rgb is None:
         return None
     brightness = rgb @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
     low, high = np.percentile(brightness, [50, 90])
@@ -1059,7 +1067,7 @@ def write_png(path, rgba):
                            + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
 
 
-def sample_building(rings, utm, heights, index, px_per_m=TEX_PX_PER_M):
+def sample_building(rings, utm, heights, index, px_per_m=TEX_PX_PER_M, roof_of=None):
     """Every wall of one building that the photos see, sampled but not yet coloured, and
     the straight-down view of its roof. Each direction's photo is the one that shows the
     building nearest its middle, read through a window around the building alone."""
@@ -1113,6 +1121,9 @@ def sample_building(rings, utm, heights, index, px_per_m=TEX_PX_PER_M):
             if sampled is not None:
                 walls.append((ring[i], ring[i + 1], sampled))
     nadir = next((v for v in views if v.direction == 'nadir'), None)
+    if roof_of is not None:
+        # A caller with a reading of its own wants the roof of a shed too low for walls as well.
+        return walls, roof_of(rings[0], utm, heights, nadir) if nadir is not None else None
     roof = roof_colour(rings[0], utm, heights, nadir) if walls and nadir is not None else None
     return walls, roof
 
