@@ -202,9 +202,9 @@ def refresh(store, api_key, token=None, older_than=timedelta(days=30), workers=2
 
 
 def supplement(store, bbox, output, fetch_missing=None, workers=4, progress=None,
-               transport=request_page, opener=None, log=print):
+               transport=request_page, opener=None, log=print, colours=None):
     """The supplement fetch.py makes for `bbox`, assembled from the store and written to
-    `output`. `fetch_missing`, a function returning (api_key, token), lets the store fetch
+    `output`. `colours` is the colour model of colours.py, where there is one. `fetch_missing`, a function returning (api_key, token), lets the store fetch
     and keep the tiles it lacks; without it a missing tile is an error."""
     keys = tile_keys(bbox)
     # Marked before anything is read, so a prune running meanwhile keeps these tiles.
@@ -251,6 +251,11 @@ def supplement(store, bbox, output, fetch_missing=None, workers=4, progress=None
                                                merged['bbr'].values(), at), measured)
     eaves.apply(result, stands)
     canopies.apply(result)
+    if colours:
+        # Imported here: it needs the store's tiles in turn.
+        import colours as colour_model
+        with colour_model.Model(colours) as model:
+            colour_model.apply(result, model, keys)
     meta = result['arnis_dk']
     meta['hedges'] = {'height_model': all(doc['height_model'] for doc in docs), 'counts': counts}
     if any(doc['height_model'] for doc in docs):
@@ -289,6 +294,8 @@ def main():
     assemble_args.add_argument('--output', required=True, type=Path)
     assemble_args.add_argument('--fetch-missing', action='store_true', help='Fetch and keep tiles the store lacks')
     assemble_args.add_argument('--workers', type=int, default=4)
+    assemble_args.add_argument('--colours', type=Path, default=os.environ.get('ARNIS_DK_COLOURS') or None,
+                               help='The colour model of colours.py; default ARNIS_DK_COLOURS, or none')
     prune_args = commands.add_parser('prune', help='Delete the tiles no map has used for DAYS')
     prune_args.add_argument('--unused-for', type=float, metavar='DAYS', required=True)
     prune_args.add_argument('--store', required=True, type=Path)
@@ -325,7 +332,8 @@ def main():
             print(f'{held} tiles in the store; deleted {len(removed)} no map has used for {args.unused_for:g} days.')
         else:
             result = supplement(args.store, bounds(args.bbox, AREA_KM2), args.output,
-                                credentials if args.fetch_missing else None, args.workers, progress_printer())
+                                credentials if args.fetch_missing else None, args.workers, progress_printer(),
+                                colours=args.colours)
             print(json.dumps(result['arnis_dk']['counts'], indent=2))
             print('Prepared supplement:', args.output)
     except (ValueError, OSError, KeyError, TypeError) as error:

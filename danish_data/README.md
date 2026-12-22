@@ -643,6 +643,43 @@ arnis --bbox 55.677,12.585,55.681,12.595 --danish-buildings buildings.json \
   `DATAFORDELER_API_KEY` for the height model.
 - **Cache:** `--levels-cache` keeps each photo's colour levels between runs.
 
+## Colour model of all of Denmark
+
+`colours.py` measures the wall and roof colour of every building once and keeps them in one
+file, so that a map takes its houses' true colours without a photo being read for it.
+
+```powershell
+python danish_data/colours.py measure --work D:/husfarver --all --credentials-file .local/datafordeler.env
+python danish_data/colours.py status --work D:/husfarver
+python danish_data/colours.py pack --work D:/husfarver --output danmark-farver.zip
+python danish_data/store.py supplement --store DIR --bbox S,W,N,E --output buildings.json --colours danmark-farver.zip
+```
+
+- **Measuring** goes through the store's 3 x 3 km tiles, each a file of its own. Stop it
+  whenever you like and run it again to go on; a tile that fails is tried again next time.
+  `--bbox` or `--places FILE` (one `S,W,N,E` a line) measure some places first. It runs below
+  normal priority, `--workers` tiles at once.
+- **The photos** are the 2025 Skråfoto, read at a quarter of their size. On some flights the
+  published cameras are off by up to half a degree, metres on the ground: `photo_fit.py`
+  lays GeoDanmark's roof edges over each photo and turns the camera until they fit.
+- **A wall** is read apart where it faces the street and where not, in the sun and in the
+  shade, without the row under the eaves. Its colour is the one most of its square metres
+  share, not their median, which lies between wall, shrub and neighbour.
+- **`pack` decides**: which of the four readings speaks for the building, whether it is red or
+  yellow brick or paint (the rules of `facade_wall` in `src/danish_buildings.rs`), and whether
+  it is certain at all. A building without a certain wall colour gets none, and is built as it
+  would be without the file. Changing these rules takes a new `pack`, not new measurements.
+- **`store.py supplement`** tags the buildings `arnis:wall` (`red`, `yellow` or `#rrggbb`) and
+  `arnis:roof_colour`, gives what is built on to a house the house's colours and the houses of
+  one build one wall. `--colours` defaults to the environment's `ARNIS_DK_COLOURS`.
+- **What OpenStreetMap maps goes first**: a `building:colour`, `building:material` or
+  `roof:colour` there, and the landmark table.
+
+The model is a zip with one table per tile, 15 bytes a building: GeoDanmark id, what the wall
+is, its colour and the roof's. Its `model.json` counts what it holds and names the sources,
+which must be credited: Skråfoto and Danmarks Højdemodel from Klimadatastyrelsen (CC BY 4.0),
+and GeoDanmark.
+
 ## API and implementation details
 
 | Register | GraphQL endpoint | Data |

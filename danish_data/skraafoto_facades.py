@@ -393,11 +393,13 @@ def in_blocks(extra, extra_utm, base, base_utm, outbuildings=frozenset()):
 
 class Heights(HeightModel):
     """Terrain and surface heights in DVR90 at 0.4 m, fetched in tiles as needed. Only the
-    download and its retries come from the hedge model."""
+    download and its retries come from the hedge model. `res` is the size of a cell in
+    metres, `px` the cells along a tile."""
 
-    def __init__(self, token, key=None):
+    def __init__(self, token, key=None, res=HEIGHT_RES_M, px=HEIGHT_TILE_PX):
         super().__init__(token, key=key)
-        self.size = HEIGHT_TILE_PX * HEIGHT_RES_M
+        self.res, self.px = res, px
+        self.size = px * res
 
     def _tile(self, tx, ty):
         if (tx, ty) not in self.tiles:
@@ -408,7 +410,7 @@ class Heights(HeightModel):
                     'service': 'WCS', 'version': '1.0.0', 'request': 'GetCoverage',
                     'coverage': coverage, 'crs': 'EPSG:25832', 'format': 'GTiff',
                     'bbox': f'{left},{bottom},{left + self.size},{bottom + self.size}',
-                    'width': HEIGHT_TILE_PX, 'height': HEIGHT_TILE_PX}).astype(np.float32)
+                    'width': self.px, 'height': self.px}).astype(np.float32)
                 layer[layer < -100] = np.nan
                 layers.append(layer)
             self.tiles[(tx, ty)] = np.stack(layers)
@@ -423,9 +425,9 @@ class Heights(HeightModel):
         for key in set(zip(tx.ravel().tolist(), ty.ravel().tolist())):
             tile = self._tile(*key)[layer]
             m = (tx == key[0]) & (ty == key[1])
-            col = ((xs[m] - key[0] * self.size) / HEIGHT_RES_M).astype(np.int64)
-            row = HEIGHT_TILE_PX - 1 - ((ys[m] - key[1] * self.size) / HEIGHT_RES_M).astype(np.int64)
-            out[m] = tile[np.clip(row, 0, HEIGHT_TILE_PX - 1), np.clip(col, 0, HEIGHT_TILE_PX - 1)]
+            col = ((xs[m] - key[0] * self.size) / self.res).astype(np.int64)
+            row = self.px - 1 - ((ys[m] - key[1] * self.size) / self.res).astype(np.int64)
+            out[m] = tile[np.clip(row, 0, self.px - 1), np.clip(col, 0, self.px - 1)]
         return out
 
 
@@ -689,7 +691,7 @@ class PhotoIndex:
     Copenhagen has about 300 of them; each building takes, per direction, the one that
     shows it nearest the middle of the frame."""
 
-    def __init__(self, collection, bbox, token):
+    def __init__(self, collection, bbox, token, photo_class=None):
         s, w, n, e = bbox
         query = urlencode({'bbox': f'{w},{s},{e},{n}',
                            'bbox-crs': 'http://www.opengis.net/def/crs/OGC/1.3/CRS84',
@@ -701,7 +703,7 @@ class PhotoIndex:
         while url:
             page = get_json(url)
             for item in page.get('features', []):
-                photo = Photo(item)
+                photo = (photo_class or Photo)(item)
                 if photo.direction in self.by_direction and photo.id not in seen:
                     seen.add(photo.id)
                     photo.sun = sun_direction(photo.datetime, lat, lon)
@@ -754,7 +756,7 @@ def visible(heights, px, py, pz, normal, camera, zmax):
     return ~blocked.any(axis=1)
 
 
-def sample_wall(a, b, normal, heights, photos, zmax):
+def sample_wall(a, b, normal, heights, photos, zmax, px_per_m=TEX_PX_PER_M):
     """The wall from `a` to `b` (UTM) as the photos show it, before any colour correction,
     or None when they see too little of it. Every texture pixel keeps which photo it came
     from and whether the sun reached its cell when that photo was taken."""
@@ -834,7 +836,7 @@ def sample_wall(a, b, normal, heights, photos, zmax):
         direct[mine & lit] = on_wall_sun
 
     # The texture, each cell from the photo that owns it.
-    n = TEX_PX_PER_M
+    n = px_per_m
     tc, tr = np.meshgrid((np.arange(cols * n) + 0.5) / n, (np.arange(rows * n) + 0.5) / n)
     tex_s = np.minimum(tc.ravel(), length - 0.01)
     tx = a[0] + t[0] * tex_s + normal[0] * 0.05
@@ -853,7 +855,7 @@ def sample_wall(a, b, normal, heights, photos, zmax):
     if seen_share < TIER_B:
         return None
     return {
-        'length': length, 'cols': cols, 'rows': rows, 'base': base, 'height': wall_h,
+        'length': length, 'cols': cols, 'rows': rows, 'px_per_m': n, 'base': base, 'height': wall_h, 'tops': col_h,
         'normal': (float(normal[0]), float(normal[1])),
         'seen': seen_share, 'tex': tex, 'lit': lit[cell_of], 'direct': direct[cell_of],
         'photos': sorted({photos[k].id for k in set(owner[owner >= 0].tolist())}),
@@ -884,11 +886,12 @@ def even_sun(w, exposure=1.0):
     return tex
 
 
-def light_of(samples):
+def light_of(samples, most=MAX_EXPOSURE):
     """The light of a run, measured over the walls of a spread of its buildings, and how
     many sunlit and shaded pixels it was measured on.
 
-    - exposure: what brings the run's white walls to the top of the range (see WHITE_WALL).
+    - exposure: what brings the run's white walls to the top of the range (see WHITE_WALL), by
+      `most` at most.
     - gain: per channel, in linear light, how much brighter the sunlit facade pixels are
       than the shaded ones (the ratio of their medians). A shaded wall is lit by the blue
       sky alone; in the first trial that turned Charlottenborg's red brick, on the shaded
@@ -901,13 +904,16 @@ def light_of(samples):
         # No wall came out of the spread (a cell of one shed seen in no photo): nothing to lift.
         return Light(ones), 0, 0
 
+    # The pixel counts below are for TEX_PX_PER_M; walls sampled coarser have fewer.
+    share = (samples[0].get('px_per_m', TEX_PX_PER_M) / TEX_PX_PER_M) ** 2
+
     def sunlit_walls(exposure):
         """The middle sunlit colour of each wall with enough of them, in even light."""
         walls = []
         for w in samples:
             tex = even_sun(w, exposure)
             sunlit = tex[~np.isnan(tex).any(axis=1) & w['lit']]
-            if len(sunlit) >= 200:
+            if len(sunlit) >= 200 * share:
                 walls.append(np.median(sunlit, axis=0))
         return np.array(walls, dtype=np.float32).reshape(-1, 3)
 
@@ -915,7 +921,7 @@ def light_of(samples):
     walls = sunlit_walls(1.0)
     if len(walls) >= MIN_WALLS:
         brightest = float(np.percentile(to_linear(walls) @ LUMA, 95))
-        exposure = float(np.clip(WHITE_WALL / max(brightest, 1e-4), 1.0, MAX_EXPOSURE))
+        exposure = float(np.clip(WHITE_WALL / max(brightest, 1e-4), 1.0, most))
         if exposure != 1.0:
             walls = sunlit_walls(exposure)
     chroma = CHROMA_GAIN
@@ -931,7 +937,7 @@ def light_of(samples):
         sun.append(tex[valid & w['lit']][::3])
         shade.append(tex[valid & ~w['lit']][::3])
     sun, shade = np.concatenate(sun), np.concatenate(shade)
-    if len(sun) < 5000 or len(shade) < 5000:
+    if len(sun) < 5000 * share or len(shade) < 5000 * share:
         return Light(ones, None, exposure, chroma), len(sun), len(shade)
     in_sun, in_shade = np.median(to_linear(sun), axis=0), np.median(to_linear(shade), axis=0)
     gain = in_sun / np.maximum(in_shade, 1e-4)
@@ -961,7 +967,7 @@ def finish_wall(w, light):
     brightness: its channels come down together, not each cut off at white."""
     if not isinstance(light, Light):
         light = Light(np.asarray(light, dtype=np.float32))
-    rows, cols, n = w['rows'], w['cols'], TEX_PX_PER_M
+    rows, cols, n = w['rows'], w['cols'], w.get('px_per_m', TEX_PX_PER_M)
     tex = even_sun(w, light.exposure).copy()
     valid = ~np.isnan(tex).any(axis=1)
     shaded = valid & ~w['lit']
@@ -1053,7 +1059,7 @@ def write_png(path, rgba):
                            + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
 
 
-def sample_building(rings, utm, heights, index):
+def sample_building(rings, utm, heights, index, px_per_m=TEX_PX_PER_M):
     """Every wall of one building that the photos see, sampled but not yet coloured, and
     the straight-down view of its roof. Each direction's photo is the one that shows the
     building nearest its middle, read through a window around the building alone."""
@@ -1103,7 +1109,7 @@ def sample_building(rings, utm, heights, index):
             if length < MIN_WALL_M:
                 continue
             normal = np.array([d[1], -d[0]]) / length if ccw else np.array([-d[1], d[0]]) / length
-            sampled = sample_wall(a, b, normal, heights, oblique, zmax)
+            sampled = sample_wall(a, b, normal, heights, oblique, zmax, px_per_m)
             if sampled is not None:
                 walls.append((ring[i], ring[i + 1], sampled))
     nadir = next((v for v in views if v.direction == 'nadir'), None)
@@ -1164,7 +1170,7 @@ class Streets:
 
 def lit_cells(w):
     """Per cell of a sampled wall, whether the sun was on most of it."""
-    rows, cols, n = w['rows'], w['cols'], TEX_PX_PER_M
+    rows, cols, n = w['rows'], w['cols'], w.get('px_per_m', TEX_PX_PER_M)
     return (w['lit'].reshape(rows, n, cols, n).mean(axis=(1, 3)) >= 0.5).reshape(-1)
 
 
