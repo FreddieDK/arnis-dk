@@ -76,7 +76,9 @@ const DANISH_SUPPLEMENT_TAGS: &[&str] = &[
     "arnis:hedge",
     "arnis:high_part",
     "arnis:pylon_shape",
+    "arnis:roof_colour",
     "arnis:tower",
+    "arnis:wall",
     "arnis:whole_roof",
 ];
 

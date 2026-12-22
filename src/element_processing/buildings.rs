@@ -3374,6 +3374,24 @@ impl BuildingStyle {
                 .unwrap_or(style.wall_block);
             return style.with_wall_block(base);
         }
+        // Arnis-DK: the wall the colour model measured, once and for all of Denmark.
+        if let Some((wall, rgb)) = crate::danish_buildings::modelled_wall(&element.tags) {
+            use crate::danish_buildings::FacadeWall;
+            let brick_built = element
+                .tags
+                .get("building:material")
+                .is_some_and(|m| matches!(m.as_str(), "brick" | "bricks" | "redbrick" | "clinker"));
+            let base = match wall {
+                FacadeWall::RedBrick => BRICK,
+                FacadeWall::YellowBrick => END_STONE_BRICKS,
+                FacadeWall::Unreadable => style.wall_block,
+                FacadeWall::Paint => crate::block_palette::wall_block_for_color(
+                    crate::danish_buildings::painted(rgb, brick_built),
+                    rng,
+                ),
+            };
+            return style.with_wall_block(base);
+        }
         style
     }
 
@@ -25315,11 +25333,12 @@ fn generate_roof(
             &element.tags,
             roof_type != RoofType::Flat,
             roof_block_override,
-            // Arnis-DK: and its church's roof colour.
+            // Arnis-DK: and its church's roof colour, or the one the colour model has.
             crate::mapillary::facades::roof_colour(crate::danish_buildings::colour_owner(
                 element.id,
                 &element.tags,
-            )),
+            ))
+            .or_else(|| crate::danish_buildings::modelled_roof(&element.tags)),
             Some((wall_block, materials)),
             &mut roof_rng,
         )

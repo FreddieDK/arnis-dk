@@ -299,13 +299,51 @@ type Lent = (f64, [Option<String>; 4]);
 /// made of, when it was built and how many storeys it has: what the register says of most
 /// of the ground under it. Without the material the generator does not know a brick house
 /// for one, and reads its sunlit wall as paint; without the year it cannot tell which of
-/// its neighbours it was built with (`agree_on_walls`).
-const LENT_MATERIALS: [&str; 4] = [
+/// its neighbours it was built with (`agree_on_walls`). And the colours the aerial photos
+/// showed of it.
+const LENT_MATERIALS: [&str; 6] = [
     "building:material",
     "roof:material",
     "start_date",
     "building:levels",
+    WALL_TAG,
+    ROOF_COLOUR_TAG,
 ];
+
+/// On a building whose wall the colour model knows (`danish_data/colours.py`, measured in the
+/// oblique aerial photos of all of Denmark): "red" or "yellow" for bare brick, or the colour
+/// of its paint or render as #rrggbb.
+pub const WALL_TAG: &str = "arnis:wall";
+/// And the colour of its roof, as #rrggbb.
+pub const ROOF_COLOUR_TAG: &str = "arnis:roof_colour";
+
+/// The wall the colour model gives a building, unless OpenStreetMap or the landmark table
+/// says what it looks like. The model keeps only what the photos showed plainly, so a wall
+/// here is never `Unreadable`.
+pub fn modelled_wall(tags: &HashMap<String, String>) -> Option<(FacadeWall, (u8, u8, u8))> {
+    let mapped = [
+        MAPPED_WALL_TAG,
+        "building:colour",
+        crate::danish_landmarks::LANDMARK_TAG,
+    ];
+    if mapped.iter().any(|key| tags.contains_key(*key)) {
+        return None;
+    }
+    match tags.get(WALL_TAG)?.as_str() {
+        "red" => Some((FacadeWall::RedBrick, (150, 80, 60))),
+        "yellow" => Some((FacadeWall::YellowBrick, (215, 185, 130))),
+        colour => crate::colors::color_text_to_rgb_tuple(colour).map(|c| (FacadeWall::Paint, c)),
+    }
+}
+
+/// The roof colour the colour model gives a building. A mapped `roof:colour` goes before it
+/// wherever a roof is chosen.
+pub fn modelled_roof(tags: &HashMap<String, String>) -> Option<(u8, u8, u8)> {
+    if tags.contains_key(crate::danish_landmarks::LANDMARK_TAG) {
+        return None;
+    }
+    crate::colors::color_text_to_rgb_tuple(tags.get(ROOF_COLOUR_TAG)?)
+}
 
 /// Whether an OSM building takes `key` from the register. Not the wall material where OSM
 /// maps the wall's colour: the register calls a plastered house brick, and the brick then
@@ -573,6 +611,7 @@ pub const PLAIN_TAG: &str = "arnis:plain";
 /// its own (`buildings::modern_brick`).
 fn only_called_brick(tags: &HashMap<String, String>) -> bool {
     tags.get("building:material").is_some_and(|m| m == "brick")
+        && modelled_wall(tags).is_none()
         && !crate::element_processing::buildings::modern_brick_block(tags)
         && ![MAPPED_WALL_TAG, "building:colour", "building:part"]
             .iter()
@@ -744,7 +783,9 @@ const TOWER_SLACK_M: f64 = 1.5;
 const TOWER_PROBE_M: f64 = 4.0;
 const TOWER_JOINED: f64 = 0.5;
 /// What a church hands its tower: what it is, and what its walls are made of.
-const TOWER_INHERITS: [&str; 6] = [
+const TOWER_INHERITS: [&str; 8] = [
+    WALL_TAG,
+    ROOF_COLOUR_TAG,
     "building:material",
     "building:colour",
     "building:facade:material",
@@ -760,7 +801,8 @@ pub const HIGH_PART_TAG: &str = "arnis:high_part";
 /// What a building hands its high part: what its walls are made of, when it was built, and
 /// the block it was cut out of, which keeps its front calm. Not its roof covering, which the
 /// register gives for the whole building, nor its storeys.
-const HIGH_PART_INHERITS: [&str; 6] = [
+const HIGH_PART_INHERITS: [&str; 7] = [
+    WALL_TAG,
     "building:material",
     PLAIN_TAG,
     "building:colour",
@@ -1807,7 +1849,8 @@ fn merge(
     // measured of that one.
     let mut lent: HashMap<usize, Vec<Lent>> = HashMap::new();
     // And what each register building on it is made of, by the same shares.
-    let mut made_of: HashMap<usize, [Vec<(f64, Option<String>)>; 4]> = HashMap::new();
+    let mut made_of: HashMap<usize, [Vec<(f64, Option<String>)>; LENT_MATERIALS.len()]> =
+        HashMap::new();
     let split = if enrich {
         blocks(existing, &incoming, &index, &matches)
     } else {
@@ -2776,6 +2819,50 @@ mod tests {
         assert_eq!(tag(2, PLAIN_TAG), Some("addition"));
         assert_eq!(tag(3, LOOK_TAG), tag(4, LOOK_TAG), "a row is one");
         assert_eq!(tag(10, LOOK_TAG), Some("6"));
+    }
+
+    #[test]
+    fn a_modelled_colour_joins_an_osm_building_and_keeps_its_wall_from_the_palette() {
+        let with = |id, tags: &[(&str, &str)]| {
+            let mut b = building(id, 0, 0, 10);
+            if let ProcessedElement::Way(w) = &mut b {
+                w.tags.extend(tags_of(tags));
+            }
+            b
+        };
+        let joined = |osm: &[(&str, &str)], wall: &str| {
+            let mut elements = vec![with(1, osm)];
+            let register = with(
+                2,
+                &[
+                    ("building:material", "brick"),
+                    ("arnis:address", "Bredgade 1, 7680 Thyborøn"),
+                    (WALL_TAG, wall),
+                    (ROOF_COLOUR_TAG, "#c86e3c"),
+                ],
+            );
+            merge(&mut elements, vec![register], true);
+            let plain = leave_colours_to_arnis(&mut elements);
+            (elements.remove(0).tags().clone(), plain)
+        };
+        let (tags, plain) = joined(&[], "#f5f4f0");
+        assert_eq!(plain, 0, "a known colour is not drawn by lot");
+        assert_eq!(
+            modelled_wall(&tags),
+            Some((FacadeWall::Paint, (245, 244, 240)))
+        );
+        assert_eq!(modelled_roof(&tags), Some((200, 110, 60)));
+        let (tags, _) = joined(&[], "red");
+        assert_eq!(
+            modelled_wall(&tags).map(|w| w.0),
+            Some(FacadeWall::RedBrick)
+        );
+        // What OpenStreetMap says of the wall goes before the photos.
+        let (tags, _) = joined(&[("building:colour", "white")], "red");
+        assert_eq!(modelled_wall(&tags), None);
+        let (tags, _) = joined(&[(MAPPED_WALL_TAG, "yes")], "red");
+        assert_eq!(modelled_wall(&tags), None);
+        assert_eq!(modelled_wall(&tags_of(&[(WALL_TAG, "nonsense")])), None);
     }
 
     #[test]
