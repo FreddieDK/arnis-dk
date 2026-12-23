@@ -1,6 +1,6 @@
 //! Arnis-DK: corrections for buildings that neither OpenStreetMap nor the register describe
 //! well enough to be known again. A landmark folder's `corrections.json` (`--landmarks-dir`;
-//! the Danish one is a private repository of its own, see README) names them: by Wikidata QID,
+//! the Danish one is private) names them: by Wikidata QID,
 //! which gets the tags a mapper could have given it (tags mapped in OpenStreetMap win), or by
 //! way id, whose tags may replace wrong mapped ones; plus bridge pylons OpenStreetMap lacks and
 //! ground the land cover gets wrong. They go on before the register's are lent, so a colour

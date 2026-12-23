@@ -1253,7 +1253,7 @@ const LANDMARKS: &[Landmark] = &[
 
 /// Arnis-DK: landmarks read at start from a folder kept outside this repository
 /// (`--landmarks-dir`, or `ARNIS_DK_LANDMARKS`), after the bundled ones. The Danish landmark
-/// models live in such a folder, a private repository of their own (see README).
+/// models live in such a folder and are private.
 static FOLDER: std::sync::OnceLock<Vec<&'static Landmark>> = std::sync::OnceLock::new();
 
 /// The bundled landmarks, then those read from a folder.

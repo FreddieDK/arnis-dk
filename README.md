@@ -32,16 +32,8 @@ world generation.
 
 **Landmarks**
 
-- Reads landmark models from a folder kept outside this repository, as Arnis builds the
-  Eiffel Tower from its own: `--landmarks-dir <folder>` or `ARNIS_DK_LANDMARKS`. The folder's
-  `landmarks.json` names each model's `.schem` file and where it stands; its
-  `corrections.json` gives the right tags (colours, bridge pylon shapes) to buildings the map
-  describes badly and adds a few things the map lacks.
-- MinecraftDanmark's Danish landmarks, about 200 churches, castles, lighthouses, museums,
-  stadiums, old towns and harbour districts, are such a folder, in the private repository
-  `FreddieDK/arnis-dk-landmarks`. Without it, Denmark is built from the map alone.
-- `ARNIS_DK_LANDMARKS=<folder> cargo test landmark` holds a folder's landmarks to the same
-  rules as the bundled ones.
+- Landmarks made from oblique aerial photos (skråfotos) can be connected with
+  `--landmarks-dir <folder>` or `ARNIS_DK_LANDMARKS`. The models are private and not included.
 
 **Bridges**
 
