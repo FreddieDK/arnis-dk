@@ -12058,6 +12058,15 @@ fn tagged_roof_block(
         });
     }
     if !pitched {
+        // Arnis-DK: the colour model saw the flat roof itself, the register only names its
+        // covering: two dark blocks in Kayerødsgade, Aalborg, drew red tile by lot.
+        if let Some(rgb) = crate::danish_buildings::modelled_roof(tags).filter(|&rgb| {
+            mapped_colour.is_none()
+                && crate::danish_buildings::roof_colour_reads(rgb)
+                && material.is_none_or(|m| !COVERINGS_OF_THEIR_OWN_COLOUR.contains(&m.as_str()))
+        }) {
+            return Some(flat_roof_for_colour(rgb, rng));
+        }
         // Arnis-DK: a flat top under a tile or thatch covering takes the colour measured on
         // it, or the plain flat roof: a block of shops at Nytorv, Slagelse, came out in
         // terracotta over its grey roof.
@@ -12101,6 +12110,23 @@ fn tagged_roof_block(
         tile if TILE_FAMILIES.contains(&tile) => clear_of_wall(tile, &TILE_FAMILIES),
         other => other,
     })
+}
+
+/// Arnis-DK: flat coverings that are more than a colour, and stay what they are.
+const COVERINGS_OF_THEIR_OWN_COLOUR: [&str; 5] =
+    ["glass", "copper", "grass", "green_roof", "gravel"];
+
+/// Arnis-DK: a flat roof of a measured colour: felt and slab from white to black, anything
+/// with a tint as on a pitched roof.
+fn flat_roof_for_colour(rgb: (u8, u8, u8), rng: &mut impl Rng) -> Block {
+    let (l, a, b) = crate::colors::oklab_components(&rgb);
+    if a.hypot(b) < 0.035 && l >= 0.80 {
+        WHITE_CONCRETE
+    } else if a.hypot(b) < 0.035 && l >= 0.66 {
+        SMOOTH_STONE
+    } else {
+        roof_family_for_colour(rgb, rng)
+    }
 }
 
 /// Arnis-DK: how often each clay tile is the one a tiled roof takes when nothing says
@@ -31633,6 +31659,30 @@ mod style_tests {
             shades.contains(&TILE_RED) && shades.contains(&SLATE),
             "{shades:?}"
         );
+    }
+
+    /// Arnis-DK: Kayerødsgade 26 and 32, Aalborg, flat and near black, came out in red.
+    #[test]
+    fn a_flat_roof_takes_the_colour_the_model_has() {
+        for seed in 0..40 {
+            let flat = |material: &str, colour: &str| {
+                let tags: HashMap<String, String> = [
+                    ("roof:material", material),
+                    ("roof:shape", "flat"),
+                    (crate::danish_buildings::ROOF_COLOUR_TAG, colour),
+                ]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+                tagged_roof_block(&tags, false, None, None, None, &mut element_rng(seed)).unwrap()
+            };
+            assert_eq!(flat("concrete_tiles", "#3b3d3f"), SLATE_DARK);
+            assert_eq!(flat("tar_paper", "#848183"), ZINC);
+            assert_eq!(flat("tar_paper", "#e4e4e2"), WHITE_CONCRETE);
+            assert!(TILE_FAMILIES.contains(&flat("concrete_tiles", "#c86e3c")));
+            // What it is made of goes before its colour here.
+            assert_eq!(flat("copper", "#848183"), COPPER_ROOF);
+        }
     }
 
     #[test]
