@@ -132,3 +132,7 @@ These apply to newly generated areas.
 Arnis-DK retains Arnis' [Apache-2.0 license](LICENSE) and [notices](NOTICE).
 Geodata remains subject to its source terms; preserve the source attribution
 included in prepared building supplements.
+
+The [colour model of Denmark's buildings](danish_data/README.md#colour-model-of-all-of-denmark)
+is computed from Skråfoto, Danmarks Højdemodel, GeoDanmark and BBR and is under CC BY 4.0;
+the credit it needs is written there.

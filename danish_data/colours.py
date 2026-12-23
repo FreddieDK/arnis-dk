@@ -25,8 +25,9 @@ would without the file.
 `store.py supplement --colours FILE` looks a map's buildings up and tags them `arnis:wall`
 and `arnis:roof_colour`.
 
-The photos are Klimadatastyrelsen's Skråfoto, the heights Danmarks Højdemodel, the outlines
-GeoDanmark; all free, the first two CC BY 4.0. A Dataforsyningen token and a Datafordeler key
+The photos are Skråfoto and the heights Danmarks Højdemodel, both from DMI, Kort og Grunddata
+(Klimadatastyrelsen until December 2026), the outlines GeoDanmark, use and material BBR; all
+free, and named in the model (ATTRIBUTION). A Dataforsyningen token and a Datafordeler key
 are needed to measure, nothing to look up.
 """
 import argparse
@@ -57,6 +58,11 @@ import skraafoto_facades as facades
 
 MEASURED_SCHEMA = 'arnis-dk.colours-measured/2'
 SCHEMA = 'arnis-dk.colours/1'
+# Goes into the file: its sources ask to be named, with the licence and that the data was changed.
+ATTRIBUTION = ('Farverne er beregnet af Arnis-DK ud fra Skråfoto 2025, Danmarks Højdemodel, GeoDanmark og BBR. '
+               'Data er bearbejdet. Dataejere: DMI, Kort og Grunddata (tidl. Klimadatastyrelsen), '
+               'GeoDanmark (@geodanmark) og BBR. Kilde: Dataforsyningen.dk og Datafordeler.dk. Licens: CC BY 4.0.')
+LICENCE = 'https://creativecommons.org/licenses/by/4.0/'
 COLLECTION = 'skraafotos2025'
 TILE_M = 3000
 # The part of Denmark's projected square that `--all` goes through, in whole tiles.
@@ -1000,8 +1006,7 @@ def pack(work, output, log=print):
             collections[doc['collection']] += 1
         about = {'schema': SCHEMA, 'made': datetime.now(timezone.utc).isoformat(timespec='seconds'),
                  'photos': dict(collections), 'counts': dict(totals),
-                 'attribution': 'Skråfoto og Danmarks Højdemodel: Klimadatastyrelsen (CC BY 4.0). '
-                                'Bygninger: GeoDanmark (Klimadatastyrelsen og kommunerne).'}
+                 'attribution': ATTRIBUTION, 'licence': LICENCE}
         archive.writestr('model.json', json.dumps(about, indent=1, ensure_ascii=False))
     os.replace(temporary, output)
     log(f'{output}: {output.stat().st_size / 1e6:.1f} MB, {dict(totals)}')

@@ -678,9 +678,26 @@ python danish_data/store.py supplement --store DIR --bbox S,W,N,E --output build
   `roof:colour` there, and the landmark table.
 
 The model is a zip with one table per tile, 15 bytes a building: GeoDanmark id, what the wall
-is, its colour and the roof's. Its `model.json` counts what it holds and names the sources,
-which must be credited: Skråfoto and Danmarks Højdemodel from Klimadatastyrelsen (CC BY 4.0),
-and GeoDanmark.
+is, its colour and the roof's. Its `model.json` counts what it holds and names the sources.
+
+**Download:** the model of all of Denmark from the 2025 photos (5.7 million buildings, 42 MB)
+is a release of this repository, not a file in it:
+[danmark-farver.zip](https://github.com/FreddieDK/arnis-dk/releases/download/farvefil-2025/danmark-farver.zip).
+
+**Sources and licence:** the model is under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Whoever passes it on, or something made from it, has to keep this credit:
+
+> Farverne er beregnet af Arnis-DK ud fra Skråfoto 2025, Danmarks Højdemodel, GeoDanmark og
+> BBR. Data er bearbejdet. Dataejere: DMI, Kort og Grunddata (tidl. Klimadatastyrelsen),
+> GeoDanmark (@geodanmark) og BBR. Kilde: Dataforsyningen.dk og Datafordeler.dk.
+> Licens: CC BY 4.0.
+
+| Source | Used for |
+| --- | --- |
+| [Skråfoto](https://dataforsyningen.dk/data/skrfoto) | The colours of walls and roofs |
+| [Danmarks Højdemodel](https://dataforsyningen.dk/data) | Where a wall stands and how high it is |
+| [GeoDanmark](https://www.geodanmark.dk/home/vejledninger/vilkaar-for-data-anvendelse/) | Outlines and ids of the buildings, roads |
+| [BBR](https://datafordeler.dk/vejledning/brugervilkaar/bygnings-og-boligregistret-bbr/) | Use and wall material, as a help in judging; neither is in the model |
 
 ## API and implementation details
 
