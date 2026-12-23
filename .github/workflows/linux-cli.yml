@@ -58,3 +58,31 @@ jobs:
           path: dist/arnis-dk-linux-x86_64.tar.gz*
           if-no-files-found: error
           retention-days: 30
+
+  # The same CLI for trying a change on a Windows PC; the servers run the Linux package.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-cli
+          cache-on-failure: true
+      - name: Build CLI without desktop dependencies
+        run: cargo build --release --locked --no-default-features
+      - name: Check the program
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/release/arnis.exe --version
+          target/release/arnis.exe --help > cli-help.txt
+          grep -q -- '--danish-buildings' cli-help.txt
+          sha256sum target/release/arnis.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arnis-dk-windows-x86_64
+          path: target/release/arnis.exe
+          if-no-files-found: error
+          retention-days: 30
