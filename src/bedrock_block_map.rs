@@ -906,7 +906,10 @@ mod tests {
         let table = (0..crate::block_definitions::FIRST_DRAWN_ID)
             .map(Block::from_raw_id)
             .filter(|b| b.try_name().is_some());
-        let extra = DRAWING_BLOCKS.lines().map(|name| {
+        // Arnis-DK has the acacia of its tiled roofs in the table, so every format takes it.
+        let own = ["acacia_planks", "acacia_stairs", "acacia_slab"];
+        let beyond = DRAWING_BLOCKS.lines().filter(|name| !own.contains(name));
+        let extra = beyond.map(|name| {
             assert_eq!(
                 crate::structures::schematic::drawing_block_listed(name),
                 Ok(crate::structures::schematic::DrawingPalette::Bedrock),

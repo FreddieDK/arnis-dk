@@ -195,6 +195,41 @@ fn side_run(
     None
 }
 
+/// The shorter of the two flights along the wall from before a door down to the walk, and the
+/// way it goes, where one fits.
+fn shorter_run(
+    editor: &WorldEditor,
+    door: Cell,
+    normal: Cell,
+    floor: i32,
+    foreign: &dyn Fn(i32, i32) -> bool,
+) -> Option<(Cell, Vec<Step>)> {
+    let (nx, nz) = normal;
+    let start = (door.0 + nx, door.1 + nz);
+    if nx.abs() + nz.abs() != 1
+        || !(3..=6).contains(&(floor - editor.get_ground_level(start.0, start.1)))
+    {
+        return None;
+    }
+    [(-nz, nx), (nz, -nx)]
+        .into_iter()
+        .filter_map(|along| {
+            side_run(editor, start, normal, along, floor, foreign).map(|run| (along, run))
+        })
+        .min_by_key(|(_, run)| run.len())
+}
+
+/// Arnis-DK: whether `return_stair` finds room for its flight.
+pub(super) fn stair_fits(
+    editor: &WorldEditor,
+    door: Cell,
+    normal: Cell,
+    floor: i32,
+    foreign: &dyn Fn(i32, i32) -> bool,
+) -> bool {
+    shorter_run(editor, door, normal, floor, foreign).is_some()
+}
+
 pub(super) fn return_stair(
     editor: &mut WorldEditor,
     door: Cell,
@@ -203,20 +238,7 @@ pub(super) fn return_stair(
     base: Block,
     foreign: &dyn Fn(i32, i32) -> bool,
 ) {
-    let (nx, nz) = normal;
-    let start = (door.0 + nx, door.1 + nz);
-    if nx.abs() + nz.abs() != 1
-        || !(3..=6).contains(&(floor - editor.get_ground_level(start.0, start.1)))
-    {
-        return;
-    }
-    let Some(((dx, dz), run)) = [(-nz, nx), (nz, -nx)]
-        .into_iter()
-        .filter_map(|along| {
-            side_run(editor, start, normal, along, floor, foreign).map(|run| (along, run))
-        })
-        .min_by_key(|(_, run)| run.len())
-    else {
+    let Some(((dx, dz), run)) = shorter_run(editor, door, normal, floor, foreign) else {
         return;
     };
     let facing = match (dx, dz) {

@@ -22991,11 +22991,23 @@ pub fn generate_buildings(
             && ctx.party_tops.walls_at(plan.x, plan.z, element.id).is_none())
         .then(|| approaches::lower_entry(editor, plan, &config, &own_fill, &element.tags))
         .flatten();
-        // Arnis-DK: a mapped pair of doors gets no stair along the wall and no lower storey,
-        // and hung there where the ground lies far under the floor, as the main entrance of
-        // ZBC in Slagelse did, 160 m long over a fall of 3 m. It opens at the ground.
+        // Arnis-DK: a mapped door with no stair down to the ground and no lower storey hung
+        // there where the ground lies far under the floor, as the main entrance of ZBC in
+        // Slagelse did, 160 m long over a fall of 3 m. It opens at the ground.
         let lower = lower.or_else(|| {
-            (i < mapped_count && plan.double && args.terrain())
+            let stair = || {
+                !plan.double
+                    && approaches::stair_fits(
+                        editor,
+                        (plan.x, plan.z),
+                        plan.normal,
+                        config.start_y_offset,
+                        &|x, z| {
+                            ctx.building_footprints.contains(x, z) && !own_fill.contains(&(x, z))
+                        },
+                    )
+            };
+            (i < mapped_count && args.terrain() && !stair())
                 .then(|| entrance_floor(editor, plan, &config))
                 .filter(|&floor| floor != config.start_y_offset)
         });
@@ -39614,7 +39626,9 @@ mod facade_integration_tests {
             }
         }
         assert!(doors > 0);
-        assert_eq!((trunks, mapped), (0, doors));
+        // Arnis-DK: a mapped tree stands on soil only, not on the walk laid to a door.
+        assert_eq!(trunks, 0);
+        assert!(mapped <= doors);
     }
 
     // A door step's ends and a house hood stay off a neighbour's outline that touches the
@@ -44396,7 +44410,8 @@ mod facade_integration_tests {
             ("building", "apartments"),
             ("building:levels", "3"),
             ("building:material", "brick"),
-            ("start_date", "1995"),
+            // Arnis-DK: from 1990 brick may be pale stone, which reads as a surround.
+            ("start_date", "1985"),
         ];
         let office: &[(&str, &str)] = &[
             ("building", "office"),
@@ -46753,8 +46768,9 @@ mod doorstep_tests {
         let _guard = crate::mapillary::facades::TEST_GLOBALS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // Steps reach down one and two blocks; from three the door is at the ground.
-        for (inside, door_at) in [(0, 1), (1, 2), (2, 3), (3, 1), (5, 1)] {
+        // Steps reach down one and two blocks; from three a stair along the wall does, or the
+        // door is at the ground.
+        for (inside, door_at) in [(0, 1), (1, 2), (2, 3), (3, 4), (5, 6)] {
             let xz = XZBBox::rect_from_min_max(0, 0, MAX_X, MAX_Z).unwrap();
             let road = bitmap_with_rect(&xz, 0, 12, MAX_X, 14);
             let mut way = rect_way(
@@ -46800,10 +46816,20 @@ mod doorstep_tests {
                         .is_some_and(|b| b.name().ends_with("_door"))
                 })
                 .collect();
+            let stair = (22..=52)
+                .filter(|&x| {
+                    (1..=inside).any(|y| {
+                        editor
+                            .get_block_absolute(x, y, WALL_Z - 1)
+                            .is_some_and(|b| b.name().ends_with("_stairs"))
+                    })
+                })
+                .count();
+            let door_at = if inside >= 3 && stair < 2 { 1 } else { door_at };
             assert_eq!(
                 doors,
                 [door_at, door_at + 1],
-                "floor {inside} over the ground"
+                "floor {inside} over the ground, {stair} steps along the wall"
             );
         }
     }
