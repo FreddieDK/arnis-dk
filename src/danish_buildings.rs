@@ -1205,7 +1205,7 @@ fn outline_nodes(
                             .wrapping_add(i as u64)
                             .wrapping_mul(0xBF58_476D_1CE4_E5B9)
                             & ((1 << 59) - 1)),
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                     x,
                     z,
                 })
@@ -2223,7 +2223,7 @@ mod tests {
                     id: 0,
                     x,
                     z,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                 })
                 .collect(),
         })
@@ -2255,7 +2255,7 @@ mod tests {
                     id: 100 + (i as u64 % 8),
                     x,
                     z,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                 })
                 .collect(),
         })
@@ -2671,7 +2671,7 @@ mod tests {
             tags.extend(height.map(|h| ("height".to_string(), h.to_string())));
             ProcessedElement::Node(ProcessedNode {
                 id: 900 + x as u64,
-                tags,
+                tags: tags.into(),
                 x,
                 z,
             })

@@ -14,6 +14,8 @@ pub mod naturalize;
 pub mod osm_land_override;
 pub mod osm_water_override;
 mod shoreline;
+pub mod unmapped_water;
+pub mod walled_basins;
 
 #[cfg(feature = "gui")]
 use crate::telemetry::{send_log, LogLevel};
@@ -176,6 +178,15 @@ impl InlandWater {
         }
         let i = z * self.width + x;
         self.bits[i / 64] |= 1 << (i % 64);
+    }
+
+    #[inline]
+    pub fn clear(&mut self, x: usize, z: usize) {
+        if x >= self.width || z >= self.height || self.bits.is_empty() {
+            return;
+        }
+        let i = z * self.width + x;
+        self.bits[i / 64] &= !(1 << (i % 64));
     }
 
     #[inline]
@@ -500,6 +511,7 @@ pub fn fetch_land_cover_data(
     let mut raster: Option<EsaPixelRaster> = None;
     let cells_per_meter =
         frame_m_per_cell.map_or_else(|| cells_per_meter(bbox, grid_width), |m| 1.0 / m);
+    let mut failures: Vec<String> = Vec::new();
     for (tile_lat, tile_lng, tile_url) in &tile_specs {
         match read_esa_tile_into_raster(
             &client,
@@ -514,6 +526,7 @@ pub fn fetch_land_cover_data(
             Err(e) => {
                 crate::net::note_uncached("land cover (ESA WorldCover)");
                 eprintln!("Warning: Failed to read ESA tile {tile_url}: {e}");
+                failures.push(crate::net::error_kind(&*e));
             }
         }
     }
@@ -522,13 +535,28 @@ pub fn fetch_land_cover_data(
     let has_data = raster
         .as_ref()
         .is_some_and(|r| r.data.iter().any(|&v| v != 0));
-    if !has_data {
-        eprintln!("Warning: No land cover data received for this area");
-        #[cfg(feature = "gui")]
+    // Open ocean has no tiles, so only failed reads are worth a report.
+    #[cfg(feature = "gui")]
+    if !failures.is_empty() {
+        let failed = failures.len();
+        failures.sort();
+        failures.dedup();
         send_log(
             LogLevel::Warning,
-            "ESA WorldCover returned no data for the requested bbox (generation proceeding without land cover).",
+            &format!(
+                "ESA WorldCover failed on {failed} of {} tiles ({}); {}",
+                tile_specs.len(),
+                failures.join(", "),
+                if has_data {
+                    "land cover is incomplete."
+                } else {
+                    "generation proceeding without land cover."
+                }
+            ),
         );
+    }
+    if !has_data {
+        eprintln!("Warning: No land cover data received for this area");
         return None;
     }
     let raster = raster?;
@@ -1490,6 +1518,9 @@ pub(crate) fn nearest_land_class(
 
 // ─── Water distance field ─────────────────────────────────────────────────
 
+/// Deepest distance to the shore the water distance field counts.
+const WATER_DISTANCE_CAP: u8 = 15;
+
 /// Computes a distance-to-shore grid for all water cells via multi-source BFS.
 ///
 /// Returns a grid where:
@@ -1497,7 +1528,7 @@ pub(crate) fn nearest_land_class(
 /// - 1 = water cell on the shore (adjacent to non-water)
 /// - 2+ = water cell N blocks from nearest shore
 ///
-/// Capped at 15 to limit BFS depth for very large oceans.
+/// Capped at `WATER_DISTANCE_CAP` to limit BFS depth for very large oceans.
 pub(crate) fn compute_water_distance(
     grid: &[Vec<u8>],
     width: usize,
@@ -1532,7 +1563,7 @@ pub(crate) fn compute_water_distance(
     // BFS inward from shore cells
     while let Some((x, z)) = queue.pop_front() {
         let d = distance[z][x];
-        if d >= 15 {
+        if d >= WATER_DISTANCE_CAP {
             continue;
         }
         for (dx, dz) in [(0i32, 1i32), (0, -1), (1, 0), (-1, 0)] {
@@ -1550,6 +1581,44 @@ pub(crate) fn compute_water_distance(
     }
 
     distance
+}
+
+/// `compute_water_distance`'s field after the `dropped` cells, row-major indices, stopped being
+/// water. The water beside them is shore now and no distance grows, so the field only drops
+/// toward them; elsewhere it keeps what it held, the edges of a field cropped from a padded
+/// grid included.
+pub(crate) fn water_distance_after_drop(
+    grid: &[Vec<u8>],
+    distance: &mut [Vec<u8>],
+    width: usize,
+    dropped: &[u32],
+) {
+    let height = grid.len();
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    for &i in dropped {
+        let (x, z) = (i as usize % width, i as usize / width);
+        distance[z][x] = 0;
+        queue.push_back((x, z));
+    }
+    while let Some((x, z)) = queue.pop_front() {
+        let d = distance[z][x];
+        if d >= WATER_DISTANCE_CAP {
+            continue;
+        }
+        let next = [
+            (z + 1 < height).then(|| (x, z + 1)),
+            (z > 0).then(|| (x, z.wrapping_sub(1))),
+            (x + 1 < width).then(|| (x + 1, z)),
+            (x > 0).then(|| (x.wrapping_sub(1), z)),
+        ];
+        for (nx, nz) in next.into_iter().flatten() {
+            let here = distance[nz][nx];
+            if grid[nz][nx] == LC_WATER && (here == 0 || here > d + 1) {
+                distance[nz][nx] = d + 1;
+                queue.push_back((nx, nz));
+            }
+        }
+    }
 }
 
 // ─── Boundary smoothing ───────────────────────────────────────────────────
@@ -1937,6 +2006,64 @@ mod smoothing_scale_tests {
         let mut lc = lc_from_rows(&["bbbb", "gggg"], 1.0);
         mark_beaches(&mut lc);
         assert!(lc.grid[0].iter().all(|&c| c == LC_BARE));
+    }
+}
+
+#[cfg(test)]
+mod water_distance_tests {
+    use super::*;
+
+    #[test]
+    fn a_drop_matches_a_full_pass() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as usize
+        };
+        for _ in 0..300 {
+            let (w, h) = (20 + next() % 100, 20 + next() % 100);
+            let mut grid = vec![vec![LC_BUILT_UP; w]; h];
+            for _ in 0..1 + next() % 6 {
+                let (cx, cz, r) = (next() % w, next() % h, 2 + next() % 40);
+                for (z, row) in grid.iter_mut().enumerate() {
+                    for (x, cell) in row.iter_mut().enumerate() {
+                        if x.abs_diff(cx).pow(2) + z.abs_diff(cz).pow(2) <= r * r {
+                            *cell = LC_WATER;
+                        }
+                    }
+                }
+            }
+            let mut distance = compute_water_distance(&grid, w, h);
+            let mut dropped = Vec::new();
+            for _ in 0..1 + next() % 4 {
+                let (x0, z0, dx, dz) = (next() % w, next() % h, next() % 20, next() % 20);
+                for (z, row) in grid.iter_mut().enumerate().skip(z0).take(dz) {
+                    for (x, cell) in row.iter_mut().enumerate().skip(x0).take(dx) {
+                        if *cell == LC_WATER {
+                            *cell = LC_GRASSLAND;
+                            dropped.push((z * w + x) as u32);
+                        }
+                    }
+                }
+            }
+            water_distance_after_drop(&grid, &mut distance, w, &dropped);
+            assert_eq!(distance, compute_water_distance(&grid, w, h));
+        }
+    }
+
+    #[test]
+    fn a_drop_keeps_the_edges_of_a_cropped_field() {
+        // Water past the cap from any shore, as a crop from a padded grid leaves it.
+        let mut grid = vec![vec![LC_WATER; 60]; 60];
+        let mut distance = vec![vec![0u8; 60]; 60];
+        grid[30][30] = LC_GRASSLAND;
+        water_distance_after_drop(&grid, &mut distance, 60, &[30 * 60 + 30]);
+        assert_eq!(distance[30][31], 1);
+        assert_eq!(distance[30][44], 14);
+        assert_eq!(distance[0][0], 0, "the cropped edge is no shore");
+        assert_eq!(distance[30][0], 0);
     }
 }
 

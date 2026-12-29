@@ -14,9 +14,11 @@ use crate::block_definitions::{
 };
 use crate::coordinate_system::cartesian::XZBBox;
 use crate::coordinate_system::geographic::{LLBBox, LLPoint};
+use crate::floodfill_cache::CoordinateBitmap;
 use crate::osm_parser::ProcessedElement;
 use crate::structures::schematic::{
-    load_palettized, load_palettized_in_box, rotate_props, PalettizedSchematic,
+    load_drawing, load_palettized, load_palettized_in_box, rotate_drawing_props, rotate_props,
+    PalettizedSchematic,
 };
 use crate::world_editor::WorldEditor;
 
@@ -34,6 +36,29 @@ enum Source {
     SchemOnTerrain(&'static [u8]),
     /// A `.schem` of terrain itself, placed as `Schem` only where the ground keeps its real height.
     Terrain(&'static [u8]),
+    /// A building's gzipped Sponge `.schem` known only at run time: placed as `Schem` in its own
+    /// box, at any quarter turn from its `turn`, on the ground under its `footing` columns.
+    Drawing {
+        run: &'static RunDrawing,
+        /// Said after the line that places it.
+        credits: &'static str,
+        /// It stands level on a slope, on the ground of its upper side.
+        levelled: bool,
+    },
+}
+
+/// A drawing's file as a run reads it.
+struct RunDrawing {
+    schem: Vec<u8>,
+    size: [i32; 3],
+    /// Columns that stand on the ground, a sample of them: model x and z.
+    footing: Vec<(i16, i16)>,
+    /// One bit per column that holds a block, x fastest.
+    columns: Vec<u64>,
+    /// Whether it holds a block beyond the generator's table.
+    beyond_table: bool,
+    /// Its layer that stands on the ground.
+    ground_y: i32,
 }
 
 /// One bundled landmark model.
@@ -63,6 +88,9 @@ struct Landmark {
     /// Half-extents in metres of the area whose OSM features this replaces.
     suppress_half_x: f64,
     suppress_half_z: f64,
+    /// Width in metres of a ring past the suppress box whose ground sets the base height, for
+    /// a model that is mostly a pit; 0 reads the ground over the box itself.
+    ground_ring_m: f64,
     /// Farthest the model reaches from the anchor, in metres.
     reach_m: i32,
     /// Blocks the model stands above its ground, so the build height can count it without
@@ -138,6 +166,28 @@ const WASHINGTON_SQUARE_NORTH_ROW_IDS: &[(&str, u64)] = &[
     ("way", 248_166_217),
     ("way", 248_166_213),
     ("way", 248_166_273),
+];
+
+// Each pool, its parapet, and the rings mapped inside it: the brink, the pool, the void's lip.
+const MEMORIAL_NORTH_POOL_IDS: &[(&str, u64)] = &[
+    ("way", 697_722_178),
+    ("way", 697_722_177),
+    ("relation", 11_034_000),
+    ("relation", 6_104_490),
+    ("relation", 11_034_002),
+    ("way", 407_696_183),
+    ("way", 697_619_011),
+    ("way", 697_722_176),
+];
+const MEMORIAL_SOUTH_POOL_IDS: &[(&str, u64)] = &[
+    ("way", 697_722_181),
+    ("way", 697_722_180),
+    ("relation", 11_033_999),
+    ("relation", 6_104_489),
+    ("relation", 11_034_001),
+    ("way", 407_696_184),
+    ("way", 697_619_010),
+    ("way", 407_696_181),
 ];
 
 // The town hall's multipolygon and the 41 building parts mapped inside it and on its front line.
@@ -221,6 +271,7 @@ const LANDMARKS: &[Landmark] = &[
         // Stops short of the retail units 155 m east and the roofs 210 m north.
         suppress_half_x: 135.0,
         suppress_half_z: 145.0,
+        ground_ring_m: 0.0,
         reach_m: 217,
         height: 84,
         shared_walls: None,
@@ -293,6 +344,7 @@ const LANDMARKS: &[Landmark] = &[
         // Short of the admin office and the retail unit, which are not modelled.
         suppress_half_x: 60.0,
         suppress_half_z: 50.0,
+        ground_ring_m: 0.0,
         reach_m: 238,
         height: 61,
         shared_walls: None,
@@ -342,6 +394,7 @@ const LANDMARKS: &[Landmark] = &[
         ground_overlap: 0,
         suppress_half_x: 40.0,
         suppress_half_z: 55.0,
+        ground_ring_m: 0.0,
         reach_m: 135,
         height: 69,
         shared_walls: None,
@@ -366,6 +419,7 @@ const LANDMARKS: &[Landmark] = &[
         // Not the visitor entrance building 27 m east.
         suppress_half_x: 22.0,
         suppress_half_z: 22.0,
+        ground_ring_m: 0.0,
         reach_m: 22,
         height: 291,
         shared_walls: None,
@@ -388,6 +442,7 @@ const LANDMARKS: &[Landmark] = &[
         // The tower's own parts, not the Palace wings against it.
         suppress_half_x: 8.0,
         suppress_half_z: 8.0,
+        ground_ring_m: 0.0,
         reach_m: 13,
         height: 96,
         shared_walls: None,
@@ -411,6 +466,7 @@ const LANDMARKS: &[Landmark] = &[
         // The podium and its shells, not the forecourt buildings.
         suppress_half_x: 72.0,
         suppress_half_z: 102.0,
+        ground_ring_m: 0.0,
         reach_m: 155,
         height: 64,
         shared_walls: None,
@@ -433,6 +489,7 @@ const LANDMARKS: &[Landmark] = &[
         // Gate, colonnades and gatehouses, not Haus Sommer or Haus Liebermann beside them.
         suppress_half_x: 30.0,
         suppress_half_z: 38.0,
+        ground_ring_m: 0.0,
         reach_m: 46,
         height: 26,
         shared_walls: None,
@@ -455,6 +512,7 @@ const LANDMARKS: &[Landmark] = &[
         // The building and its steps, not the visitor pavilions on Platz der Republik.
         suppress_half_x: 64.0,
         suppress_half_z: 74.0,
+        ground_ring_m: 0.0,
         reach_m: 92,
         height: 53,
         shared_walls: None,
@@ -477,6 +535,7 @@ const LANDMARKS: &[Landmark] = &[
         // The warehouse and its parts, short of the ticket pavilion east of it.
         suppress_half_x: 57.5,
         suppress_half_z: 41.5,
+        ground_ring_m: 0.0,
         reach_m: 72,
         height: 100,
         shared_walls: None,
@@ -498,6 +557,7 @@ const LANDMARKS: &[Landmark] = &[
         ground_overlap: 0,
         suppress_half_x: 56.0,
         suppress_half_z: 10.0,
+        ground_ring_m: 0.0,
         reach_m: 58,
         height: 14,
         shared_walls: None,
@@ -520,6 +580,7 @@ const LANDMARKS: &[Landmark] = &[
         // The henge; nothing is built inside it.
         suppress_half_x: 62.0,
         suppress_half_z: 62.0,
+        ground_ring_m: 0.0,
         reach_m: 162,
         height: 8,
         shared_walls: None,
@@ -544,6 +605,7 @@ const LANDMARKS: &[Landmark] = &[
         // The ellipse and nothing past it.
         suppress_half_x: 92.0,
         suppress_half_z: 80.0,
+        ground_ring_m: 0.0,
         reach_m: 100,
         height: 49,
         shared_walls: None,
@@ -585,6 +647,7 @@ const LANDMARKS: &[Landmark] = &[
         ground_overlap: 0,
         suppress_half_x: 20.0,
         suppress_half_z: 18.0,
+        ground_ring_m: 0.0,
         reach_m: 32,
         height: 76,
         shared_walls: None,
@@ -611,6 +674,7 @@ const LANDMARKS: &[Landmark] = &[
         // River wall to great gate, wall to wall; not the forecourt south of the gate.
         suppress_half_x: 155.0,
         suppress_half_z: 224.0,
+        ground_ring_m: 0.0,
         reach_m: 275,
         height: 76,
         shared_walls: None,
@@ -682,6 +746,7 @@ const LANDMARKS: &[Landmark] = &[
         ground_overlap: 0,
         suppress_half_x: 37.5,
         suppress_half_z: 20.5,
+        ground_ring_m: 0.0,
         reach_m: 50,
         height: 18,
         shared_walls: None,
@@ -706,6 +771,7 @@ const LANDMARKS: &[Landmark] = &[
         ground_overlap: 0,
         suppress_half_x: 26.0,
         suppress_half_z: 28.0,
+        ground_ring_m: 0.0,
         reach_m: 40,
         height: 50,
         shared_walls: None,
@@ -740,6 +806,7 @@ const LANDMARKS: &[Landmark] = &[
         ground_overlap: 0,
         suppress_half_x: 64.0,
         suppress_half_z: 89.0,
+        ground_ring_m: 0.0,
         reach_m: 116,
         height: 85,
         shared_walls: None,
@@ -791,6 +858,7 @@ const LANDMARKS: &[Landmark] = &[
         // The pillars and the kiosks under them, not the buildings round the esplanade.
         suppress_half_x: 66.0,
         suppress_half_z: 66.0,
+        ground_ring_m: 0.0,
         reach_m: 90,
         height: 330,
         shared_walls: None,
@@ -816,6 +884,7 @@ const LANDMARKS: &[Landmark] = &[
         ground_overlap: 0,
         suppress_half_x: 37.0,
         suppress_half_z: 95.0,
+        ground_ring_m: 0.0,
         reach_m: 98,
         height: 192,
         shared_walls: None,
@@ -840,6 +909,7 @@ const LANDMARKS: &[Landmark] = &[
         // The pavilion and halo, not the entry canopy 30 m south.
         suppress_half_x: 22.0,
         suppress_half_z: 22.0,
+        ground_ring_m: 0.0,
         reach_m: 23,
         height: 186,
         shared_walls: None,
@@ -865,6 +935,7 @@ const LANDMARKS: &[Landmark] = &[
         // The outline, short of the neighbours on either side.
         suppress_half_x: 27.0,
         suppress_half_z: 12.0,
+        ground_ring_m: 0.0,
         reach_m: 34,
         height: 58,
         shared_walls: Some(include_bytes!(
@@ -890,6 +961,7 @@ const LANDMARKS: &[Landmark] = &[
         // The outline, short of the neighbours on either side.
         suppress_half_x: 15.0,
         suppress_half_z: 9.0,
+        ground_ring_m: 0.0,
         reach_m: 49,
         height: 58,
         shared_walls: Some(include_bytes!(
@@ -916,6 +988,7 @@ const LANDMARKS: &[Landmark] = &[
         // The outline, not Bryant Park behind it.
         suppress_half_x: 40.0,
         suppress_half_z: 56.0,
+        ground_ring_m: 0.0,
         reach_m: 92,
         height: 35,
         shared_walls: Some(include_bytes!(
@@ -941,6 +1014,7 @@ const LANDMARKS: &[Landmark] = &[
         // The outline, not Bryant Park behind it.
         suppress_half_x: 29.0,
         suppress_half_z: 38.0,
+        ground_ring_m: 0.0,
         reach_m: 107,
         height: 35,
         shared_walls: Some(include_bytes!(
@@ -989,6 +1063,7 @@ const LANDMARKS: &[Landmark] = &[
         // The outline, not the tower against its east wall.
         suppress_half_x: 14.0,
         suppress_half_z: 28.0,
+        ground_ring_m: 0.0,
         reach_m: 38,
         height: 21,
         shared_walls: Some(include_bytes!(
@@ -1015,6 +1090,7 @@ const LANDMARKS: &[Landmark] = &[
         // The head house; the subway entrance canopy at its south-west corner stays.
         suppress_half_x: 59.0,
         suppress_half_z: 52.0,
+        ground_ring_m: 0.0,
         reach_m: 83,
         height: 57,
         shared_walls: Some(include_bytes!(
@@ -1040,6 +1116,7 @@ const LANDMARKS: &[Landmark] = &[
         // The head house; the subway entrance canopy at its south-west corner stays.
         suppress_half_x: 50.0,
         suppress_half_z: 32.0,
+        ground_ring_m: 0.0,
         reach_m: 111,
         height: 54,
         shared_walls: Some(include_bytes!(
@@ -1067,6 +1144,7 @@ const LANDMARKS: &[Landmark] = &[
         // The block and nothing across its streets.
         suppress_half_x: 21.0,
         suppress_half_z: 27.0,
+        ground_ring_m: 0.0,
         reach_m: 45,
         height: 96,
         shared_walls: Some(include_bytes!(
@@ -1093,6 +1171,7 @@ const LANDMARKS: &[Landmark] = &[
         // The block and nothing across its streets.
         suppress_half_x: 13.0,
         suppress_half_z: 25.0,
+        ground_ring_m: 0.0,
         reach_m: 54,
         height: 96,
         shared_walls: Some(include_bytes!(
@@ -1119,6 +1198,7 @@ const LANDMARKS: &[Landmark] = &[
         // The chapel; the churchyard round it stays.
         suppress_half_x: 19.0,
         suppress_half_z: 11.0,
+        ground_ring_m: 0.0,
         reach_m: 30,
         height: 67,
         shared_walls: None,
@@ -1142,6 +1222,7 @@ const LANDMARKS: &[Landmark] = &[
         // The chapel; the churchyard round it stays.
         suppress_half_x: 13.0,
         suppress_half_z: 7.0,
+        ground_ring_m: 0.0,
         reach_m: 39,
         height: 67,
         shared_walls: None,
@@ -1166,6 +1247,7 @@ const LANDMARKS: &[Landmark] = &[
         // The houses, not the Washington Mews houses behind them.
         suppress_half_x: 59.0,
         suppress_half_z: 4.0,
+        ground_ring_m: 0.0,
         reach_m: 75,
         height: 20,
         shared_walls: Some(include_bytes!(
@@ -1191,11 +1273,104 @@ const LANDMARKS: &[Landmark] = &[
         // The houses, not the Washington Mews houses behind them.
         suppress_half_x: 14.0,
         suppress_half_z: 6.0,
+        ground_ring_m: 0.0,
         reach_m: 91,
         height: 21,
         shared_walls: Some(include_bytes!(
             "../assets/structures/landmarks/washington_square_north_row_unturned_shared.schem"
         )),
+        turn: Some(0.0),
+    },
+    Landmark {
+        name: "9/11 Memorial North Pool",
+        qid: "",
+        osm_ids: MEMORIAL_NORTH_POOL_IDS,
+        model: Source::Built(crate::structures::september_11_memorial::build_square),
+        // Centre of the mapped pool.
+        lat: 40.712_139_2,
+        lon: -74.013_175_6,
+        anchor_x: crate::structures::september_11_memorial::SQUARE_SIDE as f64 / 2.0,
+        anchor_z: crate::structures::september_11_memorial::SQUARE_SIDE as f64 / 2.0,
+        ground_y: crate::structures::september_11_memorial::GROUND,
+        ground_offset: 0,
+        interior_marker: &[],
+        ground_overlap: 0,
+        // The drawing; the plaza in a ring past it sets the level, as the pool is a pit.
+        suppress_half_x: 31.0,
+        suppress_half_z: 31.0,
+        ground_ring_m: 10.0,
+        reach_m: 43,
+        height: 1,
+        shared_walls: None,
+        turn: Some(-29.1),
+    },
+    Landmark {
+        name: "9/11 Memorial North Pool",
+        qid: "",
+        osm_ids: MEMORIAL_NORTH_POOL_IDS,
+        model: Source::Built(crate::structures::september_11_memorial::build),
+        // Centre of the mapped pool.
+        lat: 40.712_139_2,
+        lon: -74.013_175_6,
+        anchor_x: crate::structures::september_11_memorial::NORTH_SIDE as f64 / 2.0,
+        anchor_z: crate::structures::september_11_memorial::NORTH_SIDE as f64 / 2.0,
+        ground_y: crate::structures::september_11_memorial::GROUND,
+        ground_offset: 0,
+        interior_marker: &[],
+        ground_overlap: 0,
+        // The drawing; the plaza in a ring past it sets the level, as the pool is a pit.
+        suppress_half_x: 42.0,
+        suppress_half_z: 42.0,
+        ground_ring_m: 10.0,
+        reach_m: 53,
+        height: 1,
+        shared_walls: None,
+        turn: Some(0.0),
+    },
+    Landmark {
+        name: "9/11 Memorial South Pool",
+        qid: "",
+        osm_ids: MEMORIAL_SOUTH_POOL_IDS,
+        model: Source::Built(crate::structures::september_11_memorial::build_square),
+        // Centre of the mapped pool.
+        lat: 40.711_029_6,
+        lon: -74.013_080_5,
+        anchor_x: crate::structures::september_11_memorial::SQUARE_SIDE as f64 / 2.0,
+        anchor_z: crate::structures::september_11_memorial::SQUARE_SIDE as f64 / 2.0,
+        ground_y: crate::structures::september_11_memorial::GROUND,
+        ground_offset: 0,
+        interior_marker: &[],
+        ground_overlap: 0,
+        // The drawing; the plaza in a ring past it sets the level, as the pool is a pit.
+        suppress_half_x: 31.0,
+        suppress_half_z: 31.0,
+        ground_ring_m: 10.0,
+        reach_m: 43,
+        height: 1,
+        shared_walls: None,
+        turn: Some(-29.1),
+    },
+    Landmark {
+        name: "9/11 Memorial South Pool",
+        qid: "",
+        osm_ids: MEMORIAL_SOUTH_POOL_IDS,
+        model: Source::Built(crate::structures::september_11_memorial::build),
+        // Centre of the mapped pool.
+        lat: 40.711_029_6,
+        lon: -74.013_080_5,
+        anchor_x: crate::structures::september_11_memorial::NORTH_SIDE as f64 / 2.0,
+        anchor_z: crate::structures::september_11_memorial::NORTH_SIDE as f64 / 2.0,
+        ground_y: crate::structures::september_11_memorial::GROUND,
+        ground_offset: 0,
+        interior_marker: &[],
+        ground_overlap: 0,
+        // The drawing; the plaza in a ring past it sets the level, as the pool is a pit.
+        suppress_half_x: 42.0,
+        suppress_half_z: 42.0,
+        ground_ring_m: 10.0,
+        reach_m: 53,
+        height: 1,
+        shared_walls: None,
         turn: Some(0.0),
     },
     // Munich's Neues Rathaus fills its block, so it shares no walls.
@@ -1219,6 +1394,7 @@ const LANDMARKS: &[Landmark] = &[
         // Inside the outline; the parts on the front line are matched by id.
         suppress_half_x: 48.0,
         suppress_half_z: 40.0,
+        ground_ring_m: 0.0,
         reach_m: 76,
         height: 85,
         shared_walls: None,
@@ -1242,6 +1418,7 @@ const LANDMARKS: &[Landmark] = &[
         // Inside the outline; the parts on the front line are matched by id.
         suppress_half_x: 42.0,
         suppress_half_z: 30.0,
+        ground_ring_m: 0.0,
         reach_m: 94,
         height: 85,
         shared_walls: None,
@@ -1418,8 +1595,11 @@ pub struct LandmarkPlacement {
     /// World XZ the model anchor is pinned to.
     world_x: i32,
     world_z: i32,
+    /// The layer it stands on where its job settled one, else read from the ground here.
+    base_y: Option<i32>,
 }
 
+#[derive(Default)]
 pub struct LandmarkPrescan {
     placements: Vec<LandmarkPlacement>,
     suppressed: HashSet<(&'static str, u64)>,
@@ -1485,9 +1665,29 @@ pub fn tall_models_in(
         .collect()
 }
 
+/// Whether this run places a bundled landmark that builds this OSM element itself: landmarks
+/// are placed and one of its drawings suits the world's rotation.
+pub fn builds(args: &Args, kind: &str, id: u64) -> bool {
+    placed(args)
+        && LANDMARKS
+            .iter()
+            .any(|l| l.fits(args.rotation) && l.osm_ids.contains(&(kind, id)))
+}
+
 /// Whether a bundled landmark model stands for this Wikidata QID.
 pub fn has_landmark(qid: &str) -> bool {
     every_landmark().any(|l| l.is_qid(qid))
+}
+
+/// Whether a bundled landmark model lists this element among those it replaces.
+pub(crate) fn lists(kind: &str, id: u64) -> bool {
+    let listed = |l: &Landmark| l.osm_ids.iter().any(|&(k, i)| k == kind && i == id);
+    LANDMARKS.iter().any(listed)
+}
+
+/// Where the bundled landmark models stand: latitude and longitude.
+pub(crate) fn anchors() -> impl Iterator<Item = (f64, f64)> {
+    LANDMARKS.iter().map(|l| (l.lat, l.lon))
 }
 
 impl Landmark {
@@ -1497,18 +1697,39 @@ impl Landmark {
 
     /// Whether a world with this rotation suits the model.
     fn fits(&self, rotation: f64) -> bool {
-        self.turn
-            .is_none_or(|turn| (rotation - turn).abs() <= TURN_TOLERANCE_DEG)
+        match (&self.model, self.turn) {
+            (Source::Drawing { .. }, Some(turn)) => quarter_turns(turn, rotation).is_some(),
+            (_, turn) => turn.is_none_or(|turn| (rotation - turn).abs() <= TURN_TOLERANCE_DEG),
+        }
+    }
+
+    /// Where in its cell the anchor lies. A drawing turns about its origin cell's middle, as
+    /// the map's cells turn about each other, so a quarter turn takes cells to cells.
+    fn anchor_inset(&self) -> f64 {
+        match self.model {
+            Source::Drawing { .. } => 0.5,
+            _ => 0.0,
+        }
     }
 
     /// Degrees the model turns against the world grid; one with a `turn` stays square to it.
     fn spin(&self, args: &Args) -> f64 {
-        if self.turn.is_some() {
-            0.0
-        } else {
-            args.rotation
+        match (&self.model, self.turn) {
+            (Source::Drawing { .. }, Some(turn)) => {
+                90.0 * f64::from(quarter_turns(turn, args.rotation).unwrap_or(0))
+            }
+            (_, Some(_)) => 0.0,
+            (_, None) => args.rotation,
         }
     }
+}
+
+/// Quarter turns that bring a drawing made at `turn` square to a world turned by `rotation`,
+/// if any does within `TURN_TOLERANCE_DEG`.
+pub(crate) fn quarter_turns(turn: f64, rotation: f64) -> Option<u8> {
+    let quarters = ((rotation - turn) / 90.0).round();
+    let off = rotation - turn - quarters * 90.0;
+    (off.abs() <= TURN_TOLERANCE_DEG).then(|| quarters.rem_euclid(4.0) as u8)
 }
 
 /// Whether this run places landmarks: `--props` (else `--no-3d`) allows them, and it builds
@@ -1563,6 +1784,7 @@ pub fn prescan(
             landmark,
             world_x,
             world_z,
+            base_y: None,
         };
         suppressed.extend(suppressed_by(&placement, elements, args));
         placements.push(placement);
@@ -1602,7 +1824,7 @@ fn entrances(element: &ProcessedElement, mut found: impl FnMut(u64)) {
 }
 
 /// Project an anchor into world XZ the way the parser projects node coords.
-fn world_anchor(lat: f64, lon: f64, llbbox: LLBBox, args: &Args) -> Option<(i32, i32)> {
+pub(crate) fn world_anchor(lat: f64, lon: f64, llbbox: LLBBox, args: &Args) -> Option<(i32, i32)> {
     let llpoint = LLPoint::new(lat, lon).ok()?;
     let (transformer, pre_rotation_bbox) = crate::projection::ProjectionSpec::from_args(args)
         .transformer(&llbbox)
@@ -1614,6 +1836,27 @@ fn world_anchor(lat: f64, lon: f64, llbbox: LLBBox, args: &Args) -> Option<(i32,
         xzpoint.z,
         args.rotation,
         &pre_rotation_bbox,
+    ))
+}
+
+/// Where `lat`, `lon` lies in this world before it is rounded to a block, and the block a map
+/// node there is put in.
+pub(crate) fn world_point(
+    lat: f64,
+    lon: f64,
+    llbbox: LLBBox,
+    args: &Args,
+) -> Option<((f64, f64), (i32, i32))> {
+    use crate::map_transformation::rotate::{rotate_xz_f64, rotate_xz_point};
+    let llpoint = LLPoint::new(lat, lon).ok()?;
+    let (transformer, pre_rotation_bbox) = crate::projection::ProjectionSpec::from_args(args)
+        .transformer(&llbbox)
+        .ok()?;
+    let (fx, fz) = transformer.transform_point_f64(llpoint);
+    let xz = transformer.transform_point(llpoint);
+    Some((
+        rotate_xz_f64(fx, fz, args.rotation, &pre_rotation_bbox),
+        rotate_xz_point(xz.x, xz.z, args.rotation, &pre_rotation_bbox),
     ))
 }
 
@@ -1698,18 +1941,25 @@ fn centroid_xz(element: &ProcessedElement) -> Option<(i32, i32)> {
 /// Sine/cosine of the model's turn against the world, matching `map_transformation::rotate`.
 #[inline]
 fn rotation_sin_cos(landmark: &Landmark, args: &Args) -> (f64, f64) {
-    landmark.spin(args).to_radians().sin_cos()
+    let spin = landmark.spin(args);
+    // Exact, so a drawing's cells go one to one at a quarter turn.
+    if matches!(landmark.model, Source::Drawing { .. }) {
+        let quarter = (spin / 90.0).round().rem_euclid(4.0) as usize;
+        return [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][quarter];
+    }
+    spin.to_radians().sin_cos()
 }
 
 /// World XZ to model XZ: undo the rotation and the scale.
 #[inline]
 fn to_model_xz(placement: &LandmarkPlacement, args: &Args, wx: f64, wz: f64) -> (f64, f64) {
     let (sin_t, cos_t) = rotation_sin_cos(placement.landmark, args);
-    let dx = (wx - placement.world_x as f64) / args.scale;
-    let dz = (wz - placement.world_z as f64) / args.scale;
+    let inset = placement.landmark.anchor_inset();
+    let dx = (wx - placement.world_x as f64 - inset) / args.scale;
+    let dz = (wz - placement.world_z as f64 - inset) / args.scale;
     (
-        placement.landmark.anchor_x + dx * cos_t + dz * sin_t,
-        placement.landmark.anchor_z - dx * sin_t + dz * cos_t,
+        placement.landmark.anchor_x + inset + dx * cos_t + dz * sin_t,
+        placement.landmark.anchor_z + inset - dx * sin_t + dz * cos_t,
     )
 }
 
@@ -1717,11 +1967,12 @@ fn to_model_xz(placement: &LandmarkPlacement, args: &Args, wx: f64, wz: f64) -> 
 #[inline]
 fn to_world_xz(placement: &LandmarkPlacement, args: &Args, mx: f64, mz: f64) -> (f64, f64) {
     let (sin_t, cos_t) = rotation_sin_cos(placement.landmark, args);
-    let dx = (mx - placement.landmark.anchor_x) * args.scale;
-    let dz = (mz - placement.landmark.anchor_z) * args.scale;
+    let inset = placement.landmark.anchor_inset();
+    let dx = (mx - placement.landmark.anchor_x - inset) * args.scale;
+    let dz = (mz - placement.landmark.anchor_z - inset) * args.scale;
     (
-        placement.world_x as f64 + dx * cos_t - dz * sin_t,
-        placement.world_z as f64 + dx * sin_t + dz * cos_t,
+        placement.world_x as f64 + inset + dx * cos_t - dz * sin_t,
+        placement.world_z as f64 + inset + dx * sin_t + dz * cos_t,
     )
 }
 
@@ -1760,6 +2011,11 @@ impl Model {
             }
             (Source::Built(build) | Source::OnTerrain(build), _) => {
                 let parsed = build();
+                let own = parsed.voxels.len();
+                (parsed, own)
+            }
+            (Source::Drawing { run, .. }, _) => {
+                let (parsed, _) = run.load(true)?;
                 let own = parsed.voxels.len();
                 (parsed, own)
             }
@@ -2163,6 +2419,32 @@ impl LandmarkPrescan {
         self.placements.len()
     }
 
+    /// The layer each placement stands on where its job settled one.
+    #[cfg(test)]
+    pub(crate) fn bases(&self) -> Vec<Option<i32>> {
+        self.placements.iter().map(|p| p.base_y).collect()
+    }
+
+    /// Per placed drawing, every column holding a block of it and the block round them.
+    pub fn drawn_masks(&self, args: &Args) -> Vec<CoordinateBitmap> {
+        let mut masks = Vec::new();
+        for p in &self.placements {
+            let Source::Drawing { run, .. } = p.landmark.model else {
+                continue;
+            };
+            let cells: Vec<(i32, i32)> = (0..run.size[2])
+                .flat_map(|z| (0..run.size[0]).map(move |x| (x, z)))
+                .filter(|&(x, z)| run.covers(x, z))
+                .map(|(x, z)| {
+                    let (wx, wz) = to_world_xz(p, args, f64::from(x) + 0.5, f64::from(z) + 0.5);
+                    (wx.floor() as i32, wz.floor() as i32)
+                })
+                .collect();
+            masks.extend(held_round(&cells));
+        }
+        masks
+    }
+
     /// Stamp `indices` (ascending), after ground generation so terrain Y is final.
     pub fn place(&self, editor: &mut WorldEditor, args: &Args, indices: &[usize]) {
         if indices.is_empty() || !editor.place_prop(crate::structures::Prop::Landmark) {
@@ -2171,6 +2453,466 @@ impl LandmarkPrescan {
         for &i in indices {
             place_one(editor, args, &self.placements[i]);
         }
+    }
+}
+
+/// `cells` and the block round them, in a bitmap sized to them alone so a large world pays nothing.
+pub(crate) fn held_round(cells: &[(i32, i32)]) -> Option<CoordinateBitmap> {
+    let span = |at: fn(&(i32, i32)) -> i32| {
+        let values = cells.iter().map(at);
+        Some((values.clone().min()?, values.max()?))
+    };
+    let ((x0, x1), (z0, z1)) = (span(|c| c.0)?, span(|c| c.1)?);
+    let bbox = XZBBox::rect_from_min_max(x0 - 1, z0 - 1, x1 + 1, z1 + 1).ok()?;
+    let mut mask = CoordinateBitmap::new(&bbox);
+    for &(x, z) in cells {
+        for (dx, dz) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))) {
+            mask.set(x + dx, z + dz);
+        }
+    }
+    Some(mask)
+}
+
+/// A building's drawing as its entry lists it.
+pub(crate) struct Drawing<'a> {
+    pub name: &'a str,
+    /// Said after the line that places it.
+    pub credits: &'a str,
+    pub replaces: &'a [(&'static str, u64)],
+    /// In a piece of a job, the replaced elements as the job's single run holds them.
+    pub outlines: Option<&'a [&'a ProcessedElement]>,
+    pub lat: f64,
+    pub lon: f64,
+    /// The `--rotation` of the world it was drawn in.
+    pub turn: f64,
+    /// Blocks along x, y and z.
+    pub size: [i32; 3],
+    /// The cell that sits on (`lat`, `lon`), in the layer that stands on the ground.
+    pub origin: [i32; 3],
+    /// A gzipped Sponge `.schem`, and its checksum.
+    pub schem: &'a [u8],
+    pub sha256: &'a str,
+    /// Whether it stands level on a slope, its footing carried down on the lower side.
+    pub levelled: bool,
+}
+
+/// A drawing judged to go into this world: nothing of it is kept until it is added.
+pub(crate) struct ReadyDrawing {
+    run: RunDrawing,
+    sha256: String,
+    name: String,
+    credits: String,
+    replaces: Vec<(&'static str, u64)>,
+    place: (f64, f64),
+    turn: f64,
+    origin: [i32; 3],
+    world: (i32, i32),
+    suppressed: HashSet<(&'static str, u64)>,
+    levelled: bool,
+    /// The layer it stands on, where its job settled one.
+    pub base: Option<i32>,
+}
+
+/// Whether this run's world can hold a block the generator's table lacks: a Java world for
+/// the newest version written, which takes a block by its name. Other outputs go by the table.
+pub(crate) fn takes_blocks_beyond_table(args: &Args) -> bool {
+    args.java() && args.mc_version == crate::java_version::JavaVersion::default()
+}
+
+/// Why a drawing with a block beyond the table is left out of a world that cannot hold it.
+pub(crate) const BEYOND_TABLE: &str =
+    "it holds blocks only a Java world for the newest version can take";
+
+/// Most blocks a drawing spans along x, y and z, and most layers of it under the ground.
+pub(crate) const MAX_DRAWING_SIZE: [i32; 3] = [512, 384, 512];
+pub(crate) const MAX_CELLAR: i32 = 8;
+/// Most a drawing's file unpacks to, whatever its size.
+const MAX_UNPACKED: u64 = 32 * 1024 * 1024;
+/// Most bytes of placed drawings a process keeps; past it no further drawing is placed.
+const MAX_KEPT: usize = 64 * 1024 * 1024;
+/// What a kept landmark costs beside its file and key.
+const KEPT_LANDMARK: usize = 512;
+/// How far apart the ground under a drawing's footing may lie, a tenth of it at either end
+/// left out: more would bury a storey or stand it on stilts.
+const MAX_GROUND_SPREAD: i32 = 2;
+/// Most between the low and the high side under a drawing that stands level.
+pub(crate) const MAX_LEVELLED_SPREAD: i32 = 16;
+/// Most footing columns the ground is read at.
+const FOOTING_SAMPLES: usize = 512;
+/// Percent of drawn columns that may lie past the building's box widened by `NEAR_BUILDING`.
+const MOST_BEYOND_PERCENT: usize = 15;
+const NEAR_BUILDING: i32 = 6;
+/// No drawn column lies farther from the building's box.
+pub(crate) const FAR_FROM_BUILDING: i32 = 24;
+
+impl RunDrawing {
+    /// Reads a drawing's file without naming a block beyond the table; an error refuses it.
+    fn read(schem: &[u8], size: [i32; 3], ground_y: i32) -> Result<RunDrawing, String> {
+        let mut run = RunDrawing {
+            schem: schem.to_vec(),
+            size,
+            footing: Vec::new(),
+            columns: vec![0; (size[0] as usize * size[2] as usize).div_ceil(64)],
+            beyond_table: false,
+            ground_y,
+        };
+        let (parsed, beyond) = run.load(false)?;
+        run.beyond_table = beyond;
+        let mut lowest: HashMap<(i16, i16), i16> = HashMap::new();
+        for &(x, y, z, _) in &parsed.voxels {
+            let low = lowest.entry((x, z)).or_insert(y);
+            *low = (*low).min(y);
+            let column = i32::from(x) + i32::from(z) * size[0];
+            set_bit(&mut run.columns, column as usize);
+        }
+        let mut footing: Vec<(i16, i16)> = lowest
+            .iter()
+            .filter(|(_, &low)| i32::from(low) <= ground_y)
+            .map(|(&column, _)| column)
+            .collect();
+        if footing.is_empty() {
+            return Err("nothing of it stands on its ground layer".to_string());
+        }
+        footing.sort_unstable();
+        if footing.len() > FOOTING_SAMPLES {
+            // Every n-th of the sorted columns can fall in one row, so the sample is drawn scattered.
+            let scattered = |&(x, z): &(i16, i16)| {
+                let mix =
+                    (x as u32).wrapping_mul(0x9E37_79B1) ^ (z as u32).wrapping_mul(0x85EB_CA6B);
+                (mix.wrapping_mul(0xC2B2_AE35), x, z)
+            };
+            footing.sort_unstable_by_key(scattered);
+            footing.truncate(FOOTING_SAMPLES);
+            footing.sort_unstable();
+        }
+        run.footing = footing;
+        Ok(run)
+    }
+
+    /// The file's blocks, and whether any lies beyond the table; `named` gives those their names.
+    fn load(&self, named: bool) -> Result<(PalettizedSchematic, bool), String> {
+        let cells: u64 = self.size.iter().map(|&s| s.max(0) as u64).product();
+        let most = (cells * 3 + (1 << 20)).min(MAX_UNPACKED);
+        let (parsed, height, beyond) = load_drawing(&self.schem, most, named, self.ground_y)?;
+        if [parsed.width, height, parsed.length] != self.size {
+            return Err("it is not of its listed size".to_string());
+        }
+        Ok((parsed, beyond))
+    }
+
+    fn covers(&self, x: i32, z: i32) -> bool {
+        let inside = (0..self.size[0]).contains(&x) && (0..self.size[2]).contains(&z);
+        inside && bit(&self.columns, (x + z * self.size[0]) as usize)
+    }
+
+    fn bytes(&self) -> usize {
+        self.schem.len() + 4 * self.footing.len() + 8 * self.columns.len() + 256
+    }
+}
+
+/// A drawing's cells in a world it fits, turned by quarter turns about the origin on the anchor.
+struct Laid {
+    quarters: u8,
+    origin: [i32; 3],
+    world: (i32, i32),
+}
+
+impl Laid {
+    fn to_world(&self, x: i32, z: i32) -> (i32, i32) {
+        let (dx, dz) = (x - self.origin[0], z - self.origin[2]);
+        let (dx, dz) = [(dx, dz), (-dz, dx), (-dx, -dz), (dz, -dx)][usize::from(self.quarters)];
+        (self.world.0 + dx, self.world.1 + dz)
+    }
+
+    fn to_model(&self, x: i32, z: i32) -> (i32, i32) {
+        let (dx, dz) = (x - self.world.0, z - self.world.1);
+        let (dx, dz) = [(dx, dz), (dz, -dx), (-dx, -dz), (-dz, dx)][usize::from(self.quarters)];
+        (self.origin[0] + dx, self.origin[2] + dz)
+    }
+
+    /// Whether `run` covers the outlines' middle and half their box, and keeps its blocks near it.
+    fn lies_on(&self, run: &RunDrawing, outlines: &[(i32, i32)]) -> bool {
+        let size = run.size;
+        let span = |points: &[(i32, i32)]| {
+            let (xs, zs) = (points.iter().map(|p| p.0), points.iter().map(|p| p.1));
+            Some((xs.clone().min()?, xs.max()?, zs.clone().min()?, zs.max()?))
+        };
+        let corners = [(0, 0), (size[0] - 1, size[2] - 1)].map(|(x, z)| self.to_world(x, z));
+        let (Some(building), Some(drawn)) = (span(outlines), span(&corners)) else {
+            return false;
+        };
+        // A closed way lists its first node again.
+        let mut nodes = outlines.to_vec();
+        nodes.sort_unstable();
+        nodes.dedup();
+        let n = nodes.len() as i64;
+        let sum = |at: fn(&(i32, i32)) -> i32| nodes.iter().map(|p| i64::from(at(p))).sum::<i64>();
+        let (mx, mz) = self.to_model((sum(|p| p.0) / n) as i32, (sum(|p| p.1) / n) as i32);
+        let over =
+            |a: (i32, i32), b: (i32, i32)| i64::from((a.1.min(b.1) - a.0.max(b.0) + 1).max(0));
+        let shared = over((building.0, building.1), (drawn.0, drawn.1))
+            * over((building.2, building.3), (drawn.2, drawn.3));
+        let whole = i64::from(building.1 - building.0 + 1) * i64::from(building.3 - building.2 + 1);
+        let on_it = (0..size[0]).contains(&mx) && (0..size[2]).contains(&mz);
+        if !on_it || 2 * shared < whole {
+            return false;
+        }
+        // From the drawing's side too: a drawing larger than its building would bury the neighbours.
+        let (mut drawn, mut beyond) = (0usize, 0usize);
+        for (x, z) in (0..size[2]).flat_map(|z| (0..size[0]).map(move |x| (x, z))) {
+            if !run.covers(x, z) {
+                continue;
+            }
+            let (wx, wz) = self.to_world(x, z);
+            let off = (building.0 - wx).max(wx - building.1);
+            let off = off.max(building.2 - wz).max(wz - building.3);
+            if off > FAR_FROM_BUILDING {
+                return false;
+            }
+            drawn += 1;
+            beyond += usize::from(off > NEAR_BUILDING);
+        }
+        beyond * 100 <= drawn * MOST_BEYOND_PERCENT
+    }
+}
+
+/// The placed drawings a process keeps, files by their checksum and origin.
+#[derive(Default)]
+struct Kept {
+    files: Vec<(String, &'static RunDrawing)>,
+    landmarks: Vec<(String, &'static Landmark)>,
+    bytes: usize,
+}
+
+static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept {
+    files: Vec::new(),
+    landmarks: Vec::new(),
+    bytes: 0,
+});
+
+impl ReadyDrawing {
+    /// The layer it stands on over `ground`, read as `base_ground_y` reads it on placing.
+    pub(crate) fn base_on(&self, ground: &dyn Fn(i32, i32) -> i32, args: &Args) -> i32 {
+        let laid = Laid {
+            quarters: quarter_turns(self.turn, args.rotation).unwrap_or(0),
+            origin: self.origin,
+            world: self.world,
+        };
+        let cells = self.run.footing.iter();
+        let levels = cells
+            .map(|&(x, z)| laid.to_world(i32::from(x), i32::from(z)))
+            .map(|(x, z)| ground(x, z))
+            .collect();
+        base_of(levels, 0, self.levelled)
+    }
+
+    /// A file as read for its origin: the footing hangs on the layer on the ground.
+    fn file_key(&self) -> String {
+        format!("{} {:?}", self.sha256, self.origin)
+    }
+
+    /// Tells one entry's landmark from another's of the same file.
+    fn key(&self) -> String {
+        format!(
+            "{} {:?} {:?} {} {:?} {:?} {:?} {}",
+            self.sha256,
+            self.replaces,
+            self.place,
+            self.turn,
+            self.origin,
+            self.name,
+            self.credits,
+            self.levelled
+        )
+    }
+}
+
+impl Kept {
+    /// Whether keeping `ready` stays within `most` bytes.
+    fn has_room(&self, ready: &ReadyDrawing, most: usize) -> bool {
+        let key = ready.key();
+        let file = match self.files.iter().any(|(k, _)| *k == ready.file_key()) {
+            true => 0,
+            false => ready.run.bytes(),
+        };
+        let landmark = match self.landmarks.iter().any(|(k, _)| *k == key) {
+            true => 0,
+            false => key.len() + KEPT_LANDMARK,
+        };
+        self.bytes + file + landmark <= most
+    }
+
+    /// The landmark a placed drawing is in this process, kept until it ends.
+    fn keep(&mut self, ready: ReadyDrawing) -> LandmarkPlacement {
+        let (key, file_key) = (ready.key(), ready.file_key());
+        let r = ready;
+        let (world_x, world_z) = r.world;
+        let base_y = r.base;
+        if let Some(&(_, landmark)) = self.landmarks.iter().find(|(k, _)| *k == key) {
+            return LandmarkPlacement {
+                landmark,
+                world_x,
+                world_z,
+                base_y,
+            };
+        }
+        let run = match self.files.iter().find(|(k, _)| *k == file_key) {
+            Some((_, run)) => *run,
+            None => {
+                self.bytes += r.run.bytes();
+                let run: &'static RunDrawing = Box::leak(Box::new(r.run));
+                self.files.push((file_key, run));
+                run
+            }
+        };
+        self.bytes += key.len() + KEPT_LANDMARK;
+        let [ox, oy, oz] = r.origin;
+        let reach = [0, run.size[0]]
+            .iter()
+            .flat_map(|x| [0, run.size[2]].map(|z| f64::from(x - ox).hypot(f64::from(z - oz))))
+            .fold(0.0, f64::max);
+        let landmark: &'static Landmark = Box::leak(Box::new(Landmark {
+            name: Box::leak(r.name.into_boxed_str()),
+            qid: "",
+            osm_ids: Box::leak(r.replaces.into_boxed_slice()),
+            model: Source::Drawing {
+                run,
+                credits: Box::leak(r.credits.into_boxed_str()),
+                levelled: r.levelled,
+            },
+            lat: r.place.0,
+            lon: r.place.1,
+            anchor_x: f64::from(ox),
+            anchor_z: f64::from(oz),
+            ground_y: oy,
+            ground_offset: 0,
+            interior_marker: &[],
+            ground_overlap: 0,
+            suppress_half_x: 0.0,
+            suppress_half_z: 0.0,
+            ground_ring_m: 0.0,
+            reach_m: reach.ceil() as i32,
+            height: run.size[1] - oy,
+            shared_walls: None,
+            turn: Some(r.turn),
+        }));
+        self.landmarks.push((key, landmark));
+        LandmarkPlacement {
+            landmark,
+            world_x,
+            world_z,
+            base_y,
+        }
+    }
+}
+
+impl LandmarkPrescan {
+    /// Judges `drawing` for this world, or says why not; no `ground` where another piece did.
+    pub(crate) fn judge_drawing(
+        &self,
+        drawing: &Drawing,
+        elements: &[ProcessedElement],
+        llbbox: LLBBox,
+        args: &Args,
+        ground: Option<&dyn Fn(i32, i32) -> i32>,
+    ) -> Result<ReadyDrawing, String> {
+        let d = drawing;
+        if args.scale != 1.0 {
+            return Err("the world is not at one block a metre".to_string());
+        }
+        let Some(quarters) = quarter_turns(d.turn, args.rotation) else {
+            return Err("it is drawn for another turn of the world".to_string());
+        };
+        let sized = (d.size.iter().zip(MAX_DRAWING_SIZE)).all(|(s, most)| (1..=most).contains(s));
+        let inside = (d.origin.iter().zip(&d.size)).all(|(o, s)| (0..*s).contains(o));
+        if !sized || !inside || d.origin[1] > MAX_CELLAR {
+            return Err("its size or its origin is not a building's".to_string());
+        }
+        let run = RunDrawing::read(d.schem, d.size, d.origin[1])?;
+        if run.beyond_table && !takes_blocks_beyond_table(args) {
+            return Err(BEYOND_TABLE.to_string());
+        }
+        let world = world_anchor(d.lat, d.lon, llbbox, args)
+            .ok_or("its anchor is no place in this world")?;
+        let laid = Laid {
+            quarters,
+            origin: d.origin,
+            world,
+        };
+        let replaced = |e: &&ProcessedElement| d.replaces.contains(&(e.kind(), e.id()));
+        if let Some(ground) = ground {
+            let points = |e: &ProcessedElement| -> Vec<(i32, i32)> {
+                match e {
+                    ProcessedElement::Node(n) => vec![(n.x, n.z)],
+                    ProcessedElement::Way(w) => w.nodes.iter().map(|n| (n.x, n.z)).collect(),
+                    ProcessedElement::Relation(r) => {
+                        let nodes = r.members.iter().flat_map(|m| m.way.nodes.iter());
+                        nodes.map(|n| (n.x, n.z)).collect()
+                    }
+                }
+            };
+            let outlines: Vec<(i32, i32)> = match d.outlines {
+                Some(on) => on.iter().flat_map(|e| points(e)).collect(),
+                None => elements.iter().filter(replaced).flat_map(points).collect(),
+            };
+            // A wrong anchor would take the building out and stand the drawing elsewhere.
+            if !laid.lies_on(&run, &outlines) {
+                return Err("it does not lie on the building it replaces".to_string());
+            }
+            let cells = run.footing.iter();
+            let mut levels: Vec<i32> = cells
+                .map(|&(x, z)| laid.to_world(i32::from(x), i32::from(z)))
+                .map(|(x, z)| ground(x, z))
+                .collect();
+            levels.sort_unstable();
+            let tenth = levels.len() / 10;
+            let most = match d.levelled {
+                true => MAX_LEVELLED_SPREAD,
+                false => MAX_GROUND_SPREAD,
+            };
+            if levels[levels.len() - 1 - tenth] - levels[tenth] > most {
+                return Err("the ground under it is too uneven".to_string());
+            }
+        }
+        // A drawing is cut to its building: only what it lists goes, and parts drawn over.
+        let covered = |e: &ProcessedElement| {
+            centroid_xz(e).is_some_and(|(x, z)| {
+                let (mx, mz) = laid.to_model(x, z);
+                run.covers(mx, mz)
+            })
+        };
+        let suppressed = elements
+            .iter()
+            .filter(|e| replaced(e) || (e.tags().contains_key("building:part") && covered(e)))
+            .map(|e| (e.kind(), e.id()))
+            .collect();
+        let ready = ReadyDrawing {
+            run,
+            sha256: d.sha256.to_string(),
+            name: d.name.to_string(),
+            credits: d.credits.to_string(),
+            replaces: d.replaces.to_vec(),
+            place: (d.lat, d.lon),
+            turn: d.turn,
+            origin: d.origin,
+            world,
+            suppressed,
+            levelled: d.levelled,
+            base: None,
+        };
+        let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if !kept.has_room(&ready, MAX_KEPT) {
+            return Err("this session has placed as many drawings as it keeps".to_string());
+        }
+        Ok(ready)
+    }
+
+    /// Places a judged drawing after the landmarks already here, and keeps it for the process.
+    pub(crate) fn add_drawing(&mut self, mut ready: ReadyDrawing) {
+        self.suppressed
+            .extend(std::mem::take(&mut ready.suppressed));
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        self.placements.push(kept.keep(ready));
     }
 }
 
@@ -2184,14 +2926,15 @@ fn held_regions(placement: &LandmarkPlacement, args: &Args, model: &Model) -> Ve
         .collect()
 }
 
-/// World AABB of the base-height sample: the suppress box's corners, rounded as the samples are.
+/// World AABB of the base-height sample: the corners of the suppress box and its ring, rounded
+/// as the samples are.
 fn sample_bounds(placement: &LandmarkPlacement, args: &Args) -> (i32, i32, i32, i32) {
     let l = placement.landmark;
     let (mut min_x, mut max_x, mut min_z, mut max_z) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
     for (sx, sz) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
         let (mx, mz) = (
-            l.anchor_x + sx * l.suppress_half_x,
-            l.anchor_z + sz * l.suppress_half_z,
+            l.anchor_x + sx * (l.suppress_half_x + l.ground_ring_m),
+            l.anchor_z + sz * (l.suppress_half_z + l.ground_ring_m),
         );
         let (wx, wz) = to_world_xz(placement, args, mx, mz);
         let (wx, wz) = (wx.round() as i32, wz.round() as i32);
@@ -2239,7 +2982,13 @@ fn place_one(editor: &mut WorldEditor, args: &Args, placement: &LandmarkPlacemen
         }
     };
 
-    let base_y = base_ground_y(editor, args, placement);
+    let base_y = placement
+        .base_y
+        .unwrap_or_else(|| base_ground_y(editor, args, placement));
+    let rotate_props: fn(&Value, u8) -> Value = match landmark.model {
+        Source::Drawing { .. } => rotate_drawing_props,
+        _ => rotate_props,
+    };
     // Block states rotate in quarter turns only. Doing it once per palette
     // entry keeps it off the per-voxel path.
     let quarter = (landmark.spin(args) / 90.0).round().rem_euclid(4.0) as u8;
@@ -2258,10 +3007,24 @@ fn place_one(editor: &mut WorldEditor, args: &Args, placement: &LandmarkPlacemen
             })
             .collect()
     };
+    // Luanti and Hytale turn flowing water into sources, which would flood what it falls into.
+    let sources_only = matches!(
+        editor.format(),
+        crate::world_editor::WorldFormat::LuantiWorld
+            | crate::world_editor::WorldFormat::HytaleWorld
+    );
+    let left_out: Vec<bool> = palette
+        .iter()
+        .map(|b| sources_only && is_flowing_water(b))
+        .collect();
     // A model layer covers `scale` world layers, so nothing gaps at scale > 1.
     let layer = |dy: i32| base_y + (dy as f64 * args.scale).round() as i32;
-    // Columns reaching the ground layer carry load; roof spans do not.
-    let bury_below = landmark.ground_y + 2;
+    // Columns reaching the ground layer carry load; roof spans do not. A drawing is a whole
+    // building, so what starts above its ground layer hangs: an awning gets no stilts.
+    let bury_below = match landmark.model {
+        Source::Drawing { .. } => landmark.ground_y,
+        _ => landmark.ground_y + 2,
+    };
 
     let (mut min_x, mut max_x, mut min_z, mut max_z) = footprint_bounds(placement, args, &model);
     let (world_min_x, world_min_z) = editor.get_min_coords();
@@ -2347,6 +3110,15 @@ fn place_one(editor: &mut WorldEditor, args: &Args, placement: &LandmarkPlacemen
                 } else {
                     column_top.min(clear_top)
                 };
+                // A pit opens to the sky, through any ground standing higher and what grows on it.
+                let pit = own
+                    .iter()
+                    .all(|c| i32::from(c[c.len() - 1].1) < landmark.ground_y - 1);
+                let top = if pit && shared.is_empty() {
+                    top.max(terrain + 3)
+                } else {
+                    top
+                };
                 for y in clear_from.max(world_floor)..top {
                     if editor.get_block_absolute(wx, y, wz).is_some() {
                         editor.set_block_absolute(AIR, wx, y, wz, None, Some(&[]));
@@ -2356,7 +3128,8 @@ fn place_one(editor: &mut WorldEditor, args: &Args, placement: &LandmarkPlacemen
                     bearing = Some(column_bottom);
                 }
                 for (y, slot) in (column_bottom..).zip(layers) {
-                    let Some(slot) = slot.filter(|_| y >= world_floor) else {
+                    let Some(slot) = slot.filter(|&s| y >= world_floor && !left_out[s as usize])
+                    else {
                         continue;
                     };
                     editor.set_block_with_properties_absolute(
@@ -2425,12 +3198,26 @@ fn place_one(editor: &mut WorldEditor, args: &Args, placement: &LandmarkPlacemen
     }
 
     if placed > 0 {
+        let credits = match landmark.model {
+            Source::Drawing { credits, .. } => credits,
+            _ => "",
+        };
         println!(
-            "  Placed {} ({} blocks)",
+            "  Placed {} ({} blocks){credits}",
             landmark.name.bright_white().bold(),
             placed
         );
     }
+}
+
+/// Water with a level other than a source's.
+fn is_flowing_water(block: &BlockWithProperties) -> bool {
+    let level = match block.properties.as_deref() {
+        Some(Value::Compound(map)) => map.get("level"),
+        _ => None,
+    };
+    block.block == crate::block_definitions::WATER
+        && matches!(level, Some(Value::String(l)) if l != "0")
 }
 
 /// The ground offset in blocks, scaled like the model's layers.
@@ -2476,7 +3263,7 @@ fn join_connectables(model: &mut PalettizedSchematic) {
 }
 
 /// Carries over what joining can't tell: tall wall sides, a raised post, water.
-fn keep_authored(fresh: &mut BlockWithProperties, authored: &BlockWithProperties) {
+pub(crate) fn keep_authored(fresh: &mut BlockWithProperties, authored: &BlockWithProperties) {
     let is = |props: &HashMap<String, Value>, key: &str, want: &str| matches!(props.get(key), Some(Value::String(v)) if v == want);
     let (Some(Value::Compound(old)), Some(new)) =
         (authored.properties.as_deref(), fresh.properties.as_mut())
@@ -2499,7 +3286,7 @@ fn keep_authored(fresh: &mut BlockWithProperties, authored: &BlockWithProperties
 }
 
 /// A block with full sides that walls, fences and panes join, read from its name.
-fn sturdy(block: Block) -> bool {
+pub(crate) fn sturdy(block: Block) -> bool {
     const THIN: &[&str] = &[
         "air",
         "light",
@@ -2762,23 +3549,42 @@ fn column_layers(
     (low, layers.collect())
 }
 
-/// The cells the base height is read at: a 17 by 17 grid over the suppress box.
+/// The cells the base height is read at: a 17 by 17 grid over the suppress box, or over the box
+/// and its ring with the box itself left out; for a drawing, its footing.
 fn ground_samples<'a>(
     placement: &'a LandmarkPlacement,
     args: &'a Args,
 ) -> impl Iterator<Item = (i32, i32)> + 'a {
     const SAMPLES: i32 = 16;
     let landmark = placement.landmark;
-    (0..=SAMPLES).flat_map(move |i| {
-        (0..=SAMPLES).map(move |j| {
-            let mx = landmark.anchor_x
-                + landmark.suppress_half_x * (2.0 * i as f64 / SAMPLES as f64 - 1.0);
-            let mz = landmark.anchor_z
-                + landmark.suppress_half_z * (2.0 * j as f64 / SAMPLES as f64 - 1.0);
+    let ring = landmark.ground_ring_m.max(0.0);
+    let (half_x, half_z) = (
+        landmark.suppress_half_x + ring,
+        landmark.suppress_half_z + ring,
+    );
+    // A drawing stands on the ground under its own footing.
+    let (footing, grid) = match landmark.model {
+        Source::Drawing { run, .. } => (run.footing.as_slice(), 0),
+        _ => (&[][..], SAMPLES + 1),
+    };
+    let footing = footing.iter().map(move |&(x, z)| {
+        let (wx, wz) = to_world_xz(placement, args, f64::from(x) + 0.5, f64::from(z) + 0.5);
+        (wx.floor() as i32, wz.floor() as i32)
+    });
+    let grid = (0..grid).flat_map(move |i| {
+        (0..=SAMPLES).filter_map(move |j| {
+            let dx = half_x * (2.0 * i as f64 / SAMPLES as f64 - 1.0);
+            let dz = half_z * (2.0 * j as f64 / SAMPLES as f64 - 1.0);
+            let in_box = dx.abs() < landmark.suppress_half_x && dz.abs() < landmark.suppress_half_z;
+            if ring > 0.0 && in_box {
+                return None;
+            }
+            let (mx, mz) = (landmark.anchor_x + dx, landmark.anchor_z + dz);
             let (wx, wz) = to_world_xz(placement, args, mx, mz);
-            (wx.round() as i32, wz.round() as i32)
+            Some((wx.round() as i32, wz.round() as i32))
         })
-    })
+    });
+    footing.chain(grid)
 }
 
 /// Deepest foundation built when terrain falls away below a landmark.
@@ -2787,12 +3593,24 @@ const MAX_FOUNDATION_DEPTH: i32 = 64;
 /// Median terrain over the replaced area plus the offset, so a slope cannot drag
 /// the build. Only the ground layer is held above bedrock; buried courses drop.
 fn base_ground_y(editor: &WorldEditor, args: &Args, placement: &LandmarkPlacement) -> i32 {
-    let landmark = placement.landmark;
-    let mut levels: Vec<i32> = ground_samples(placement, args)
+    let levels = ground_samples(placement, args)
         .map(|(x, z)| editor.get_ground_level(x, z))
         .collect();
+    let levelled = matches!(
+        placement.landmark.model,
+        Source::Drawing { levelled: true, .. }
+    );
+    base_of(levels, scaled_offset(placement.landmark, args), levelled)
+}
+
+/// The layer over the median of `levels` raised by `offset`, or `levelled` over all but their top tenth.
+fn base_of(mut levels: Vec<i32>, offset: i32, levelled: bool) -> i32 {
     levels.sort_unstable();
-    let base = levels[levels.len() / 2] + 1 + scaled_offset(landmark, args);
+    let at = match levelled {
+        true => levels.len() - 1 - levels.len() / 10,
+        false => levels.len() / 2,
+    };
+    let base = levels[at] + 1 + offset;
     // One course above the lowest writable layer so the ground layer exists.
     base.max(crate::world_editor::min_y() + 2)
 }
@@ -3219,6 +4037,52 @@ mod tests {
         ])
     }
 
+    #[test]
+    fn a_memorial_pool_counts_as_built_only_where_its_model_goes() {
+        use clap::Parser;
+        let pool = ("way", 697_722_178);
+        assert!(builds(&world_turned(MEMORIAL_BBOX, -29.1), pool.0, pool.1));
+        assert!(builds(&world_turned(MEMORIAL_BBOX, 0.0), pool.0, pool.1));
+        assert!(!builds(&world_turned(MEMORIAL_BBOX, 45.0), pool.0, pool.1));
+        let no_models = Args::parse_from(["arnis", &format!("--bbox={MEMORIAL_BBOX}"), "--no-3d"]);
+        assert!(!builds(&no_models, pool.0, pool.1));
+        assert!(!builds(&world_turned(MEMORIAL_BBOX, 0.0), "way", 1));
+    }
+
+    #[test]
+    fn a_pit_reads_its_ground_from_the_ring_past_it() {
+        let args = world_turned(MEMORIAL_BBOX, -29.1);
+        let pool = LANDMARKS
+            .iter()
+            .find(|l| l.name == "9/11 Memorial North Pool" && l.turn == Some(-29.1))
+            .unwrap();
+        let placement = LandmarkPlacement {
+            landmark: pool,
+            world_x: 0,
+            world_z: 0,
+            base_y: None,
+        };
+        let samples: Vec<(i32, i32)> = ground_samples(&placement, &args).collect();
+        assert!(!samples.is_empty());
+        for (x, z) in samples {
+            let (mx, mz) = to_model_xz(&placement, &args, x as f64, z as f64);
+            let out = (mx - pool.anchor_x).abs().max((mz - pool.anchor_z).abs());
+            assert!(
+                out >= pool.suppress_half_x - 1.0,
+                "sample {out} m out reads the pit"
+            );
+        }
+        // Without a ring the box itself is read.
+        let plain = LANDMARKS.iter().find(|l| l.ground_ring_m == 0.0).unwrap();
+        let placement = LandmarkPlacement {
+            landmark: plain,
+            world_x: 0,
+            world_z: 0,
+            base_y: None,
+        };
+        assert_eq!(ground_samples(&placement, &args).count(), 17 * 17);
+    }
+
     fn drawing(qid: &str, turn: f64) -> &'static Landmark {
         LANDMARKS
             .iter()
@@ -3230,6 +4094,7 @@ mod tests {
     const CHELSEA_BBOX: &str = "40.7432,-73.9983,40.7454,-73.9953";
     const RATHAUS: &str = "Q152979";
     const MARIENPLATZ_BBOX: &str = "48.13664,11.57416,48.13894,11.57779";
+    const MEMORIAL_BBOX: &str = "40.7095,-74.0160,40.7135,-74.0110";
 
     // Within the tolerance every block lands on its own cell, as at the drawing's own turn.
     #[test]
@@ -3241,6 +4106,7 @@ mod tests {
                 landmark: l,
                 world_x: 100,
                 world_z: -40,
+                base_y: None,
             };
             let turn = l.turn.unwrap_or_default();
             for rotation in [turn, turn + 2.9, turn - 3.0] {
@@ -3395,6 +4261,42 @@ mod tests {
                 143,
                 49,
             ),
+            (
+                "9/11 Memorial North Pool",
+                -29.1,
+                MEMORIAL_BBOX,
+                40.712_470_8,
+                -74.013_300_3,
+                4,
+                4,
+            ),
+            (
+                "9/11 Memorial North Pool",
+                0.0,
+                MEMORIAL_BBOX,
+                40.712_470_8,
+                -74.013_300_3,
+                32,
+                5,
+            ),
+            (
+                "9/11 Memorial South Pool",
+                -29.1,
+                MEMORIAL_BBOX,
+                40.711_361_2,
+                -74.013_205_2,
+                4,
+                3,
+            ),
+            (
+                "9/11 Memorial South Pool",
+                0.0,
+                MEMORIAL_BBOX,
+                40.711_361_2,
+                -74.013_205_2,
+                32,
+                5,
+            ),
         ];
         let drawn = LANDMARKS.iter().filter(|l| l.turn.is_some()).count();
         assert_eq!(corners.len(), drawn);
@@ -3412,6 +4314,7 @@ mod tests {
                     landmark: l,
                     world_x,
                     world_z,
+                    base_y: None,
                 };
                 let (wx, wz) =
                     to_world_xz(&placement, &args, f64::from(mx) + 0.5, f64::from(mz) + 0.5);
@@ -3444,7 +4347,7 @@ mod tests {
                     id,
                     nodes: vec![crate::osm_parser::ProcessedNode {
                         id: 1,
-                        tags: HashMap::new(),
+                        tags: Default::default(),
                         x,
                         z,
                     }],
@@ -3487,7 +4390,7 @@ mod tests {
                     id,
                     nodes: vec![crate::osm_parser::ProcessedNode {
                         id: 1,
-                        tags: HashMap::new(),
+                        tags: Default::default(),
                         x,
                         z,
                     }],
@@ -3563,7 +4466,7 @@ mod tests {
                 id,
                 nodes: vec![crate::osm_parser::ProcessedNode {
                     id: 1,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                     x,
                     z,
                 }],
@@ -3623,7 +4526,12 @@ mod tests {
                 } else {
                     HashMap::new()
                 };
-                ProcessedNode { id, tags, x, z }
+                ProcessedNode {
+                    id,
+                    tags: tags.into(),
+                    x,
+                    z,
+                }
             };
             let way = |id: u64, nodes: Vec<ProcessedNode>, key: &str| {
                 ProcessedElement::Way(ProcessedWay {
@@ -3748,6 +4656,7 @@ mod tests {
                         landmark: l,
                         world_x: 1030,
                         world_z: 1020,
+                        base_y: None,
                     };
                     let regions = held_regions(&placement, &args, &model);
                     let held = |x: i32, z: i32| regions.contains(&(x >> 9, z >> 9));
@@ -3801,6 +4710,7 @@ mod tests {
                 landmark: l,
                 world_x,
                 world_z,
+                base_y: None,
             };
             let ground: HashSet<(i32, i32)> = model
                 .voxels
@@ -3850,6 +4760,7 @@ mod tests {
             landmark: l,
             world_x: 100,
             world_z: 100,
+            base_y: None,
         };
         let bbox = XZBBox::rect_from_min_max(0, 0, 200, 200).unwrap();
         let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
@@ -3937,6 +4848,7 @@ mod tests {
                 landmark: l,
                 world_x: 0,
                 world_z: 0,
+                base_y: None,
             };
             let mut editor =
                 WorldEditor::new(std::path::PathBuf::from("/dev/null/unused"), &bbox, llbbox);
@@ -3992,6 +4904,7 @@ mod tests {
                 landmark: l,
                 world_x: 0,
                 world_z: 0,
+                base_y: None,
             };
             let mut editor =
                 WorldEditor::new(std::path::PathBuf::from("/dev/null/unused"), &bbox, llbbox);
@@ -4083,6 +4996,7 @@ mod tests {
                 landmark: l,
                 world_x: 0,
                 world_z: 0,
+                base_y: None,
             };
             for scale in [1.0, 2.0] {
                 let args = Args::parse_from([
@@ -4171,7 +5085,7 @@ mod tests {
         let files = all().into_iter().flat_map(|l| {
             let model = match l.model {
                 Source::Schem(b) | Source::SchemOnTerrain(b) | Source::Terrain(b) => Some(b),
-                Source::Built(_) | Source::OnTerrain(_) => None,
+                Source::Built(_) | Source::OnTerrain(_) | Source::Drawing { .. } => None,
             };
             [model, l.shared_walls]
                 .into_iter()
@@ -4183,6 +5097,9 @@ mod tests {
             flate2::read::GzDecoder::new(bytes)
                 .read_to_end(&mut raw)
                 .unwrap();
+            // The bounds a drawing's file is held to suit every bundled model.
+            let bounded = crate::structures::schematic::nbt_within_bounds(&raw);
+            assert!(bounded.is_ok(), "{} is out of a drawing's bounds", l.name);
             let root: Value = fastnbt::from_bytes(&raw).unwrap();
             let child = |v: &Value, key: &str| match v {
                 Value::Compound(c) => c.get(key).cloned(),
@@ -4243,5 +5160,773 @@ mod tests {
         assert_eq!(heights(Some(1.0)), [f64::from(north.height)]);
         assert!(heights(Some(-15.0)).is_empty());
         assert_eq!(heights(None).len(), 2);
+    }
+
+    #[test]
+    fn a_drawing_fits_a_world_turned_like_it_or_by_quarter_turns_from_it() {
+        for (turn, rotation, quarters) in [
+            (-71.83, -71.83, Some(0)),
+            (-71.83, 18.17, Some(1)),
+            (-71.83, 108.17, Some(2)),
+            (-71.83, -161.83, Some(3)),
+            (-71.83, -69.0, Some(0)),
+            (-71.83, -74.83, Some(0)),
+            (-71.83, -68.8, None),
+            (-71.83, 21.0, Some(1)),
+            (0.0, 0.0, Some(0)),
+            (0.0, 30.0, None),
+            (0.0, 45.0, None),
+            (0.0, 87.5, Some(1)),
+            (10.0, -80.0, Some(3)),
+            (0.0, 180.0, Some(2)),
+            (0.0, -180.0, Some(2)),
+        ] {
+            assert_eq!(quarter_turns(turn, rotation), quarters, "{turn} {rotation}");
+        }
+    }
+
+    /// The state of `block[..]` as the tests write it, turned by `quarters`.
+    fn turned(state: &str, quarters: u8) -> String {
+        use crate::structures::schematic::rotate_drawing_props;
+        let props: HashMap<String, Value> = state
+            .split(',')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+            .collect();
+        let Value::Compound(out) = rotate_drawing_props(&Value::Compound(props), quarters) else {
+            unreachable!()
+        };
+        let mut out: Vec<String> = out
+            .iter()
+            .map(|(k, v)| match v {
+                Value::String(v) => format!("{k}={v}"),
+                _ => unreachable!(),
+            })
+            .collect();
+        out.sort();
+        out.join(",")
+    }
+
+    // What a quarter turn clockwise makes of each kind of block state a drawing may hold.
+    #[test]
+    fn every_kind_of_block_state_turns_with_a_drawing() {
+        for (kind, drawn, quarter) in [
+            (
+                "stairs",
+                "facing=east,half=top,shape=inner_left",
+                "facing=south,half=top,shape=inner_left",
+            ),
+            ("slab", "type=top", "type=top"),
+            (
+                "trapdoor",
+                "facing=north,half=top,open=true",
+                "facing=east,half=top,open=true",
+            ),
+            (
+                "door",
+                "facing=west,half=lower,hinge=left",
+                "facing=north,half=lower,hinge=left",
+            ),
+            (
+                "pane",
+                "east=true,north=false,south=false,west=true",
+                "east=false,north=true,south=true,west=false",
+            ),
+            (
+                "wall",
+                "east=low,north=none,south=tall,up=true,west=none",
+                "east=none,north=none,south=low,up=true,west=tall",
+            ),
+            (
+                "fence",
+                "east=false,north=true,south=false,west=false",
+                "east=true,north=false,south=false,west=false",
+            ),
+            (
+                "fence gate",
+                "facing=south,in_wall=true,open=false",
+                "facing=west,in_wall=true,open=false",
+            ),
+            ("log", "axis=x", "axis=z"),
+            ("pillar", "axis=y", "axis=y"),
+            ("chain", "axis=z", "axis=x"),
+            ("rail", "shape=north_south", "shape=east_west"),
+            (
+                "sloped rail",
+                "shape=ascending_east",
+                "shape=ascending_south",
+            ),
+            ("curved rail", "shape=south_east", "shape=south_west"),
+            ("wall sign", "facing=south", "facing=west"),
+            ("standing sign", "rotation=3", "rotation=7"),
+            ("standing banner", "rotation=14", "rotation=2"),
+            ("ladder", "facing=west", "facing=north"),
+            ("lever", "face=wall,facing=east", "face=wall,facing=south"),
+            (
+                "button",
+                "face=floor,facing=north",
+                "face=floor,facing=east",
+            ),
+            ("hopper", "facing=down", "facing=down"),
+            ("end rod", "facing=up", "facing=up"),
+            ("bed", "facing=north,part=head", "facing=east,part=head"),
+            ("chest", "facing=east,type=left", "facing=south,type=left"),
+            (
+                "vine",
+                "east=false,north=true,south=false,up=true,west=false",
+                "east=true,north=false,south=false,up=true,west=false",
+            ),
+            ("wall torch", "facing=north", "facing=east"),
+            ("furnace", "facing=south,lit=false", "facing=west,lit=false"),
+            ("lantern", "hanging=true", "hanging=true"),
+        ] {
+            assert_eq!(turned(drawn, 0), drawn, "{kind} unturned");
+            assert_eq!(turned(drawn, 1), quarter, "{kind}");
+            assert_eq!(turned(&turned(drawn, 1), 1), turned(drawn, 2), "{kind}");
+            assert_eq!(turned(&turned(drawn, 2), 1), turned(drawn, 3), "{kind}");
+            assert_eq!(turned(&turned(drawn, 3), 1), drawn, "{kind} turned round");
+        }
+    }
+
+    const STAIRS: &str = "minecraft:oak_stairs[facing=east,half=bottom,shape=straight]";
+    const TRAPDOOR: &str = "minecraft:birch_trapdoor[facing=north,half=top,open=true]";
+    const DOOR: &str = "minecraft:dark_oak_door[facing=west,half=lower,hinge=left]";
+    const SIGN: &str = "minecraft:oak_sign[rotation=3]";
+
+    type Cells = Vec<([i16; 3], &'static str)>;
+
+    /// A drawing no turn leaves as it is: unlike corners, states that face a way, a pane
+    /// between two blocks and a wall beside one.
+    fn turnable() -> (Vec<u8>, [i32; 3], Cells) {
+        let cells = vec![
+            ([0, 0, 0], "minecraft:stone"),
+            ([4, 0, 0], "minecraft:bricks"),
+            ([0, 0, 2], "minecraft:oak_planks"),
+            ([4, 1, 2], "minecraft:glass"),
+            ([1, 0, 0], STAIRS),
+            ([2, 0, 0], TRAPDOOR),
+            ([3, 0, 0], DOOR),
+            ([1, 1, 0], SIGN),
+            ([1, 0, 1], "minecraft:stone"),
+            ([2, 0, 1], "minecraft:gray_stained_glass_pane"),
+            ([3, 0, 1], "minecraft:stone"),
+            ([4, 1, 1], "minecraft:stone_brick_wall"),
+            ([3, 0, 2], "minecraft:oak_log[axis=x]"),
+        ];
+        let schem = crate::structures::schematic::test_schem([5, 2, 3], &cells);
+        (schem, [5, 2, 3], cells)
+    }
+
+    fn drawing_of<'a>(schem: &'a [u8], size: [i32; 3], turn: f64, name: &'a str) -> Drawing<'a> {
+        Drawing {
+            name,
+            credits: "",
+            replaces: &[("way", 7)],
+            outlines: None,
+            lat: 40.7443,
+            lon: -73.9968,
+            turn,
+            size,
+            origin: [0, 0, 0],
+            schem,
+            sha256: name,
+            levelled: false,
+        }
+    }
+
+    /// The building way 7 under `d`, turned with the world as the map's outline is.
+    fn building_under(d: &Drawing, args: &Args, llbbox: LLBBox) -> ProcessedElement {
+        let laid = Laid {
+            quarters: quarter_turns(d.turn, args.rotation).unwrap_or(0),
+            origin: d.origin,
+            world: world_anchor(d.lat, d.lon, llbbox, args).unwrap(),
+        };
+        let (a, b) = (
+            laid.to_world(0, 0),
+            laid.to_world(d.size[0] - 1, d.size[2] - 1),
+        );
+        let (x0, x1, z0, z1) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
+        let way = crate::element_processing::building_test_support::rect_way;
+        ProcessedElement::Way(way(7, x0, z0, x1, z1, &[("building", "yes")]))
+    }
+
+    /// `d` judged on flat ground in a world holding its building.
+    fn judged(d: &Drawing, args: &Args, llbbox: LLBBox) -> Result<ReadyDrawing, String> {
+        let building = [building_under(d, args, llbbox)];
+        let flat = |_: i32, _: i32| 0;
+        LandmarkPrescan::default().judge_drawing(d, &building, llbbox, args, Some(&flat))
+    }
+
+    // At the drawing's own turn and at each quarter turn from it every block lands on its own
+    // cell, turned about the origin's cell, with its state turned as far.
+    #[test]
+    fn a_drawing_goes_cell_for_cell_at_every_quarter_turn() {
+        let (schem, size, cells) = turnable();
+        let turn = -29.0;
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        for quarters in 0..4u8 {
+            let rotation = turn + 90.0 * f64::from(quarters);
+            let args = world_turned(CHELSEA_BBOX, rotation);
+            let drawing = drawing_of(&schem, size, turn, "turnable");
+            let mut landmarks = LandmarkPrescan::default();
+            landmarks.add_drawing(judged(&drawing, &args, llbbox).unwrap());
+            let (x0, z0) = (
+                landmarks.placements[0].world_x,
+                landmarks.placements[0].world_z,
+            );
+            let bbox = XZBBox::rect_from_min_max(x0 - 20, z0 - 20, x0 + 20, z0 + 20).unwrap();
+            let mut editor =
+                WorldEditor::new(std::path::PathBuf::from("/dev/null/unused"), &bbox, llbbox);
+            let base = editor.get_ground_level(x0, z0) + 1;
+            place_one(&mut editor, &args, &landmarks.placements[0]);
+            let at = |[x, y, z]: [i16; 3]| {
+                let (x, y, z) = (i32::from(x), i32::from(y), i32::from(z));
+                let (dx, dz) = [(x, z), (-z, x), (-x, -z), (z, -x)][usize::from(quarters)];
+                (x0 + dx, base + y, z0 + dz)
+            };
+            let mut placed = 0;
+            for &(cell, state) in &cells {
+                let (x, y, z) = at(cell);
+                let name = state.split('[').next().unwrap();
+                let block = editor.get_block_absolute(x, y, z);
+                assert_eq!(
+                    block.map(|b| format!("minecraft:{}", b.name())).as_deref(),
+                    Some(name),
+                    "{state} at {quarters} quarters"
+                );
+                placed += 1;
+                let Some((_, drawn)) = state.trim_end_matches(']').split_once('[') else {
+                    continue;
+                };
+                let Some(Value::Compound(props)) = editor.block_properties_absolute(x, y, z) else {
+                    panic!("{state} lost its state");
+                };
+                for kv in turned(drawn, quarters).split(',') {
+                    let (k, v) = kv.split_once('=').unwrap();
+                    let got = props.get(k);
+                    assert_eq!(got, Some(&Value::String(v.into())), "{state} {quarters}");
+                }
+            }
+            // The pane joins the blocks beside it, the wall its neighbour, wherever they lie now.
+            let sides = |cell: [i16; 3]| {
+                let (x, y, z) = at(cell);
+                let Some(Value::Compound(props)) = editor.block_properties_absolute(x, y, z) else {
+                    panic!("no state at {cell:?}");
+                };
+                let joined = |side: &&str| matches!(props.get(*side), Some(Value::String(v)) if v != "false" && v != "none");
+                let all = ["north", "east", "south", "west"];
+                all.into_iter().filter(joined).collect::<Vec<&str>>()
+            };
+            let along = [["east", "west"], ["north", "south"]][usize::from(quarters % 2)];
+            assert_eq!(sides([2, 0, 1]), along, "pane at {quarters}");
+            let one = ["south", "west", "north", "east"][usize::from(quarters)];
+            assert_eq!(sides([4, 1, 1]), [one], "wall at {quarters}");
+            // Nothing else stands in the cells around.
+            let mut found = 0;
+            for x in x0 - 8..=x0 + 8 {
+                for z in z0 - 8..=z0 + 8 {
+                    for y in base..base + 3 {
+                        found += usize::from(editor.get_block_absolute(x, y, z).is_some());
+                    }
+                }
+            }
+            assert_eq!(found, placed, "{quarters} quarters");
+        }
+    }
+
+    #[test]
+    fn a_drawing_is_left_out_for_what_it_names_its_size_its_turn_and_its_ground() {
+        let (schem, size, _) = turnable();
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let args = world_turned(CHELSEA_BBOX, -29.0);
+        let landmarks = LandmarkPrescan::default();
+        let judge = |d: &Drawing, args: &Args, ground: &dyn Fn(i32, i32) -> i32| {
+            let building = [building_under(d, args, llbbox)];
+            let ready = landmarks.judge_drawing(d, &building, llbbox, args, Some(ground));
+            ready.map(|_| ()).unwrap_err()
+        };
+        let flat = |_: i32, _: i32| 0;
+        // A block this build does not place: none of the drawing goes in.
+        for (i, (refused, said)) in [
+            (
+                "minecraft:repeating_command_block[facing=up]",
+                "command_block",
+            ),
+            ("minecraft:lava", "lava"),
+            ("minecraft:water[level=3]", "water"),
+            ("minecraft:oak_wall_sign[facing=north]", "oak_wall_sign"),
+            ("minecraft:crafter[orientation=north_up]", "crafter"),
+            ("minecraft:block_of_tomorrow", "block_of_tomorrow"),
+            ("othermod:cogwheel", "no form"),
+            ("minecraft:Stone", "no form"),
+            ("minecraft:stone[facing=north", "no form"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cells = [([0i16, 0, 0], "minecraft:stone"), ([1, 0, 0], refused)];
+            let schem = crate::structures::schematic::test_schem([2, 1, 1], &cells);
+            let name = format!("refused {i}");
+            let why = judge(&drawing_of(&schem, [2, 1, 1], -29.0, &name), &args, &flat);
+            assert!(why.contains(said), "{refused}: {why}");
+        }
+        let why = judge(&drawing_of(&schem, [5, 2, 4], -29.0, "sized"), &args, &flat);
+        assert_eq!(why, "it is not of its listed size");
+        let why = judge(
+            &drawing_of(b"no schem", size, -29.0, "broken"),
+            &args,
+            &flat,
+        );
+        assert!(why.starts_with("schem:"), "{why}");
+        // More than its size lets it unpack to.
+        let bomb = crate::structures::schematic::test_schem([200, 200, 200], &[]);
+        let why = judge(&drawing_of(&bomb, [2, 2, 2], -29.0, "bomb"), &args, &flat);
+        assert!(why.contains("unpacks"), "{why}");
+        let d = drawing_of(&schem, size, -29.0, "turnable");
+        let off = world_turned(CHELSEA_BBOX, 1.0);
+        assert_eq!(
+            judge(&d, &off, &flat),
+            "it is drawn for another turn of the world"
+        );
+        let mut scaled = world_turned(CHELSEA_BBOX, -29.0);
+        scaled.scale = 2.0;
+        assert_eq!(
+            judge(&d, &scaled, &flat),
+            "the world is not at one block a metre"
+        );
+        // A step of two blocks under it is taken, a slope of more is not.
+        let x0 = world_anchor(d.lat, d.lon, llbbox, &args).unwrap().0;
+        let step = move |x: i32, _: i32| if x > x0 + 2 { 2 } else { 0 };
+        let building = [building_under(&d, &args, llbbox)];
+        assert!(landmarks
+            .judge_drawing(&d, &building, llbbox, &args, Some(&step))
+            .is_ok());
+        let slope = move |x: i32, _: i32| 2 * (x - x0);
+        assert_eq!(
+            judge(&d, &args, &slope),
+            "the ground under it is too uneven"
+        );
+        // Where another piece of the job judged the ground, it is not judged again.
+        assert!(landmarks
+            .judge_drawing(&d, &building, llbbox, &args, None)
+            .is_ok());
+        // One that stands level takes a slope and stands on its upper side; a cliff it does not.
+        let level = Drawing {
+            levelled: true,
+            name: "levelled",
+            ..d
+        };
+        let judged = |d: &Drawing, ground: Option<&dyn Fn(i32, i32) -> i32>| {
+            let ready = landmarks.judge_drawing(d, &building, llbbox, &args, ground);
+            ready.map(|r| r.base_on(&slope, &args))
+        };
+        let (stood, plain) = (judged(&level, Some(&slope)), judged(&d, None));
+        assert!(stood.clone().unwrap() > plain.unwrap(), "{stood:?}");
+        assert_eq!(
+            (
+                base_of((0..20).collect(), 0, true),
+                base_of((0..20).collect(), 0, false)
+            ),
+            (18, 11)
+        );
+        let ready = landmarks.judge_drawing(&level, &building, llbbox, &args, Some(&slope));
+        let placed = Kept::default().keep(ready.unwrap());
+        let stands_level = matches!(
+            placed.landmark.model,
+            Source::Drawing { levelled: true, .. }
+        );
+        assert!(stands_level);
+        let cliff = move |x: i32, _: i32| 20 * (x - x0);
+        assert_eq!(
+            judge(&level, &args, &cliff),
+            "the ground under it is too uneven"
+        );
+        // Larger than a building, or more than a cellar's depth under the ground.
+        for (size, origin) in [
+            ([513, 2, 3], [0, 0, 0]),
+            ([5, 385, 3], [0, 0, 0]),
+            ([5, 12, 3], [0, 9, 0]),
+        ] {
+            let big = Drawing { size, origin, ..d };
+            assert!(judge(&big, &args, &flat).contains("not a building's"));
+        }
+    }
+
+    // A file declared small or large unpacks to 32 MiB at most.
+    #[test]
+    fn a_drawings_file_unpacks_to_a_fixed_bound_whatever_its_size() {
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let args = world_turned(CHELSEA_BBOX, -29.0);
+        use std::io::Write;
+        let size = [256, 384, 256];
+        let schematic = HashMap::from([
+            ("Width".to_string(), Value::Short(256)),
+            ("Height".to_string(), Value::Short(384)),
+            ("Length".to_string(), Value::Short(256)),
+            ("Palette".to_string(), Value::Compound(HashMap::new())),
+            (
+                "BlockData".to_string(),
+                Value::ByteArray(fastnbt::ByteArray::new(vec![0; 34_000_000])),
+            ),
+        ]);
+        let nbt = fastnbt::to_bytes(&Value::Compound(schematic)).unwrap();
+        let mut full = Vec::new();
+        let mut gz = flate2::write::GzEncoder::new(&mut full, flate2::Compression::fast());
+        gz.write_all(&nbt).unwrap();
+        gz.finish().unwrap();
+        let d = drawing_of(&full, size, -29.0, "full");
+        assert!(judged(&d, &args, llbbox).err().unwrap().contains("unpacks"));
+    }
+
+    // A drawing must cover its building's middle and half the building's box.
+    #[test]
+    fn a_drawing_off_its_building_is_left_and_the_building_stands() {
+        use crate::element_processing::building_test_support::rect_way;
+        let (schem, size, _) = turnable();
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let args = world_turned(CHELSEA_BBOX, -29.0);
+        let d = drawing_of(&schem, size, -29.0, "anchored");
+        let (x, z) = world_anchor(d.lat, d.lon, llbbox, &args).unwrap();
+        let flat = |_: i32, _: i32| 0;
+        let landmarks = LandmarkPrescan::default();
+        let judge = |x0, z0, x1, z1| {
+            let building = [ProcessedElement::Way(rect_way(7, x0, z0, x1, z1, &[]))];
+            landmarks.judge_drawing(&d, &building, llbbox, &args, Some(&flat))
+        };
+        // The drawing spans x..x+4 and z..z+2.
+        assert!(judge(x, z, x + 4, z + 2).is_ok());
+        assert!(
+            judge(x, z, x + 5, z + 2).is_ok(),
+            "the building a little larger"
+        );
+        for (x0, z0, x1, z1) in [
+            (x + 40, z, x + 44, z + 2),
+            (x + 3, z, x + 9, z + 2),
+            (x - 6, z - 6, x + 10, z + 8),
+        ] {
+            let why = judge(x0, z0, x1, z1).err().unwrap();
+            assert_eq!(
+                why, "it does not lie on the building it replaces",
+                "{x0} {z0}"
+            );
+        }
+        let elsewhere = [ProcessedElement::Way(rect_way(8, x, z, x + 4, z + 2, &[]))];
+        let why = landmarks.judge_drawing(&d, &elsewhere, llbbox, &args, Some(&flat));
+        assert!(why.is_err(), "its own building is not in the world");
+    }
+
+    /// A drawing of `size` with a floor under `floor` cells (x, z) and one block at each of `posts`.
+    fn floor_and_posts(size: [i16; 3], floor: (i16, i16), posts: &[(i16, i16)]) -> Vec<u8> {
+        let mut cells: Vec<([i16; 3], &str)> = Vec::new();
+        for x in 0..floor.0 {
+            for z in 0..floor.1 {
+                cells.push(([x, 0, z], "minecraft:stone"));
+            }
+        }
+        cells.extend(posts.iter().map(|&(x, z)| ([x, 0, z], "minecraft:stone")));
+        crate::structures::schematic::test_schem(size, &cells)
+    }
+
+    // A drawing far larger than its building, or with blocks far from it, would bury the neighbours.
+    #[test]
+    fn a_drawing_keeps_its_blocks_near_its_building() {
+        use crate::element_processing::building_test_support::rect_way;
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let args = world_turned(CHELSEA_BBOX, -29.0);
+        let flat = |_: i32, _: i32| 0;
+        let (x, z) = world_anchor(40.7443, -73.9968, llbbox, &args).unwrap();
+        // A kiosk of 10 by 10 blocks at the anchor.
+        let kiosk = [ProcessedElement::Way(rect_way(7, x, z, x + 9, z + 9, &[]))];
+        let judge = |schem: &[u8], size: [i16; 3]| {
+            let d = drawing_of(schem, size.map(i32::from), -29.0, "kiosk");
+            let landmarks = LandmarkPrescan::default();
+            landmarks.judge_drawing(&d, &kiosk, llbbox, &args, Some(&flat))
+        };
+        let solid = floor_and_posts([60, 1, 60], (60, 60), &[]);
+        assert!(
+            judge(&solid, [60, 1, 60]).is_err(),
+            "solid, six times as wide"
+        );
+        let eaves = floor_and_posts([14, 1, 14], (14, 14), &[]);
+        assert!(
+            judge(&eaves, [14, 1, 14]).is_ok(),
+            "four blocks of eaves on two sides"
+        );
+        let far = floor_and_posts([10, 1, 40], (10, 10), &[(5, 33)]);
+        assert!(judge(&far, [10, 1, 40]).is_ok(), "one block 24 out");
+        let farther = floor_and_posts([10, 1, 40], (10, 10), &[(5, 34)]);
+        assert!(judge(&farther, [10, 1, 40]).is_err(), "one block 25 out");
+        let posts: Vec<(i16, i16)> = (0..10).flat_map(|x| [(x, 16), (x, 17)]).collect();
+        let near = floor_and_posts([10, 1, 18], (10, 10), &posts[..11]);
+        assert!(
+            judge(&near, [10, 1, 18]).is_ok(),
+            "a tenth of its columns 7 out"
+        );
+        let many = floor_and_posts([10, 1, 18], (10, 10), &posts);
+        assert!(
+            judge(&many, [10, 1, 18]).is_err(),
+            "a sixth of its columns 7 out"
+        );
+    }
+
+    // The expectation turns each cell by its own sine and cosine, apart from `Laid`.
+    #[test]
+    fn a_drawing_lies_on_its_building_at_every_quarter_turn() {
+        use crate::element_processing::building_test_support::rect_way;
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let schem = floor_and_posts([12, 1, 5], (12, 5), &[]);
+        let flat = |_: i32, _: i32| 0;
+        for quarters in 0..4 {
+            let args = world_turned(CHELSEA_BBOX, -29.0 + 90.0 * f64::from(quarters));
+            let d = Drawing {
+                origin: [3, 0, 1],
+                ..drawing_of(&schem, [12, 1, 5], -29.0, "quartered")
+            };
+            let (ax, az) = world_anchor(d.lat, d.lon, llbbox, &args).unwrap();
+            let (sin, cos) = f64::from(90 * quarters).to_radians().sin_cos();
+            let turned = |x: i32, z: i32| {
+                let (dx, dz) = (f64::from(x - 3), f64::from(z - 1));
+                let wx = ax + (dx * cos - dz * sin).round() as i32;
+                (wx, az + (dx * sin + dz * cos).round() as i32)
+            };
+            let (a, b) = (turned(0, 0), turned(11, 4));
+            let (x0, x1, z0, z1) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
+            let landmarks = LandmarkPrescan::default();
+            let judge = |dx: i32, dz: i32| {
+                let way = rect_way(7, x0 + dx, z0 + dz, x1 + dx, z1 + dz, &[]);
+                let building = [ProcessedElement::Way(way)];
+                landmarks.judge_drawing(&d, &building, llbbox, &args, Some(&flat))
+            };
+            assert!(judge(0, 0).is_ok(), "{quarters} quarters");
+            let (w, l) = (x1 - x0 + 1, z1 - z0 + 1);
+            assert!(
+                judge(w, 0).is_err() && judge(0, l).is_err(),
+                "{quarters} quarters"
+            );
+            assert!(
+                judge(-w, 0).is_err() && judge(0, -l).is_err(),
+                "{quarters} quarters"
+            );
+        }
+    }
+
+    // What a drawing clears is its own drawn columns: a hole in it keeps what stands there.
+    #[test]
+    fn a_drawing_clears_only_the_columns_it_draws() {
+        use crate::block_definitions::BRICK;
+        let (schem, size, _) = turnable();
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let args = world_turned(CHELSEA_BBOX, -29.0);
+        let d = drawing_of(&schem, size, -29.0, "holed");
+        let mut landmarks = LandmarkPrescan::default();
+        landmarks.add_drawing(judged(&d, &args, llbbox).unwrap());
+        let placement = &landmarks.placements[0];
+        let (x0, z0) = (placement.world_x, placement.world_z);
+        let bbox = XZBBox::rect_from_min_max(x0 - 9, z0 - 9, x0 + 9, z0 + 9).unwrap();
+        let mut editor =
+            WorldEditor::new(std::path::PathBuf::from("/dev/null/unused"), &bbox, llbbox);
+        let base = editor.get_ground_level(x0, z0) + 1;
+        // (2, 2) is empty in the drawing, (2, 1) holds a pane on the ground layer only.
+        for (x, z) in [(2, 2), (2, 1)] {
+            editor.set_block_absolute(BRICK, x0 + x, base + 1, z0 + z, None, None);
+        }
+        place_one(&mut editor, &args, placement);
+        let at = |x: i32, z: i32| editor.get_block_absolute(x0 + x, base + 1, z0 + z);
+        assert_eq!((at(2, 2), at(2, 1)), (Some(BRICK), None));
+    }
+
+    // Only placed drawings are kept, each file once, within a bound.
+    #[test]
+    fn placed_drawings_are_kept_by_their_checksum_and_within_a_bound() {
+        let (schem, size, _) = turnable();
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let args = world_turned(CHELSEA_BBOX, -29.0);
+        let kept_file = |sum: &str| {
+            let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            kept.files
+                .iter()
+                .any(|(k, _)| k.starts_with(&format!("{sum} ")))
+        };
+        let judged_only = drawing_of(&schem, size, -29.0, "judged only");
+        assert!(judged(&judged_only, &args, llbbox).is_ok());
+        assert!(!kept_file("judged only"));
+        let mut kept = Kept::default();
+        let one = drawing_of(&schem, size, -29.0, "one file");
+        let other_entry = Drawing {
+            name: "another entry",
+            ..drawing_of(&schem, size, -29.0, "one file")
+        };
+        for d in [&one, &other_entry, &one] {
+            let ready = judged(d, &args, llbbox).unwrap();
+            assert!(kept.has_room(&ready, MAX_KEPT));
+            kept.keep(ready);
+        }
+        assert_eq!((kept.files.len(), kept.landmarks.len()), (1, 2));
+        let third = drawing_of(&schem, size, -29.0, "third file");
+        let ready = judged(&third, &args, llbbox).unwrap();
+        assert!(!kept.has_room(&ready, kept.bytes + 100));
+        assert!(kept.has_room(&ready, kept.bytes + ready.run.bytes() + 4096));
+        let mut landmarks = LandmarkPrescan::default();
+        landmarks.add_drawing(ready);
+        assert!(kept_file("third file"));
+    }
+
+    // One file listed at two origins stands on two footings: what hangs on the origin is kept by it.
+    #[test]
+    fn a_file_kept_for_one_origin_is_not_reused_for_another() {
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let args = world_turned(CHELSEA_BBOX, -29.0);
+        let cells = [
+            ([0i16, 0, 0], "minecraft:stone"),
+            ([1, 1, 0], "minecraft:stone"),
+        ];
+        let schem = crate::structures::schematic::test_schem([2, 2, 1], &cells);
+        let low = drawing_of(&schem, [2, 2, 1], -29.0, "two origins");
+        let high = Drawing {
+            origin: [0, 1, 0],
+            name: "the other entry",
+            ..low
+        };
+        let mut kept = Kept::default();
+        for d in [&low, &high] {
+            kept.keep(judged(d, &args, llbbox).unwrap());
+        }
+        let footing = |i: usize| match kept.landmarks[i].1.model {
+            Source::Drawing { run, .. } => run.footing.len(),
+            _ => 0,
+        };
+        assert_eq!((kept.files.len(), footing(0), footing(1)), (2, 1, 2));
+    }
+
+    // A wide floor is sampled across its depth, not along one edge.
+    #[test]
+    fn a_wide_footing_is_sampled_all_over() {
+        let cells: Vec<([i16; 3], &str)> = (0..500)
+            .flat_map(|x| (0..100).map(move |z| ([x, 0, z], "minecraft:stone")))
+            .collect();
+        let schem = crate::structures::schematic::test_schem([500, 1, 100], &cells);
+        let run = RunDrawing::read(&schem, [500, 1, 100], 0).unwrap();
+        let rows: HashSet<i16> = run.footing.iter().map(|&(_, z)| z).collect();
+        let lines: HashSet<i16> = run.footing.iter().map(|&(x, _)| x).collect();
+        assert_eq!(run.footing.len(), FOOTING_SAMPLES);
+        assert!(
+            rows.len() > 80 && lines.len() > 250,
+            "{} {}",
+            rows.len(),
+            lines.len()
+        );
+    }
+
+    // A refused drawing leaves no block name behind: names are taken only for one placed.
+    #[test]
+    fn a_refused_drawing_names_no_block() {
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let args = world_turned(CHELSEA_BBOX, -29.0);
+        let mut bedrock = world_turned(CHELSEA_BBOX, -29.0);
+        bedrock.bedrock = true;
+        let cells = [
+            ([0i16, 0, 0], "minecraft:stone"),
+            ([1, 0, 0], "minecraft:target"),
+        ];
+        let schem = crate::structures::schematic::test_schem([2, 1, 1], &cells);
+        let d = drawing_of(&schem, [2, 1, 1], -29.0, "target");
+        assert_eq!(
+            judged(&d, &bedrock, llbbox).err().as_deref(),
+            Some(BEYOND_TABLE)
+        );
+        let states: Vec<String> = (0..300)
+            .map(|i| format!("minecraft:oak_sign[rotation={}]", i % 16))
+            .chain((0..300).map(|i| format!("minecraft:stone_brick_wall[east=low,up={i}]")))
+            .collect();
+        let mut cells: Vec<([i16; 3], &str)> = vec![([0, 0, 0], "minecraft:target")];
+        let at = |i: usize| [(i % 200) as i16, 0, (i / 200) as i16];
+        cells.extend(
+            states
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (at(i + 1), s.as_str())),
+        );
+        let wide = crate::structures::schematic::test_schem([200, 1, 4], &cells);
+        let d = drawing_of(&wide, [200, 1, 4], -29.0, "too many states");
+        assert!(judged(&d, &args, llbbox).is_err());
+        assert!(!crate::block_definitions::Block::is_drawn("target"));
+    }
+
+    // A block of the game the table lacks goes into a Java world for the newest version under
+    // its own name and state; no other world takes the drawing.
+    #[test]
+    fn a_block_beyond_the_table_goes_into_a_java_world_by_its_name() {
+        let cells = [
+            ([0i16, 0, 0], "minecraft:stone"),
+            ([1, 0, 0], "minecraft:purpur_pillar[axis=x,lit=true]"),
+            ([2, 0, 0], "minecraft:dried_kelp_block"),
+        ];
+        let schem = crate::structures::schematic::test_schem([3, 1, 1], &cells);
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let args = world_turned(CHELSEA_BBOX, 61.0);
+        let d = drawing_of(&schem, [3, 1, 1], -29.0, "purpur");
+        let mut landmarks = LandmarkPrescan::default();
+        landmarks.add_drawing(judged(&d, &args, llbbox).unwrap());
+        let (x0, z0) = (
+            landmarks.placements[0].world_x,
+            landmarks.placements[0].world_z,
+        );
+        let bbox = XZBBox::rect_from_min_max(x0 - 9, z0 - 9, x0 + 9, z0 + 9).unwrap();
+        let mut editor =
+            WorldEditor::new(std::path::PathBuf::from("/dev/null/unused"), &bbox, llbbox);
+        let base = editor.get_ground_level(x0, z0) + 1;
+        place_one(&mut editor, &args, &landmarks.placements[0]);
+        // A quarter turn on: x runs south.
+        let block = editor.get_block_absolute(x0, base, z0 + 1).unwrap();
+        assert!(block.beyond_table());
+        assert_eq!(block.name(), "purpur_pillar");
+        let Some(Value::Compound(props)) = editor.block_properties_absolute(x0, base, z0 + 1)
+        else {
+            panic!("no state");
+        };
+        assert_eq!(props.get("axis"), Some(&Value::String("z".into())));
+        assert_eq!(props.get("lit"), None, "only a lamp or a candle is lit");
+        let kelp = editor.get_block_absolute(x0, base, z0 + 2).unwrap();
+        assert_eq!(kelp.name(), "dried_kelp_block");
+        assert_eq!(
+            crate::block_definitions::Block::drawn("dried_kelp_block"),
+            Some(kelp)
+        );
+
+        let mut older = world_turned(CHELSEA_BBOX, 61.0);
+        older.mc_version = crate::java_version::JavaVersion::V1_21_1;
+        let mut bedrock = world_turned(CHELSEA_BBOX, 61.0);
+        bedrock.bedrock = true;
+        for args in [older, bedrock] {
+            let left = judged(&d, &args, llbbox);
+            assert_eq!(left.err().as_deref(), Some(BEYOND_TABLE));
+        }
+    }
+
+    // A drawing replaces what its entry lists and the parts drawn over, and no building beside.
+    #[test]
+    fn a_drawing_replaces_what_it_lists_and_parts_it_covers() {
+        use crate::element_processing::building_test_support::rect_way;
+        let (schem, size, _) = turnable();
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let args = world_turned(CHELSEA_BBOX, -29.0);
+        let d = drawing_of(&schem, size, -29.0, "turnable");
+        let (x, z) = world_anchor(d.lat, d.lon, llbbox, &args).unwrap();
+        let way = |id, x0, z0, x1, z1, tags: &[(&str, &str)]| {
+            ProcessedElement::Way(rect_way(id, x0, z0, x1, z1, tags))
+        };
+        let elements = [
+            way(7, x, z, x + 4, z + 2, &[("building", "yes")]),
+            way(8, x + 1, z, x + 3, z, &[("building:part", "yes")]),
+            way(9, x, z, x + 4, z + 2, &[("building", "yes")]),
+            way(10, x + 9, z, x + 12, z + 2, &[("building:part", "yes")]),
+        ];
+        let landmarks = LandmarkPrescan::default();
+        let ready = landmarks
+            .judge_drawing(&d, &elements, llbbox, &args, Some(&|_, _| 0))
+            .unwrap();
+        let mut ids: Vec<u64> = ready.suppressed.iter().map(|k| k.1).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [7, 8]);
     }
 }

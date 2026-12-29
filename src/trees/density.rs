@@ -137,7 +137,7 @@ mod tests {
                     id: 0,
                     x,
                     z,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                 })
                 .collect(),
         }

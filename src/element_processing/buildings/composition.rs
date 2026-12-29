@@ -195,6 +195,7 @@ pub(super) fn stair_block(i: &StairInputs) -> bool {
             | MaterialRegion::BrickNorth
             | MaterialRegion::France
             | MaterialRegion::Nordic
+            | MaterialRegion::Denmark
             | MaterialRegion::Mediterranean
             | MaterialRegion::BritishIsles
             | MaterialRegion::EastEurope
@@ -335,6 +336,7 @@ pub(super) fn plan_stair_sections(
             style,
             canopy: true,
             lantern: false,
+            stoop: false,
         });
     }
     (!plans.is_empty()).then_some((plans, stairs))
@@ -430,6 +432,7 @@ mod tests {
             streets: None,
             eras: None,
             row_runs: crate::element_processing::buildings::no_row_runs(),
+            bridge_decks: None,
         };
         let xs = way.nodes.iter().map(|n| n.x);
         let zs = way.nodes.iter().map(|n| n.z);
@@ -459,14 +462,14 @@ mod tests {
 
     #[test]
     fn an_axis_front_has_an_odd_count_of_bays_about_its_middle() {
-        let even = BayLayout::plan(26, WindowArchetype::Portrait.rhythm());
+        let even = BayLayout::plan(27, WindowArchetype::Portrait.rhythm());
         assert_eq!(even.count % 2, 0);
         let odd = even.odd();
         assert_eq!(odd.count, even.count - 1);
         // The same pier at both ends.
-        let first = (0..26).find(|&p| odd.slot(p).is_window()).unwrap();
-        let last = (0..26).rev().find(|&p| odd.slot(p).is_window()).unwrap();
-        assert_eq!(first, 25 - last);
+        let first = (0..27).find(|&p| odd.slot(p).is_window()).unwrap();
+        let last = (0..27).rev().find(|&p| odd.slot(p).is_window()).unwrap();
+        assert_eq!(first, 26 - last);
     }
 
     #[test]
@@ -501,6 +504,7 @@ mod tests {
             style: door_style_for(config.category, config.wall_block, 1),
             canopy: false,
             lantern: false,
+            stoop: false,
         }];
         let passages = CoordinateBitmap::new_empty();
         let (doors, stairs) =

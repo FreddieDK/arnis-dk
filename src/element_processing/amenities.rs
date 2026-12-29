@@ -14,7 +14,7 @@ use crate::world_editor::WorldEditor;
 use fastnbt::Value;
 use rand::{
     prelude::{IndexedRandom, SliceRandom},
-    Rng,
+    RngExt,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -514,7 +514,7 @@ fn build_recycling_loot_pool(tags: &HashMap<String, String>) -> Vec<RecyclingLoo
 
 fn build_recycling_items(
     loot_pool: &[RecyclingLootKind],
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
 ) -> Vec<HashMap<String, Value>> {
     if loot_pool.is_empty() {
         return Vec::new();
@@ -558,7 +558,7 @@ fn single_loot_category(loot_pool: &[RecyclingLootKind]) -> Option<LootCategory>
 
 fn build_display_item_for_category(
     category: LootCategory,
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
 ) -> Option<HashMap<String, Value>> {
     match category {
         LootCategory::GlassBottle => Some(make_display_item("minecraft:glass_bottle", 1)),
@@ -702,7 +702,7 @@ fn make_display_item(id: &str, count: i8) -> HashMap<String, Value> {
     item
 }
 
-fn build_leather_display_item(rng: &mut impl Rng) -> HashMap<String, Value> {
+fn build_leather_display_item(rng: &mut impl RngExt) -> HashMap<String, Value> {
     let mut item = make_display_item("minecraft:leather_chestplate", 1);
     let damage = biased_damage(80, rng);
 
@@ -727,7 +727,7 @@ fn build_leather_display_item(rng: &mut impl Rng) -> HashMap<String, Value> {
 fn build_item_for_kind(
     kind: RecyclingLootKind,
     slot: i8,
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
 ) -> Option<HashMap<String, Value>> {
     match kind {
         RecyclingLootKind::GlassBottle => Some(make_basic_item(
@@ -752,14 +752,14 @@ fn build_item_for_kind(
     }
 }
 
-fn build_scrap_metal_item(slot: i8, rng: &mut impl Rng) -> HashMap<String, Value> {
+fn build_scrap_metal_item(slot: i8, rng: &mut impl RngExt) -> HashMap<String, Value> {
     let metals = ["copper_ingot", "iron_ingot", "gold_ingot"];
     let metal = metals.choose(rng).expect("scrap metal list is non-empty");
     let count = rng.random_range(1..=3);
     make_basic_item(&format!("minecraft:{metal}"), slot, count)
 }
 
-fn build_green_waste_item(slot: i8, rng: &mut impl Rng) -> HashMap<String, Value> {
+fn build_green_waste_item(slot: i8, rng: &mut impl RngExt) -> HashMap<String, Value> {
     #[allow(clippy::match_same_arms)]
     let (id, count) = match rng.random_range(0..8) {
         0 => ("minecraft:tall_grass", rng.random_range(1..=4)),
@@ -787,7 +787,7 @@ fn build_green_waste_item(slot: i8, rng: &mut impl Rng) -> HashMap<String, Value
     make_basic_item(id, slot, count)
 }
 
-fn build_glass_item(is_pane: bool, slot: i8, rng: &mut impl Rng) -> HashMap<String, Value> {
+fn build_glass_item(is_pane: bool, slot: i8, rng: &mut impl RngExt) -> HashMap<String, Value> {
     const GLASS_COLORS: &[&str] = &[
         "white",
         "orange",
@@ -835,7 +835,11 @@ fn build_glass_item(is_pane: bool, slot: i8, rng: &mut impl Rng) -> HashMap<Stri
     make_basic_item(&id, slot, count)
 }
 
-fn build_leather_item(piece: LeatherPiece, slot: i8, rng: &mut impl Rng) -> HashMap<String, Value> {
+fn build_leather_item(
+    piece: LeatherPiece,
+    slot: i8,
+    rng: &mut impl RngExt,
+) -> HashMap<String, Value> {
     let (id, max_damage) = match piece {
         LeatherPiece::Helmet => ("minecraft:leather_helmet", 55),
         LeatherPiece::Chestplate => ("minecraft:leather_chestplate", 80),
@@ -864,7 +868,7 @@ fn build_leather_item(piece: LeatherPiece, slot: i8, rng: &mut impl Rng) -> Hash
     item
 }
 
-fn biased_damage(max_damage: i32, rng: &mut impl Rng) -> i32 {
+fn biased_damage(max_damage: i32, rng: &mut impl RngExt) -> i32 {
     let safe_max = max_damage.max(1);
     let upper = safe_max.saturating_sub(1);
     let lower = (safe_max / 2).min(upper);
@@ -874,7 +878,7 @@ fn biased_damage(max_damage: i32, rng: &mut impl Rng) -> i32 {
     heavy_wear.max(random_wear)
 }
 
-fn maybe_leather_color(rng: &mut impl Rng) -> Option<i32> {
+fn maybe_leather_color(rng: &mut impl RngExt) -> Option<i32> {
     if rng.random_bool(0.3) {
         Some(rng.random_range(0..=0x00FF_FFFF))
     } else {
@@ -882,7 +886,7 @@ fn maybe_leather_color(rng: &mut impl Rng) -> Option<i32> {
     }
 }
 
-fn random_leather_piece(rng: &mut impl Rng) -> LeatherPiece {
+fn random_leather_piece(rng: &mut impl RngExt) -> LeatherPiece {
     match rng.random_range(0..4) {
         0 => LeatherPiece::Helmet,
         1 => LeatherPiece::Chestplate,
@@ -935,7 +939,7 @@ mod tests {
         editor.set_signage(Arc::clone(&ctx));
         let node = ProcessedElement::Node(ProcessedNode {
             id: 7,
-            tags: tag_map(tags),
+            tags: tag_map(tags).into(),
             x: 20,
             z: 20,
         });
@@ -1011,7 +1015,7 @@ mod tests {
         let road = RoadMaskBitmap::new(&XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap());
         let node = ProcessedElement::Node(ProcessedNode {
             id: x as u64,
-            tags: tag_map(&[("amenity", amenity)]),
+            tags: tag_map(&[("amenity", amenity)]).into(),
             x,
             z: 20,
         });

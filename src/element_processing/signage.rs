@@ -60,6 +60,10 @@ pub struct SignageContext {
     pub node_headings: HashMap<u64, NodeSignHeading>,
     /// Level crossing node -> where it is and the headings of the tracks over it.
     pub crossing_rails: HashMap<u64, CrossingRails>,
+    /// Motorway guide signs at exits, by the way that builds them.
+    pub guide: crate::element_processing::guide_signs::GuidePlan,
+    /// Town entrance signs, by the way they stand on.
+    pub town: crate::element_processing::town_signs::TownPlan,
     pub scale: f64,
     /// Placement tally for the end-of-run summary.
     report: Mutex<PlacementReport>,
@@ -82,6 +86,8 @@ impl SignageContext {
             intersections: IntersectionIndex::new(),
             node_headings: HashMap::new(),
             crossing_rails: HashMap::new(),
+            guide: Default::default(),
+            town: Default::default(),
             scale: 1.0,
             report: Mutex::new(PlacementReport::new()),
         }
@@ -98,7 +104,7 @@ impl SignageContext {
     }
 
     /// Records one placed sign of `kind` at an absolute position.
-    fn note(&self, kind: &'static str, x: i32, y: i32, z: i32) {
+    pub(crate) fn note(&self, kind: &'static str, x: i32, y: i32, z: i32) {
         if let Ok(mut r) = self.report.lock() {
             let (count, samples) = r.entry(kind).or_default();
             *count += 1;
@@ -382,7 +388,9 @@ pub fn highway_node_sign(tags: &HashMap<String, String>, level: SignageLevel) ->
         "give_way" => TrafficSign::GiveWay,
         "crossing" if level.full() => {
             let kind = tags.get("crossing").map(String::as_str).unwrap_or("");
-            if matches!(kind, "unmarked" | "no" | "traffic_signals") {
+            let unmarked = matches!(kind, "unmarked" | "no")
+                || tags.get("crossing:markings").map(String::as_str) == Some("no");
+            if unmarked || super::traffic_lights::crossing_signalled(tags) {
                 return None;
             }
             TrafficSign::Crossing
@@ -974,6 +982,9 @@ pub(crate) fn place_platform_name(
 /// Tile budget for one world. Each tile is two map files on disk, so a whole city's worth
 /// of shop names would bury the save directory.
 const MAX_DECAL_TILES: u32 = 30_000;
+/// Motorway and town signs' shares on top of that, so a large map does not double it.
+const MAX_GUIDE_TILES: u32 = 4_000;
+const MAX_TOWN_TILES: u32 = 4_000;
 
 /// Drops building signage, the bulk of the keys and the least missed, until the registry
 /// fits the budget. Infrastructure signage is kept.
@@ -1011,6 +1022,9 @@ pub fn build_context(
     llbbox: LLBBox,
     first_map_id: i32,
     index: &crate::decals::DecalIndex,
+    piste_region: SignRegion,
+    guide_style: crate::element_processing::guide_signs::Style,
+    bounds: &crate::coordinate_system::cartesian::XZBBox,
 ) -> Option<SignageContext> {
     let level = args.signage;
     if !level.enabled() {
@@ -1026,8 +1040,22 @@ pub fn build_context(
     let mut keys: BTreeSet<DecalKey> = BTreeSet::new();
     for element in elements {
         keys_for_element(element, level, region, &mut keys);
+        // Ski runs read the region the run index does, so their boards match its keys.
+        keys.extend(crate::element_processing::pistes::decal_keys(
+            element,
+            piste_region,
+            args.winter,
+        ));
     }
     drop_keys_over_budget(&mut keys);
+    // Infrastructure, so added past the budget's cut like the street blades.
+    let mut guide = crate::element_processing::guide_signs::plan(elements, guide_style, args.scale);
+    guide.trim(MAX_GUIDE_TILES);
+    keys.extend(guide.keys());
+    let mut town =
+        crate::element_processing::town_signs::plan(elements, guide_style, args.scale, bounds);
+    town.trim(MAX_TOWN_TILES);
+    keys.extend(town.keys());
     for post in intersections.values() {
         for blade in &post.blades {
             keys.insert(DecalKey::text(
@@ -1045,6 +1073,8 @@ pub fn build_context(
         intersections,
         node_headings,
         crossing_rails,
+        guide,
+        town,
         scale: args.scale,
         report: Mutex::new(PlacementReport::new()),
     })
@@ -1068,7 +1098,7 @@ fn facing_for_dir(dx: f64, dz: f64) -> i8 {
 }
 
 /// Opposite wall-facing.
-fn opposite(facing: i8) -> i8 {
+pub(crate) fn opposite(facing: i8) -> i8 {
     match facing {
         2 => 3,
         3 => 2,
@@ -2572,6 +2602,62 @@ mod tests {
     }
 
     #[test]
+    fn crossing_signs_read_both_taggings() {
+        use super::super::traffic_lights::is_signal;
+        let sign = |t: &[(&str, &str)]| highway_node_sign(&tags(t), SignageLevel::Full);
+        let old = [("highway", "crossing"), ("crossing", "traffic_signals")];
+        let new = [
+            ("highway", "crossing"),
+            ("crossing:signals", "yes"),
+            ("crossing:markings", "zebra"),
+        ];
+        assert!(is_signal(&tags(&old)) && is_signal(&tags(&new)));
+        assert!(sign(&old).is_none() && sign(&new).is_none());
+        assert!(sign(&[("highway", "crossing"), ("crossing:markings", "no")]).is_none());
+        assert!(sign(&[("highway", "crossing"), ("crossing:markings", "zebra")]).is_some());
+    }
+
+    #[test]
+    fn ski_run_boards_take_the_region_the_runs_are_planned_in() {
+        use crate::decals::{PisteMark, PisteSymbol};
+        use clap::Parser as _;
+        let node = |id: u64, z: i32| ProcessedNode {
+            id,
+            tags: Default::default(),
+            x: 10,
+            z,
+        };
+        let run = ProcessedElement::Way(ProcessedWay {
+            id: 1,
+            nodes: vec![node(1, 0), node(2, 100)],
+            tags: tags(&[
+                ("piste:type", "downhill"),
+                ("piste:difficulty", "easy"),
+                ("piste:name", "Streif"),
+            ]),
+        });
+        let args = Args::parse_from(["arnis", "--bbox", "47.41,12.34,47.44,12.39"]);
+        // A piece in the Alps of a job whose region is North America's.
+        let piece = LLBBox::new(47.41, 12.34, 47.44, 12.39).unwrap();
+        let ctx = build_context(
+            &[run],
+            &args,
+            piece,
+            1,
+            SignRegion::NorthAmerica,
+            crate::element_processing::guide_signs::Style::at(47.42, 12.36),
+            &XZBBox::rect_from_xz_lengths(256.0, 256.0).unwrap(),
+        )
+        .unwrap();
+        let board = DecalKey::PisteBoard {
+            mark: PisteMark::Symbol(PisteSymbol::GreenCircle),
+            number: String::new(),
+            name: "Streif".to_string(),
+        };
+        assert!(ctx.registry.contains(&board));
+    }
+
+    #[test]
     fn building_signage_is_full_only() {
         let t = tags(&[("shop", "bakery"), ("name", "Bäckerei  Müller")]);
         assert!(poi_name_sign(&t, SignageLevel::Basic).is_none());
@@ -2665,7 +2751,7 @@ mod tests {
     fn intersection_index_needs_two_names() {
         let node = |id: u64, x: i32, z: i32| ProcessedNode {
             id,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x,
             z,
         };
@@ -2959,7 +3045,7 @@ mod tests {
     fn sign_node(id: u64, x: i32, z: i32, pairs: &[(&str, &str)]) -> ProcessedNode {
         ProcessedNode {
             id,
-            tags: tags(pairs),
+            tags: tags(pairs).into(),
             x,
             z,
         }
@@ -3487,7 +3573,7 @@ mod tests {
         assert_eq!(machine_front(&coins), Some("coin_press"));
         let board = ProcessedNode {
             id: 1,
-            tags: tags(&[("tourism", "information"), ("information", "map")]),
+            tags: tags(&[("tourism", "information"), ("information", "map")]).into(),
             x: 5,
             z: 7,
         };
@@ -3497,7 +3583,7 @@ mod tests {
         );
         let guide = ProcessedNode {
             id: 1,
-            tags: tags(&[("tourism", "information"), ("information", "guidepost")]),
+            tags: tags(&[("tourism", "information"), ("information", "guidepost")]).into(),
             x: 5,
             z: 7,
         };

@@ -94,12 +94,50 @@ pub(crate) fn grb_prefix(value: &str) -> Option<&'static str> {
 /// (`leisure::marina_water`).
 pub const COASTLINE_TAG: &str = "arnis:coastline";
 
+/// A measure beyond anything built reads as unmapped, so nothing downstream computes with it.
+pub(crate) fn is_absurd_measure(key: &str, value: &str) -> bool {
+    let limit = match key {
+        "height" | "min_height" | "roof:height" | "est_height" | "building:height" => 10_000.0,
+        "building:levels"
+        | "roof:levels"
+        | "building:min_level"
+        | "building:levels:underground"
+        | "levels"
+        | "level" => 1_000.0,
+        "layer" | "lanes" | "lanes:forward" | "lanes:backward" | "lanes:both_ways" | "tracks" => {
+            100.0
+        }
+        _ => return false,
+    };
+    let value = value.trim();
+    // "inf m" has no digits to find once its unit is cut off.
+    let named = value.trim_start_matches(['+', '-']).get(..3);
+    if named.is_some_and(|n| n.eq_ignore_ascii_case("inf") || n.eq_ignore_ascii_case("nan")) {
+        return true;
+    }
+    let unitless = value.trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace());
+    value
+        .parse::<f64>()
+        .or_else(|_| unitless.parse())
+        .is_ok_and(|n| n.abs() > limit)
+}
+
 fn filter_tags(mut tags: HashMap<String, String>) -> HashMap<String, String> {
     // start_date is otherwise filtered, but on buildings the construction year picks the facade style.
     let keep_start_date = tags.contains_key("building") || tags.contains_key("building:part");
+    // Road and town signs letter the English name where their fonts lack the local script.
+    let keep_english = tags.contains_key("highway")
+        || tags.contains_key("place")
+        || crate::element_processing::town_signs::is_town_limit(&tags);
     tags.retain(|k, v| {
+        if is_absurd_measure(k, v) {
+            return false;
+        }
         if k == "start_date" {
             return keep_start_date;
+        }
+        if k == "name:en" {
+            return keep_english;
         }
         // A building's outline source tells a surveyed wall line (a cadastre,
         // the Dutch BAG) from a roof traced from the air.
@@ -172,6 +210,40 @@ fn filter_tags(mut tags: HashMap<String, String>) -> HashMap<String, String> {
         tags.remove("water");
     }
     tags
+}
+
+/// The piste tags each member way of a `route=piste` relation takes where it has none.
+fn piste_route_tags(relations: &[OsmElement]) -> HashMap<u64, Vec<(String, String)>> {
+    let mut out: HashMap<u64, Vec<(String, String)>> = HashMap::new();
+    for rel in relations {
+        let Some(tags) = &rel.tags else { continue };
+        if tags.get("type").map(String::as_str) != Some("route")
+            || tags.get("route").map(String::as_str) != Some("piste")
+        {
+            continue;
+        }
+        let mut route: Vec<(String, String)> = [
+            "piste:type",
+            "piste:difficulty",
+            "piste:grooming",
+            "piste:width",
+        ]
+        .iter()
+        .filter_map(|&k| tags.get(k).map(|v| (k.to_string(), v.clone())))
+        .collect();
+        for (key, fallback) in [("piste:name", "name"), ("piste:ref", "ref")] {
+            if let Some(v) = tags.get(key).or_else(|| tags.get(fallback)) {
+                route.push((key.to_string(), v.clone()));
+            }
+        }
+        if !route.iter().any(|(k, _)| k == "piste:type") {
+            continue;
+        }
+        for m in rel.members.iter().filter(|m| m.r#type == "way") {
+            out.entry(m.r#ref).or_insert_with(|| route.clone());
+        }
+    }
+    out
 }
 
 /// Natural values naming a region, like a peninsula, rather than what covers the ground.
@@ -252,8 +324,91 @@ impl OsmData {
         }
     }
 
+    pub(crate) fn elements_mut(&mut self) -> &mut [OsmElement] {
+        &mut self.elements
+    }
+
     pub fn elements(&self) -> &[OsmElement] {
         &self.elements
+    }
+
+    /// Keeps the ways and relations whose extent `meets` passes, every way of such a relation,
+    /// and the nodes they use or that lie `inside`. Extents are `[min_lat, min_lng, max_lat, max_lng]`.
+    pub fn retain_near(
+        &mut self,
+        meets: impl Fn([f64; 4]) -> bool,
+        inside: impl Fn(f64, f64) -> bool,
+    ) {
+        let coords: HashMap<u64, (f64, f64)> = self
+            .elements
+            .iter()
+            .filter(|e| e.r#type == "node")
+            .filter_map(|e| Some((e.id, (e.lat?, e.lon?))))
+            .collect();
+        let extent = |points: &mut dyn Iterator<Item = (f64, f64)>| {
+            points.fold(None, |acc: Option<[f64; 4]>, (lat, lng)| {
+                Some(match acc {
+                    None => [lat, lng, lat, lng],
+                    Some(e) => [e[0].min(lat), e[1].min(lng), e[2].max(lat), e[3].max(lng)],
+                })
+            })
+        };
+        let way_nodes: HashMap<u64, &[u64]> = self
+            .elements
+            .iter()
+            .filter(|e| e.r#type == "way")
+            .map(|e| (e.id, e.nodes.as_deref().unwrap_or_default()))
+            .collect();
+        let way_extent =
+            |refs: &[u64]| extent(&mut refs.iter().filter_map(|r| coords.get(r).copied()));
+        let mut kept_ways: HashSet<u64> = way_nodes
+            .iter()
+            .filter(|(_, refs)| way_extent(refs).is_some_and(&meets))
+            .map(|(&id, _)| id)
+            .collect();
+        let mut kept_relations: HashSet<u64> = HashSet::new();
+        for e in self.elements.iter().filter(|e| e.r#type == "relation") {
+            // A relation of relations is kept whole, as its parts are not looked into here.
+            let nested = e.members.iter().any(|m| m.r#type == "relation");
+            let points = e.members.iter().flat_map(|m| match m.r#type.as_str() {
+                "way" => way_nodes.get(&m.r#ref).copied().unwrap_or_default(),
+                "node" => std::slice::from_ref(&m.r#ref),
+                _ => &[],
+            });
+            if nested
+                || extent(&mut points.filter_map(|r| coords.get(r).copied())).is_some_and(&meets)
+            {
+                kept_relations.insert(e.id);
+            }
+        }
+        let mut kept_nodes: HashSet<u64> = HashSet::new();
+        for e in &self.elements {
+            if e.r#type == "relation" && kept_relations.contains(&e.id) {
+                for m in &e.members {
+                    match m.r#type.as_str() {
+                        "way" => {
+                            kept_ways.insert(m.r#ref);
+                        }
+                        "node" => {
+                            kept_nodes.insert(m.r#ref);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for id in &kept_ways {
+            kept_nodes.extend(way_nodes.get(id).copied().unwrap_or_default());
+        }
+        self.elements.retain(|e| match e.r#type.as_str() {
+            "node" => {
+                kept_nodes.contains(&e.id)
+                    || e.lat.zip(e.lon).is_some_and(|(lat, lng)| inside(lat, lng))
+            }
+            "way" => kept_ways.contains(&e.id),
+            "relation" => kept_relations.contains(&e.id),
+            _ => true,
+        });
     }
 
     /// Object-free dataset, used by terrain-only runs that never query Overpass.
@@ -322,7 +477,7 @@ pub fn parse_osm_xml(
     // counts are tiny, re-scan is cheap.
     fn attr_string(
         e: &BytesStart,
-        key: &[u8],
+        key: &str,
     ) -> Result<Option<String>, Box<dyn std::error::Error>> {
         for attr in e.attributes() {
             let attr = attr?;
@@ -337,13 +492,13 @@ pub fn parse_osm_xml(
         }
         Ok(None)
     }
-    fn attr_u64(e: &BytesStart, key: &[u8]) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+    fn attr_u64(e: &BytesStart, key: &str) -> Result<Option<u64>, Box<dyn std::error::Error>> {
         match attr_string(e, key)? {
             Some(s) => Ok(Some(s.trim().parse()?)),
             None => Ok(None),
         }
     }
-    fn attr_f64(e: &BytesStart, key: &[u8]) -> Result<Option<f64>, Box<dyn std::error::Error>> {
+    fn attr_f64(e: &BytesStart, key: &str) -> Result<Option<f64>, Box<dyn std::error::Error>> {
         match attr_string(e, key)? {
             Some(s) => Ok(Some(s.trim().parse()?)),
             None => Ok(None),
@@ -414,23 +569,23 @@ pub fn parse_osm_xml(
         building: &mut Option<Building>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         match e.name().into_inner() {
-            b"bounds" => {
+            "bounds" => {
                 if let (Some(minlat), Some(minlon), Some(maxlat), Some(maxlon)) = (
-                    attr_f64(e, b"minlat")?,
-                    attr_f64(e, b"minlon")?,
-                    attr_f64(e, b"maxlat")?,
-                    attr_f64(e, b"maxlon")?,
+                    attr_f64(e, "minlat")?,
+                    attr_f64(e, "minlon")?,
+                    attr_f64(e, "maxlat")?,
+                    attr_f64(e, "maxlon")?,
                 ) {
                     // Propagate LLBBox::new's validation error
                     *bounds = Some(LLBBox::new(minlat, minlon, maxlat, maxlon)?);
                 }
             }
-            b"node" => {
-                let id = attr_u64(e, b"id")?.ok_or("OSM node missing required id attribute")?;
+            "node" => {
+                let id = attr_u64(e, "id")?.ok_or("OSM node missing required id attribute")?;
                 let node = Building::Node {
                     id,
-                    lat: attr_f64(e, b"lat")?,
-                    lon: attr_f64(e, b"lon")?,
+                    lat: attr_f64(e, "lat")?,
+                    lon: attr_f64(e, "lon")?,
                     tags: HashMap::new(),
                 };
                 if is_empty {
@@ -439,8 +594,8 @@ pub fn parse_osm_xml(
                     *building = Some(node);
                 }
             }
-            b"way" => {
-                let id = attr_u64(e, b"id")?.ok_or("OSM way missing required id attribute")?;
+            "way" => {
+                let id = attr_u64(e, "id")?.ok_or("OSM way missing required id attribute")?;
                 let way = Building::Way {
                     id,
                     nodes: Vec::new(),
@@ -452,8 +607,8 @@ pub fn parse_osm_xml(
                     *building = Some(way);
                 }
             }
-            b"relation" => {
-                let id = attr_u64(e, b"id")?.ok_or("OSM relation missing required id attribute")?;
+            "relation" => {
+                let id = attr_u64(e, "id")?.ok_or("OSM relation missing required id attribute")?;
                 let relation = Building::Relation {
                     id,
                     members: Vec::new(),
@@ -465,9 +620,9 @@ pub fn parse_osm_xml(
                     *building = Some(relation);
                 }
             }
-            b"tag" => {
+            "tag" => {
                 if let Some(b) = building.as_mut() {
-                    if let (Some(k), Some(v)) = (attr_string(e, b"k")?, attr_string(e, b"v")?) {
+                    if let (Some(k), Some(v)) = (attr_string(e, "k")?, attr_string(e, "v")?) {
                         match b {
                             Building::Node { tags, .. }
                             | Building::Way { tags, .. }
@@ -478,19 +633,19 @@ pub fn parse_osm_xml(
                     }
                 }
             }
-            b"nd" => {
+            "nd" => {
                 if let Some(Building::Way { nodes, .. }) = building.as_mut() {
-                    if let Some(node_ref) = attr_u64(e, b"ref")? {
+                    if let Some(node_ref) = attr_u64(e, "ref")? {
                         nodes.push(node_ref);
                     }
                 }
             }
-            b"member" => {
+            "member" => {
                 if let Some(Building::Relation { members, .. }) = building.as_mut() {
                     members.push(OsmMember {
-                        r#type: attr_string(e, b"type")?.unwrap_or_default(),
-                        r#ref: attr_u64(e, b"ref")?.unwrap_or_default(),
-                        r#role: attr_string(e, b"role")?.unwrap_or_default(),
+                        r#type: attr_string(e, "type")?.unwrap_or_default(),
+                        r#ref: attr_u64(e, "ref")?.unwrap_or_default(),
+                        r#role: attr_string(e, "role")?.unwrap_or_default(),
                     });
                 }
             }
@@ -511,7 +666,7 @@ pub fn parse_osm_xml(
             Event::Start(e) => on_open(&e, false, &mut elements, &mut bounds, &mut building)?,
             Event::Empty(e) => on_open(&e, true, &mut elements, &mut bounds, &mut building)?,
             Event::End(e) => {
-                if matches!(e.name().into_inner(), b"node" | b"way" | b"relation") {
+                if matches!(e.name().into_inner(), "node" | "way" | "relation") {
                     if let Some(b) = building.take() {
                         elements.push(finish(b));
                     }
@@ -580,10 +735,67 @@ impl SplitOsmData {
 
 // Normalized data that we can use
 
+// Most way nodes carry no tags, and a tagged node's copies in its ways share one map.
+#[derive(Clone, Default)]
+pub struct NodeTags(Option<Arc<HashMap<String, String>>>);
+
+fn no_tags() -> &'static HashMap<String, String> {
+    static EMPTY: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(HashMap::new)
+}
+
+impl std::ops::Deref for NodeTags {
+    type Target = HashMap<String, String>;
+
+    #[inline]
+    fn deref(&self) -> &HashMap<String, String> {
+        match &self.0 {
+            Some(tags) => tags,
+            None => no_tags(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for NodeTags {
+    fn deref_mut(&mut self) -> &mut HashMap<String, String> {
+        Arc::make_mut(self.0.get_or_insert_with(Default::default))
+    }
+}
+
+impl From<HashMap<String, String>> for NodeTags {
+    fn from(tags: HashMap<String, String>) -> Self {
+        Self((!tags.is_empty()).then(|| Arc::new(tags)))
+    }
+}
+
+impl<const N: usize> From<[(String, String); N]> for NodeTags {
+    fn from(tags: [(String, String); N]) -> Self {
+        HashMap::from(tags).into()
+    }
+}
+
+impl FromIterator<(String, String)> for NodeTags {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
+        HashMap::from_iter(iter).into()
+    }
+}
+
+impl PartialEq for NodeTags {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl std::fmt::Debug for NodeTags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessedNode {
     pub id: u64,
-    pub tags: HashMap<String, String>,
+    pub tags: NodeTags,
 
     // Minecraft coordinates
     pub x: i32,
@@ -1118,7 +1330,7 @@ pub fn arch_era_from_hint(hint: StyleHint) -> ArchEra {
     }
 }
 
-fn way_touches_rect(nodes: &[ProcessedNode], rect: &XZBBox) -> bool {
+pub(crate) fn way_touches_rect(nodes: &[ProcessedNode], rect: &XZBBox) -> bool {
     let mut min_x = i32::MAX;
     let mut max_x = i32::MIN;
     let mut min_z = i32::MAX;
@@ -1192,6 +1404,7 @@ pub fn parse_osm_data(
     // Both are added once the source tags are filtered, which drops every arnis: key.
     let inheritance =
         PartInheritance::new(&data.ways, &data.relations, &part_groups, &relation_parts);
+    let piste_routes = piste_route_tags(&data.relations);
     let parts_tops = lower_outlines_under_parts(
         &mut data.ways,
         &data.nodes,
@@ -1216,6 +1429,10 @@ pub fn parse_osm_data(
     let mut repeated_outers: FnvHashSet<u64> = FnvHashSet::default();
 
     let mut processed_elements: Vec<ProcessedElement> = Vec::new();
+    // In a piece, what building entries replace, uncut, for the job's single-run view of it.
+    let listed = crate::models_3d::entries::listed_in_piece();
+    let is_listed = |kind: &str, id: u64| listed.as_ref().is_some_and(|l| l(kind, id));
+    let mut whole_listed: Vec<ProcessedElement> = Vec::new();
 
     // First pass: store all nodes with Minecraft coordinates and process nodes with tags
     for element in data.nodes {
@@ -1233,12 +1450,15 @@ pub fn parse_osm_data(
 
             let processed: ProcessedNode = ProcessedNode {
                 id: element.id,
-                tags: filter_tags(element.tags.unwrap_or_default()),
+                tags: filter_tags(element.tags.unwrap_or_default()).into(),
                 x: xzpoint.x,
                 z: xzpoint.z,
             };
 
             nodes_map.insert(element.id, processed.clone());
+            if !processed.tags.is_empty() && is_listed("node", element.id) {
+                whole_listed.push(ProcessedElement::Node(processed.clone()));
+            }
 
             // Only add tagged nodes to processed_elements if they're within or near the bbox
             // This significantly improves performance by filtering out distant nodes.
@@ -1270,7 +1490,8 @@ pub fn parse_osm_data(
         if !seen_ways.insert(element.id) {
             continue;
         }
-        let mut nodes: Vec<ProcessedNode> = vec![];
+        let mut nodes: Vec<ProcessedNode> =
+            Vec::with_capacity(element.nodes.as_ref().map_or(0, Vec::len));
         if let Some(node_ids) = &element.nodes {
             let before = unresolved_node_refs;
             for &node_id in node_ids {
@@ -1282,12 +1503,18 @@ pub fn parse_osm_data(
             }
             if unresolved_node_refs > before {
                 ways_missing_nodes += 1;
+                nodes.shrink_to_fit();
             }
         }
 
         // Clip the way to bbox to reduce node count dramatically
         let mut tags = filter_tags(element.tags.unwrap_or_default());
         inheritance.apply_to_way(element.id, &mut tags);
+        if let Some(route) = piste_routes.get(&element.id) {
+            for (k, v) in route {
+                tags.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
         mark_grounds_area(&mut tags, || (vec![nodes.clone()], Vec::new()));
         if let Some(top) = parts_tops.get(&element.id) {
             tags.insert(PARTS_TOP_TAG.to_string(), top.clone());
@@ -1328,6 +1555,19 @@ pub fn parse_osm_data(
             _ => None,
         };
 
+        // A ski run's line is clipped as a line, and one the area cuts learns where it lies.
+        let (piste_kept, piste_along) =
+            crate::element_processing::pistes::keep_line(&tags, &nodes, &clip_bbox, &xzbbox)
+                .map_or((None, None), |(kept, along)| (Some(kept), along));
+
+        if is_listed("way", element.id) {
+            whole_listed.push(ProcessedElement::Way(ProcessedWay {
+                id: element.id,
+                tags: tags.clone(),
+                nodes: nodes.clone(),
+            }));
+        }
+
         // Store unclipped way for relation assembly (clipping happens after ring merging)
         let (tags, mut clipped_nodes) = if relation_way_ids.contains(&element.id) {
             let way = Arc::new(ProcessedWay {
@@ -1336,9 +1576,13 @@ pub fn parse_osm_data(
                 nodes,
             });
             ways_map.insert(element.id, Arc::clone(&way));
-            (way.tags.clone(), clip_way_to_bbox(&way.nodes, &clip_bbox))
+            let kept = piste_kept.unwrap_or_else(|| clip_way_to_bbox(&way.nodes, &clip_bbox));
+            (way.tags.clone(), kept)
         } else {
-            (tags, clip_way_to_bbox_owned(nodes, &clip_bbox))
+            match piste_kept {
+                Some(kept) => (tags, kept),
+                None => (tags, clip_way_to_bbox_owned(nodes, &clip_bbox)),
+            }
         };
         if let Some(ends) = lift_ends {
             mark_cut_ends(&mut clipped_nodes, ends, element.id);
@@ -1354,6 +1598,7 @@ pub fn parse_osm_data(
             tags,
             nodes: clipped_nodes,
         };
+        processed.tags.extend(piste_along);
         if let Some(whole) = whole {
             if field {
                 let frame = crate::element_processing::field_texture::frame_tag(&whole);
@@ -1434,14 +1679,7 @@ pub fn parse_osm_data(
             || tags.contains_key("building")
             || tags.contains_key("building:part");
 
-        // Water relations require unclipped ways for ring merging in water_areas.rs
-        // Building multipolygon relations also need unclipped ways so that
-        // open outer-way segments can be merged into closed rings before clipping
-        let is_water_relation = is_water_element(tags);
-        let is_building_multipolygon = (tags.contains_key("building")
-            || tags.contains_key("building:part"))
-            && relation_type == Some("multipolygon");
-        let keep_unclipped = is_water_relation || is_building_multipolygon;
+        let keep_unclipped = keeps_members_whole(tags);
         let field = crate::element_processing::field_texture::is_field(tags);
 
         let roles = member_roles(
@@ -1494,6 +1732,25 @@ pub fn parse_osm_data(
                 }));
             }
             continue;
+        }
+
+        if is_listed("relation", element.id) {
+            let members = element
+                .members
+                .iter()
+                .zip(&roles)
+                .filter_map(|(mem, role)| {
+                    let way = ways_map.get(&mem.r#ref).filter(|_| mem.r#type == "way")?;
+                    Some(ProcessedMember {
+                        role: role.clone()?,
+                        way: Arc::clone(way),
+                    })
+                });
+            whole_listed.push(ProcessedElement::Relation(ProcessedRelation {
+                id: element.id,
+                members: members.collect(),
+                tags: tags.clone(),
+            }));
         }
 
         let members: Vec<ProcessedMember> = element
@@ -1577,6 +1834,12 @@ pub fn parse_osm_data(
         processed_elements.retain(
             |e| !matches!(e, ProcessedElement::Way(way) if repeated_outers.contains(&way.id)),
         );
+        whole_listed.retain(
+            |e| !matches!(e, ProcessedElement::Way(way) if repeated_outers.contains(&way.id)),
+        );
+    }
+    if listed.is_some() {
+        crate::models_3d::entries::keep_whole(whole_listed);
     }
 
     if !lot_ways.is_empty()
@@ -3408,6 +3671,14 @@ fn lower_outlines_under_parts(
     tops
 }
 
+/// Water and building multipolygon relations, joined into rings before they are clipped.
+pub fn keeps_members_whole(tags: &HashMap<String, String>) -> bool {
+    let is_building_multipolygon = (tags.contains_key("building")
+        || tags.contains_key("building:part"))
+        && tags.get("type").map(String::as_str) == Some("multipolygon");
+    is_water_element(tags) || is_building_multipolygon
+}
+
 /// Returns true if tags indicate a water element handled by water_areas.rs.
 fn is_water_element(tags: &HashMap<String, String>) -> bool {
     // Check for explicit water tag
@@ -3437,6 +3708,7 @@ fn is_water_element(tags: &HashMap<String, String>) -> bool {
 /// decks and mounds.
 fn is_filled_area_relation(tags: &HashMap<String, String>) -> bool {
     tags.contains_key("natural")
+        || tags.contains_key("piste:type")
         || tags.contains_key("landuse")
         || tags.contains_key("leisure")
         || crate::element_processing::parking_lots::is_surface_lot(tags)
@@ -6299,6 +6571,67 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn roads_and_places_keep_their_english_name_only() {
+        let english = |pairs: &[(&str, &str)]| filter_tags(tags(pairs)).get("name:en").cloned();
+        let en = ("name:en", "Tokyo");
+        assert_eq!(english(&[("place", "city"), en]).as_deref(), Some("Tokyo"));
+        assert_eq!(
+            english(&[("highway", "primary"), en]).as_deref(),
+            Some("Tokyo")
+        );
+        assert!(english(&[("traffic_sign", "city_limit"), en]).is_some());
+        assert!(english(&[("amenity", "cafe"), en]).is_none());
+        assert!(english(&[("building", "yes"), en]).is_none());
+        assert!(
+            !filter_tags(tags(&[("place", "city"), ("name:fr", "Tokyo")])).contains_key("name:fr")
+        );
+    }
+
+    #[test]
+    fn route_piste_members_take_the_route_tags_they_lack() {
+        let member = |id| OsmMember {
+            r#type: "way".into(),
+            r#ref: id,
+            r#role: String::new(),
+        };
+        let route = OsmElement {
+            r#type: "relation".into(),
+            id: 9,
+            lat: None,
+            lon: None,
+            nodes: None,
+            tags: Some(tags(&[
+                ("type", "route"),
+                ("route", "piste"),
+                ("piste:type", "nordic"),
+                ("piste:grooming", "classic+skating"),
+                ("name", "Wildmoosloipe"),
+                ("ref", "W1"),
+            ])),
+            members: vec![member(1), member(2)],
+        };
+        let routes = piste_route_tags(&[route]);
+        let of = |id| routes[&id].iter().cloned().collect::<HashMap<_, _>>();
+        assert_eq!(of(1)["piste:type"], "nordic");
+        assert_eq!(of(2)["piste:name"], "Wildmoosloipe");
+        assert_eq!(of(2)["piste:ref"], "W1");
+        assert!(!routes.contains_key(&3));
+        let bus = OsmElement {
+            tags: Some(tags(&[("type", "route"), ("route", "bus")])),
+            ..OsmElement {
+                r#type: "relation".into(),
+                id: 10,
+                lat: None,
+                lon: None,
+                nodes: None,
+                tags: None,
+                members: vec![member(4)],
+            }
+        };
+        assert!(piste_route_tags(&[bus]).is_empty());
+    }
+
+    #[test]
     fn a_pool_tagged_as_water_is_only_a_pool() {
         let kept = filter_tags(tags(&[
             ("leisure", "swimming_pool"),
@@ -6354,5 +6687,94 @@ mod lifecycle_tests {
         }
         let kept = filter_tags(tags(&[("natural", "wood")]));
         assert_eq!(kept.get("natural").map(String::as_str), Some("wood"));
+    }
+}
+
+#[cfg(test)]
+mod node_tags_tests {
+    use super::*;
+
+    fn tagged(pairs: &[(&str, &str)]) -> NodeTags {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn absurd_measures_read_as_unmapped() {
+        let kept = filter_tags(
+            [
+                ("building", "yes"),
+                ("height", "2147483647"),
+                ("min_height", "1e300 m"),
+                ("roof:height", "inf"),
+                ("building:levels", "-2147483648"),
+                ("roof:levels", "NaN"),
+                ("layer", "101"),
+                ("lanes", "4"),
+                ("level", "0;1"),
+                ("est_height", "828 m"),
+                ("building:min_level", "-3"),
+                ("building:height", "10001 m"),
+                ("building:levels:underground", "1001"),
+                ("levels", "1000"),
+                ("lanes:forward", "-Infinity"),
+                ("lanes:backward", "inf m"),
+                ("tracks", "100"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        );
+        let mut keys: Vec<_> = kept.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "building",
+                "building:min_level",
+                "est_height",
+                "lanes",
+                "level",
+                "levels",
+                "tracks"
+            ]
+        );
+        assert!(!is_absurd_measure("height", "10000"));
+        assert!(!is_absurd_measure("name", "inf"));
+    }
+
+    #[test]
+    fn a_changed_copy_leaves_the_shared_original_alone() {
+        let original = tagged(&[("highway", "crossing")]);
+        let mut copy = original.clone();
+        assert!(Arc::ptr_eq(
+            original.0.as_ref().unwrap(),
+            copy.0.as_ref().unwrap()
+        ));
+        copy.insert("crossing".into(), "zebra".into());
+        copy.remove("highway");
+        assert_eq!(original.len(), 1);
+        assert_eq!(
+            original.get("highway").map(String::as_str),
+            Some("crossing")
+        );
+        assert_eq!(copy.get("crossing").map(String::as_str), Some("zebra"));
+        assert!(!copy.contains_key("highway"));
+    }
+
+    #[test]
+    fn a_tagless_node_reads_as_an_empty_map() {
+        let none = NodeTags::default();
+        assert!(none.is_empty());
+        assert_eq!(none.get("highway"), None);
+        assert_eq!(none.iter().count(), 0);
+        let empty: NodeTags = HashMap::new().into();
+        assert_eq!(none, empty);
+        let mut emptied = tagged(&[("barrier", "gate")]);
+        emptied.clear();
+        assert_eq!(none, emptied);
+        assert_ne!(none, tagged(&[("barrier", "gate")]));
     }
 }

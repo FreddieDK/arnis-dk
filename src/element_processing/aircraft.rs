@@ -3267,7 +3267,7 @@ mod tests {
             .iter()
             .map(|&(x, z)| ProcessedNode {
                 id: (x as u64) << 20 | (z + 5000) as u64,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x,
                 z,
             })
@@ -3746,7 +3746,7 @@ mod tests {
         tags.insert("aeroway".to_string(), "parking_position".to_string());
         elements.push(ProcessedElement::Node(ProcessedNode {
             id: 77,
-            tags,
+            tags: tags.into(),
             x: 1800,
             z: 420,
         }));
@@ -3831,7 +3831,7 @@ mod tests {
         use crate::coordinate_system::cartesian::XZBBox;
         use crate::element_processing::trains::TrainNetwork;
         let world = XZBBox::rect_from_min_max(0, 0, 3000, 1000).unwrap();
-        let mut net = TrainNetwork::build(&[], 1.0, &world);
+        let mut net = TrainNetwork::build(&[], 1.0, &world, &|_| true);
         net.add_aircraft(planned(3000, 9, 40));
         net
     }

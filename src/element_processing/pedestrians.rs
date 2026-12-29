@@ -13,7 +13,7 @@ use crate::datapack::macro_coord;
 use crate::element_processing::cars::{drivable, lane_line};
 use crate::element_processing::highways::highway_block_range;
 use crate::element_processing::level_crossings::WalkStop;
-use crate::element_processing::traffic_lights::group_of;
+use crate::element_processing::traffic_lights::{crossing_signalled, group_of};
 use crate::osm_parser::{ProcessedElement, ProcessedMemberRole, ProcessedNode, ProcessedWay};
 use crate::water_probe::WalkProbe;
 use fnv::{FnvHashMap, FnvHashSet};
@@ -610,7 +610,7 @@ fn across_squares(
         for (a, b) in pairs {
             let bare = |n: &ProcessedNode| ProcessedNode {
                 id: n.id,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x: n.x,
                 z: n.z,
             };
@@ -1313,11 +1313,6 @@ fn is_crossing_way(tags: &HashMap<String, String>) -> bool {
     tags.get("footway").map(String::as_str) == Some("crossing")
         || tags.get("path").map(String::as_str) == Some("crossing")
         || tags.get("cycleway").map(String::as_str) == Some("crossing")
-}
-
-fn crossing_signalled(tags: &HashMap<String, String>) -> bool {
-    tags.get("crossing").map(String::as_str) == Some("traffic_signals")
-        || tags.get("crossing:signals").map(String::as_str) == Some("yes")
 }
 
 fn node_signalled(tags: &HashMap<String, String>) -> bool {

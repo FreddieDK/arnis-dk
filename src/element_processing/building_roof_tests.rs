@@ -398,6 +398,7 @@ mod slopes {
             row_runs: crate::element_processing::buildings::no_row_runs(),
             streets: None,
             eras: None,
+            bridge_decks: None,
         };
         generate_buildings(&mut editor, &way, &args, None, None, &ctx, way.id);
         editor
@@ -421,9 +422,10 @@ mod slopes {
         let _guard = crate::mapillary::facades::TEST_GLOBALS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let editor = build(3, 0, false, &[]);
+        // Two blocks of fall, less than a storey of three.
+        let editor = build(2, 0, false, &[]);
         for x in 23..46 {
-            for y in 0..3 {
+            for y in 0..2 {
                 let n = name(&editor, x, y, SOUTH);
                 assert!(PLINTHS.iter().any(|p| n.ends_with(p)), "{x},{y}: {n}");
             }
@@ -451,10 +453,12 @@ mod slopes {
             |e: &WorldEditor, x: i32| (0..6).any(|y| name(e, x, y, SOUTH).contains("glass"));
         let glazed: Vec<i32> = (22..=46).filter(|&x| below(&editor, x)).collect();
         assert!(glazed.len() >= 4, "{glazed:?}");
-        // Each basement window sits under a window of the ground floor.
+        // Each basement window sits under a ground-floor window, its glass maybe a block back.
         for &x in &glazed {
             assert!(
-                (7..12).any(|y| name(&editor, x, y, SOUTH).contains("glass")),
+                (7..12).any(|y| [SOUTH, SOUTH - 1]
+                    .iter()
+                    .any(|&z| name(&editor, x, y, z).contains("glass"))),
                 "no window above {x}"
             );
         }
@@ -614,6 +618,7 @@ fn mirrored_neighbours_build_one_shared_stack() {
             .filter(|&y| e.get_block_absolute(x, y, 14) == Some(BRICK))
             .max()
     };
+    let ridge = *a.values().max().unwrap();
     let mut shared = 0;
     for (id_a, id_b) in [(1u64, 2u64), (7, 40), (13, 99), (21, 5)] {
         let (mut ea, mut eb) = (test_editor(&xz), test_editor(&xz));
@@ -621,9 +626,73 @@ fn mirrored_neighbours_build_one_shared_stack() {
         generate_gable_chimneys(&mut eb, &b, 0, id_b, BRICK, &party_b, 1.0);
         // Both halves of the stack on the shared wall, or neither, and of one height.
         assert_eq!(column(&ea, 21), column(&eb, 22), "{id_a} {id_b}");
+        assert!(column(&ea, 21).is_none_or(|y| y == ridge + 2));
         shared += usize::from(column(&ea, 21).is_some());
     }
     assert!(shared > 0);
+}
+
+#[test]
+fn house_chimneys_show_at_most_two_blocks_under_the_cap() {
+    let xz = editor_box();
+    let free = FnvHashSet::default();
+    let walls: FnvHashSet<(i32, i32)> = (0..40).flat_map(|z| [(9, z), (24, z)]).collect();
+    // Two crest rows, one, a hip, and a small hip whose stacks can stand a cell below the ridge.
+    for (width, depth, hipped) in [(14, 8, false), (14, 9, false), (14, 9, true), (7, 7, true)] {
+        let cells = rect_cells(10, 10, width, depth);
+        let mut config = roof_config(&cells);
+        config.building_height = 8;
+        let mut roof = test_editor(&xz);
+        let surface = if hipped {
+            generate_hipped_roof(&mut roof, &cells, &config)
+        } else {
+            generate_gabled_roof(
+                &mut roof,
+                &cells,
+                &config,
+                GableProfile::Standard,
+                &RidgeFrame::grid(true),
+                None,
+            )
+        };
+        let ridge = *surface.values().max().unwrap();
+        // Each run in an empty editor, so a stack's highest block is its cap.
+        let caps = |e: &WorldEditor| -> Vec<((i32, i32), i32)> {
+            cells
+                .iter()
+                .filter_map(|&(x, z)| e.highest_block_between(x, z, 0, 400).map(|y| ((x, z), y)))
+                .collect()
+        };
+        let mut counts = [0; 3];
+        for id in 0..30u64 {
+            let mut e = test_editor(&xz);
+            generate_chimney(&mut e, &surface, BASE, 0, id, None, BRICK);
+            for (c, cap) in caps(&e) {
+                assert_eq!(cap, surface[&c] + 2, "ridge stack {id} at {c:?}");
+                counts[0] += 1;
+            }
+            if hipped {
+                continue;
+            }
+            let mut e = test_editor(&xz);
+            generate_gable_chimneys(&mut e, &surface, 0, id, BRICK, &free, 1.0);
+            for (c, cap) in caps(&e) {
+                assert_eq!(cap, ridge + 2, "gable stack {id} at {c:?}");
+                counts[1] += 1;
+            }
+            // A block more on a party wall, to clear a neighbour's roof a block higher.
+            let mut e = test_editor(&xz);
+            generate_gable_chimneys(&mut e, &surface, 0, id, BRICK, &walls, 1.0);
+            for (c, cap) in caps(&e) {
+                assert_eq!(cap, ridge + 3, "shared stack {id} at {c:?}");
+                counts[2] += 1;
+            }
+        }
+        assert!(
+            counts[0] > 0 && (hipped || counts[1] > 0 && counts[2] > 0),
+            "{counts:?}"
+        );
+    }
 }
 
 #[test]
@@ -797,4 +866,182 @@ fn a_turned_row_house_keeps_its_party_walls() {
     let (cells, party) = turned_row_house(30.0, false);
     let footprint: FnvHashSet<(i32, i32)> = cells.iter().copied().collect();
     assert!(!turned_hip_distances(&cells, &footprint, &party).1);
+}
+
+// Rows a pitch over 1:1 bares are cut from the stone of the stairs beside them.
+#[test]
+fn a_steep_tile_roof_shows_one_tile() {
+    let xz = editor_box();
+    let ring = [(10, 10), (29, 10), (29, 19), (10, 19)];
+    let cells = rect_cells(10, 10, 20, 10);
+    let way = ProcessedWay {
+        id: 1,
+        nodes: ring
+            .iter()
+            .chain(ring.first())
+            .enumerate()
+            .map(|(i, &(x, z))| ProcessedNode {
+                id: i as u64,
+                tags: Default::default(),
+                x,
+                z,
+            })
+            .collect(),
+        tags: [("building", "house"), ("roof:shape", "gabled")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    };
+    for (roof, riser) in [
+        (RED_TERRACOTTA, BRICK),
+        (BROWN_TERRACOTTA, MUD_BRICKS),
+        (GRAY_TERRACOTTA, MUD_BRICKS),
+        (WHITE_TERRACOTTA, QUARTZ_BLOCK),
+        (BLACK_TERRACOTTA, POLISHED_BLACKSTONE_BRICKS),
+    ] {
+        let mut editor = test_editor(&xz);
+        let trim = RoofTrim {
+            attic: Some(7),
+            steep_cap: true,
+            ..RoofTrim::default()
+        };
+        generate_roof(
+            &mut editor,
+            &way,
+            BASE - 1,
+            8,
+            &RoofMembrane::uniform(SMOOTH_STONE),
+            STONE_BRICKS,
+            None,
+            Some(roof),
+            RoofType::Gabled,
+            &cells,
+            0,
+            false,
+            7,
+            false,
+            None,
+            1.0,
+            None,
+            trim,
+            &[],
+        );
+        let at = |x: i32, y: i32, z: i32| editor.get_block_absolute(x, y, z).unwrap_or(AIR);
+        let mut risers = 0;
+        // Clear of the gable ends and eaves, whose fill is the wall's.
+        for x in 12..=27 {
+            for z in 11..=18 {
+                for y in BASE..top(&editor, x, z) {
+                    let bare = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        .iter()
+                        .any(|&(dx, dz)| at(x + dx, y, z + dz) == AIR);
+                    if bare && at(x, y, z) != AIR {
+                        risers += 1;
+                        assert_eq!(at(x, y, z), riser, "{roof:?}: bared fill at {x} {y} {z}");
+                    }
+                }
+            }
+        }
+        assert!(risers > 0, "the roof is no steeper than its stairs");
+    }
+}
+
+// A roof's full block is its stairs' stone, or its own where thatch or glass is the look.
+#[test]
+fn every_roofs_full_block_is_cut_like_its_stairs() {
+    let mut roofs = crate::block_palette::all_building_palette_blocks();
+    roofs.extend(
+        ROOF_POOLS
+            .iter()
+            .flat_map(|pool| pool.iter().map(|&(b, _)| b)),
+    );
+    roofs.extend([HAY_BALE, GLASS, CYAN_STAINED_GLASS]);
+    let mut cut = 0;
+    for roof in roofs {
+        let full = full_block_like_its_stairs(roof);
+        if roof_block_is_its_look(roof) {
+            assert_eq!(full, roof, "{roof:?}");
+        } else if let Some(stone) = stone_of_stairless(roof) {
+            assert_eq!(full, stone, "{roof:?}");
+        } else if let Some(stone) = stone_of_stairs(get_stair_block_for_material(roof)) {
+            assert_eq!(full, stone, "{roof:?}");
+            cut += usize::from(full != roof);
+        }
+    }
+    assert!(cut > 0);
+    assert_eq!(full_block_like_its_stairs(BROWN_TERRACOTTA), MUD_BRICKS);
+    assert_eq!(full_block_like_its_stairs(HAY_BALE), HAY_BALE);
+}
+
+// Roof storeys steepen a roof laid in one pitch; a rambling outline keeps its roof.
+#[test]
+fn an_attic_sets_the_pitch_only_over_one_pitch() {
+    let xz = editor_box();
+    let tops = |ring: &[(i32, i32)], cells: &[(i32, i32)], attic: Option<i32>| -> Vec<i32> {
+        let way = ProcessedWay {
+            id: 1,
+            nodes: ring
+                .iter()
+                .chain(ring.first())
+                .enumerate()
+                .map(|(i, &(x, z))| ProcessedNode {
+                    id: i as u64,
+                    tags: Default::default(),
+                    x,
+                    z,
+                })
+                .collect(),
+            tags: [("building", "house"), ("roof:shape", "gabled")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        let mut editor = test_editor(&xz);
+        let trim = RoofTrim {
+            attic,
+            steep_cap: true,
+            ..RoofTrim::default()
+        };
+        generate_roof(
+            &mut editor,
+            &way,
+            BASE - 1,
+            8,
+            &RoofMembrane::uniform(SMOOTH_STONE),
+            BRICK,
+            None,
+            Some(BRICK),
+            RoofType::Gabled,
+            cells,
+            0,
+            false,
+            7,
+            false,
+            None,
+            1.0,
+            None,
+            trim,
+            &[],
+        );
+        cells.iter().map(|&(x, z)| top(&editor, x, z)).collect()
+    };
+    let rise = |t: &[i32]| t.iter().max().unwrap() - t.iter().min().unwrap();
+    let rect = rect_cells(10, 10, 20, 10);
+    let box_ring = [(10, 10), (29, 10), (29, 19), (10, 19)];
+    assert_eq!(rise(&tops(&box_ring, &rect, Some(7))), 7);
+    assert!(rise(&tops(&box_ring, &rect, None)) < 7);
+    // Cut at one corner, no wing, tent or box to lay one pitch over.
+    let cut: Vec<(i32, i32)> = rect_cells(10, 10, 30, 30)
+        .into_iter()
+        .filter(|&(x, z)| x + z <= 54)
+        .collect();
+    let cut_ring = [(10, 10), (39, 10), (39, 15), (15, 39), (10, 39)];
+    assert_eq!(tops(&cut_ring, &cut, Some(7)), tops(&cut_ring, &cut, None));
+    // A corner nicked off leaves a rectangle to pitch, as it would turned.
+    let nicked: Vec<(i32, i32)> = rect_cells(10, 10, 20, 10)
+        .into_iter()
+        .filter(|&(x, z)| x + z <= 44)
+        .collect();
+    let nicked_ring = [(10, 10), (29, 10), (29, 15), (25, 19), (10, 19)];
+    assert_eq!(rise(&tops(&nicked_ring, &nicked, Some(7))), 7);
 }

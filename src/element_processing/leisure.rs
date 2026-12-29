@@ -12,7 +12,7 @@ use crate::floodfill_cache::{
 };
 use crate::osm_parser::{ProcessedElement, ProcessedMemberRole, ProcessedRelation, ProcessedWay};
 use crate::world_editor::WorldEditor;
-use rand::Rng;
+use rand::RngExt;
 use std::collections::{HashMap, HashSet};
 
 #[allow(clippy::too_many_arguments)]
@@ -253,10 +253,15 @@ fn leisure_area(
                 }
             }
 
-            // Stamp bundled playground structures (replaces the old procedural props).
-            if matches!(leisure_type.as_str(), "playground" | "recreation_ground") {
+            // Bundled playground structures; a recreation ground is a meadow or sports ground.
+            if leisure_type == "playground" {
                 let filled_area = without_holes(&filled_area, holes);
-                crate::structures::playground::scatter_playgrounds(editor, filled_area.as_slice());
+                crate::structures::playground::scatter_playgrounds(
+                    editor,
+                    filled_area.as_slice(),
+                    road_mask,
+                    building_footprints,
+                );
             }
 
             if leisure_type == "pitch" {
@@ -526,7 +531,7 @@ mod tests {
     fn coast_at_30() -> ProcessedWay {
         let node = |id, x| ProcessedNode {
             id,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x,
             z: 30,
         };

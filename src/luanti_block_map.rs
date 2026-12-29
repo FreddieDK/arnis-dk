@@ -922,10 +922,33 @@ fn to_mineclonia_node(block: Block, props: Option<&Value>) -> LuantiNode {
         533 => "mcl_copper:block_exposed_cut",
         534 => "mcl_stairs:slab_copper_weathered_cut",
         // No crimson door in mcl_doors: the dark oak one.
-        536 => "mcl_trees:wood_acacia",
-        537 => return conv_stair(props, "mcl_stairs:stair_acacia"),
-        538 => "mcl_stairs:slab_acacia",
         535 => return conv_door(props, block.id(), "dark_oak"),
+        536 => return conv_flat(props, "mcl_panes:pane_orange_flat"),
+        537 => return conv_flat(props, "mcl_panes:pane_yellow_flat"),
+        538 => return conv_flat(props, "mcl_panes:pane_red_flat"),
+        539 => return conv_flat(props, "mcl_panes:pane_black_flat"),
+        540 => return conv_flat(props, "mcl_panes:pane_green_flat"),
+        // No candles in Mineclonia: the small lantern, and embers for a campfire.
+        541 | 542 => "mcl_lanterns:lantern_floor",
+        543 => "mcl_nether:magma",
+        544 => "mcl_trees:wood_pale_oak",
+        545 => "mcl_core:bone_block",
+        546 => "mcl_trees:bark_stripped_birch",
+        547 => "mcl_trees:bark_mangrove",
+        548 => "mcl_walls:mudbrick",
+        549 => {
+            return LuantiNode {
+                name: "mcl_colorblocks:glazed_terracotta_brown",
+                param2: facing_to_facedir(prop_str(props, "facing").unwrap_or("north")),
+            }
+        }
+        550 => "mcl_flowers:allium",
+        551 => return conv_flat(props, "mcl_panes:pane_silver_flat"),
+        552 => return conv_flat(props, "mcl_panes:pane_brown_flat"),
+        // Arnis-DK.
+        1000 => "mcl_trees:wood_acacia",
+        1001 => return conv_stair(props, "mcl_stairs:stair_acacia"),
+        1002 => "mcl_stairs:slab_acacia",
         _ => "mcl_core:stone",
     };
     LuantiNode {
@@ -1096,7 +1119,7 @@ mod tests {
     #[test]
     fn every_block_maps_to_a_mineclonia_node() {
         let mut unmapped = Vec::new();
-        for id in 0..=u16::MAX {
+        for id in 0..crate::block_definitions::FIRST_DRAWN_ID {
             let block = Block::from_raw_id(id);
             let Some(name) = block.try_name() else {
                 continue;

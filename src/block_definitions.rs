@@ -90,7 +90,44 @@ impl BlockWithProperties {
     }
 }
 
+/// The first id of the blocks a drawing names beyond the table; every table id lies below.
+pub const FIRST_DRAWN_ID: u16 = 0x8000;
+/// Most blocks beyond the table one process names.
+const MAX_DRAWN: usize = 4096;
+static DRAWN: std::sync::RwLock<Vec<&'static str>> = std::sync::RwLock::new(Vec::new());
+
+fn drawn_name(id: u16) -> Option<&'static str> {
+    let at = usize::from(id.checked_sub(FIRST_DRAWN_ID)?);
+    let drawn = DRAWN.read().unwrap_or_else(|e| e.into_inner());
+    drawn.get(at).copied()
+}
+
 impl Block {
+    /// A block the table lacks by its name in the game: only a Java world writes it.
+    pub(crate) fn drawn(name: &str) -> Option<Block> {
+        let mut drawn = DRAWN.write().unwrap_or_else(|e| e.into_inner());
+        let at = match drawn.iter().position(|n| *n == name) {
+            Some(at) => at,
+            None if drawn.len() < MAX_DRAWN => {
+                drawn.push(Box::leak(name.to_string().into_boxed_str()));
+                drawn.len() - 1
+            }
+            None => return None,
+        };
+        Some(Block::new(FIRST_DRAWN_ID + at as u16))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_drawn(name: &str) -> bool {
+        let drawn = DRAWN.read().unwrap_or_else(|e| e.into_inner());
+        drawn.contains(&name)
+    }
+
+    /// Whether the block is one a drawing named beyond the table.
+    pub(crate) fn beyond_table(&self) -> bool {
+        self.id >= FIRST_DRAWN_ID
+    }
+
     /// Ids are internal only. A section whose blocks all have ids below 256
     /// stores one byte per block; a single higher id moves the whole section
     /// to the larger, slower paletted form. So the blocks placed most often,
@@ -632,10 +669,30 @@ impl Block {
             533 => "waxed_exposed_copper_grate",
             534 => "waxed_weathered_cut_copper_slab",
             535 => "crimson_door",
-            536 => "acacia_planks",
-            537 => "acacia_stairs",
-            538 => "acacia_slab",
-            _ => return None,
+            536 => "orange_stained_glass_pane",
+            537 => "yellow_stained_glass_pane",
+            538 => "red_stained_glass_pane",
+            539 => "black_stained_glass_pane",
+            540 => "green_stained_glass_pane",
+            541 => "candle",
+            542 => "red_candle",
+            543 => "campfire",
+            544 => "pale_oak_planks",
+            // Building entry blocks, so every output format takes their drawings.
+            545 => "bone_block",
+            546 => "stripped_birch_wood",
+            547 => "mangrove_wood",
+            548 => "mud_brick_wall",
+            549 => "brown_glazed_terracotta",
+            550 => "potted_allium",
+            551 => "light_gray_stained_glass_pane",
+            552 => "brown_stained_glass_pane",
+            // Arnis-DK's own blocks, far above the numbers Arnis gives out, so a merge
+            // never meets them.
+            1000 => "acacia_planks",
+            1001 => "acacia_stairs",
+            1002 => "acacia_slab",
+            _ => return drawn_name(self.id),
         })
         // Block ids are u16 handles; keep the name and property tables in sync
         // when assigning a new one.
@@ -1180,28 +1237,39 @@ pub fn intern_props(value: Value) -> Arc<Value> {
     if !map.values().all(|v| matches!(v, Value::String(_))) {
         return Arc::new(value);
     }
-    let mut state: Vec<(&str, &str)> = map
-        .iter()
-        .filter_map(|(k, v)| match v {
-            Value::String(s) => Some((k.as_str(), s.as_str())),
-            _ => None,
-        })
-        .collect();
+    let mut state: Vec<(&str, &str)> = Vec::with_capacity(map.len());
+    state.extend(map.iter().filter_map(|(k, v)| match v {
+        Value::String(s) => Some((k.as_str(), s.as_str())),
+        _ => None,
+    }));
     state.sort_unstable();
-    let key: String = state.iter().flat_map(|(k, v)| [*k, "=", *v, ";"]).collect();
-    let shard = key
-        .bytes()
-        .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
-    let mut shard = STATES[shard % SHARDS]
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if let Some(live) = shard.states.get(&key).and_then(Weak::upgrade) {
-        return live;
+    // Built in a buffer kept per thread; only a state seen for the first time keeps a copy.
+    thread_local! {
+        static KEY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     }
-    shard.sweep_if_due();
-    let state = Arc::new(value);
-    shard.states.insert(key, Arc::downgrade(&state));
-    state
+    let shard = KEY.with_borrow_mut(|key| {
+        key.clear();
+        for (k, v) in &state {
+            key.push_str(k);
+            key.push('=');
+            key.push_str(v);
+            key.push(';');
+        }
+        key.bytes()
+            .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize))
+    });
+    KEY.with_borrow(|key| {
+        let mut shard = STATES[shard % SHARDS]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(live) = shard.states.get(key.as_str()).and_then(Weak::upgrade) {
+            return live;
+        }
+        shard.sweep_if_due();
+        let state = Arc::new(value);
+        shard.states.insert(key.clone(), Arc::downgrade(&state));
+        state
+    })
 }
 
 /// One slice of the `intern_props` table.
@@ -1623,6 +1691,23 @@ pub const WAXED_EXPOSED_COPPER_DOOR: Block = Block::new(532);
 pub const WAXED_EXPOSED_COPPER_GRATE: Block = Block::new(533);
 pub const WAXED_WEATHERED_CUT_COPPER_SLAB: Block = Block::new(534);
 pub const CRIMSON_DOOR: Block = Block::new(535);
+pub const ORANGE_STAINED_GLASS_PANE: Block = Block::new(536);
+pub const YELLOW_STAINED_GLASS_PANE: Block = Block::new(537);
+pub const RED_STAINED_GLASS_PANE: Block = Block::new(538);
+pub const BLACK_STAINED_GLASS_PANE: Block = Block::new(539);
+pub const GREEN_STAINED_GLASS_PANE: Block = Block::new(540);
+pub const CANDLE: Block = Block::new(541);
+pub const RED_CANDLE: Block = Block::new(542);
+pub const CAMPFIRE: Block = Block::new(543);
+pub const PALE_OAK_PLANKS: Block = Block::new(544);
+pub const BONE_BLOCK: Block = Block::new(545);
+pub const STRIPPED_BIRCH_WOOD: Block = Block::new(546);
+pub const MANGROVE_WOOD: Block = Block::new(547);
+pub const MUD_BRICK_WALL: Block = Block::new(548);
+pub const BROWN_GLAZED_TERRACOTTA: Block = Block::new(549);
+pub const POTTED_ALLIUM: Block = Block::new(550);
+pub const LIGHT_GRAY_STAINED_GLASS_PANE: Block = Block::new(551);
+pub const BROWN_STAINED_GLASS_PANE: Block = Block::new(552);
 pub const ORANGE_CONCRETE: Block = Block::new(145);
 pub const REDSTONE_LAMP: Block = Block::new(218);
 // Reuses the retired open-trapdoor slot.
@@ -1753,9 +1838,9 @@ pub const MANGROVE_PLANKS: Block = Block::new(488);
 pub const MANGROVE_STAIRS: Block = Block::new(489);
 pub const MANGROVE_SLAB: Block = Block::new(490);
 // Arnis-DK: the orange of Danish clay tile (`buildings::TILE_BRIGHT`).
-pub const ACACIA_PLANKS: Block = Block::new(536);
-pub const ACACIA_STAIRS: Block = Block::new(537);
-pub const ACACIA_SLAB: Block = Block::new(538);
+pub const ACACIA_PLANKS: Block = Block::new(1000);
+pub const ACACIA_STAIRS: Block = Block::new(1001);
+pub const ACACIA_SLAB: Block = Block::new(1002);
 pub const DEEPSLATE_TILE_STAIRS: Block = Block::new(491);
 pub const NETHER_BRICK_SLAB: Block = Block::new(492);
 pub const WAXED_OXIDIZED_CUT_COPPER_SLAB: Block = Block::new(493);
@@ -1908,6 +1993,7 @@ pub fn get_stair_block_for_material(material: Block) -> Block {
         ACACIA_PLANKS => ACACIA_STAIRS,
         CHERRY_PLANKS => CHERRY_STAIRS,
         BIRCH_PLANKS => SMOOTH_SANDSTONE_STAIRS,
+        PALE_OAK_PLANKS => SMOOTH_QUARTZ_STAIRS,
         OAK_PLANKS => OAK_STAIRS,
         SPRUCE_PLANKS => SPRUCE_STAIRS,
         DARK_OAK_PLANKS => DARK_OAK_STAIRS,
@@ -2006,6 +2092,7 @@ pub fn get_slab_block_for_material(material: Block) -> Block {
         ACACIA_PLANKS => ACACIA_SLAB,
         CHERRY_PLANKS => CHERRY_SLAB,
         BIRCH_PLANKS => CUT_SANDSTONE_SLAB,
+        PALE_OAK_PLANKS => SMOOTH_QUARTZ_SLAB,
         SANDSTONE | SMOOTH_SANDSTONE => STONE_BLOCK_SLAB,
         _ => STONE_BRICK_SLAB,
     }
@@ -2116,20 +2203,20 @@ pub static FLOOR_BLOCK_OPTIONS: [Block; 8] = [
 
 // Random floor block selection (non-deterministic, for backwards compatibility)
 pub fn get_random_floor_block() -> Block {
-    use rand::Rng;
+    use rand::RngExt;
     let mut rng = rand::rng();
     FLOOR_BLOCK_OPTIONS[rng.random_range(0..FLOOR_BLOCK_OPTIONS.len())]
 }
 
 /// Deterministic floor block selection using provided RNG
-pub fn get_floor_block_with_rng(rng: &mut impl rand::Rng) -> Block {
+pub fn get_floor_block_with_rng(rng: &mut impl rand::RngExt) -> Block {
     FLOOR_BLOCK_OPTIONS[rng.random_range(0..FLOOR_BLOCK_OPTIONS.len())]
 }
 
 // Wall of an untyped building where no regional palette applies. Plain
 // masonry, render and concrete only: nether, end and blackstone blocks read as
 // fantasy, light blue terracotta as a painted toy.
-pub fn get_fallback_building_block(rng: &mut impl rand::Rng) -> Block {
+pub fn get_fallback_building_block(rng: &mut impl rand::RngExt) -> Block {
     let fallback_options = [
         BRICK,
         BROWN_CONCRETE,
@@ -2155,7 +2242,7 @@ pub fn get_fallback_building_block(rng: &mut impl rand::Rng) -> Block {
 }
 
 // Function to get a random castle wall block
-pub fn get_castle_wall_block(rng: &mut impl rand::Rng) -> Block {
+pub fn get_castle_wall_block(rng: &mut impl rand::RngExt) -> Block {
     let castle_wall_options = [
         STONE_BRICKS,
         CHISELED_STONE_BRICKS,
@@ -2172,7 +2259,7 @@ pub fn get_castle_wall_block(rng: &mut impl rand::Rng) -> Block {
 }
 
 /// Maps an OSM building:material to a wall block, or None if unrecognized.
-pub fn get_wall_block_for_material(material: &str, rng: &mut impl rand::Rng) -> Option<Block> {
+pub fn get_wall_block_for_material(material: &str, rng: &mut impl rand::RngExt) -> Option<Block> {
     let normalized: String = material
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
@@ -2299,7 +2386,7 @@ pub const HALF_TIMBER_INFILL: [Block; 20] = [
 pub const THATCH: Block = ANDESITE;
 
 /// Maps an OSM roof:material to a roof block, or None if unrecognized.
-pub fn get_roof_block_for_material(material: &str, rng: &mut impl rand::Rng) -> Option<Block> {
+pub fn get_roof_block_for_material(material: &str, rng: &mut impl rand::RngExt) -> Option<Block> {
     let normalized: String = material
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
@@ -2385,8 +2472,8 @@ pub fn get_roof_block_for_material(material: &str, rng: &mut impl rand::Rng) -> 
 #[cfg(test)]
 mod material_tests {
     use super::*;
+    use rand::rngs::ChaCha8Rng;
     use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
 
     fn rng() -> ChaCha8Rng {
         ChaCha8Rng::seed_from_u64(1)
@@ -2636,7 +2723,7 @@ mod material_tests {
 
         // Every named block can flow through the material -> stair/slab/wall
         // derivations, so walk the whole assigned id space rather than a sample.
-        for id in 0..=u16::MAX {
+        for id in 0..crate::block_definitions::FIRST_DRAWN_ID {
             let material = Block::from_raw_id(id);
             if material.try_name().is_none() {
                 continue;

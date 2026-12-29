@@ -697,7 +697,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, &(x, z))| ProcessedNode {
                     id: i as u64,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                     x,
                     z,
                 })
@@ -789,7 +789,7 @@ mod tests {
             .enumerate()
             .map(|(i, &(x, z))| ProcessedNode {
                 id: i as u64,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x,
                 z,
             })
@@ -872,7 +872,7 @@ mod tests {
             .enumerate()
             .map(|(i, &(x, z))| ProcessedNode {
                 id: i as u64,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x,
                 z,
             })
@@ -921,7 +921,7 @@ mod tests {
             .enumerate()
             .map(|(i, &(x, z))| ProcessedNode {
                 id: i as u64,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x,
                 z,
             })

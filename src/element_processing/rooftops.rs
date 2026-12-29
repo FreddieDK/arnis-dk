@@ -16,7 +16,7 @@ use crate::element_processing::buildings::{
 use crate::element_processing::connected_blocks::place_connected;
 use crate::osm_parser::ArchEra;
 use crate::world_editor::WorldEditor;
-use rand::Rng;
+use rand::RngExt;
 
 /// What a flat roof is covered in: a field block with low-frequency patches of
 /// a second tone and the odd rectangular repair, like a membrane laid in sheets
@@ -196,7 +196,7 @@ fn regional_membrane_shares(materials: MaterialRegion) -> Option<&'static [(usiz
         R::Japan => &[(LIGHT, 50), (GREY, 40), (WHITE, 10)],
         R::SubSaharanAfrica => &[(LIGHT, 30), (GREY, 30), (DUSTY, 25), (STAINED, 15)],
         R::LatinAmerica => &[(CLAY, 30), (WHITE, 25), (LIGHT, 27), (GREY, 18)],
-        R::SouthernCone => &[(CLAY, 20), (LIGHT, 35), (GREY, 30), (WHITE, 15)],
+        R::SouthernCone | R::Chile => &[(CLAY, 20), (LIGHT, 35), (GREY, 30), (WHITE, 15)],
         R::Australasia => &[(LIGHT, 35), (GREY, 35), (WHITE, 30)],
         _ => return None,
     })
@@ -635,7 +635,7 @@ pub(crate) fn fit_out_roof(editor: &mut WorldEditor, deck: &mut RoofDeck, brief:
     let penthouse =
         tower && rng.random_bool(penthouse_share) && place_penthouse(editor, deck, brief);
 
-    // Stair and lift bulkheads from about four storeys, else a roof hatch.
+    // Stair and lift bulkheads from 15 m, where lifts begin (five storeys of flats), else a hatch.
     let mut bulkhead_top: Option<(i32, i32, i32)> = None;
     if !penthouse {
         let bulkhead_share = if na {
@@ -645,7 +645,7 @@ pub(crate) fn fit_out_roof(editor: &mut WorldEditor, deck: &mut RoofDeck, brief:
         } else {
             0.8
         };
-        if brief.storeys() >= 4 && usable >= 24 && rng.random_bool(bulkhead_share) {
+        if brief.height >= brief.scaled(15) && usable >= 24 && rng.random_bool(bulkhead_share) {
             let pair = usable >= 500 && rng.random_bool(0.5);
             let big = usable >= 400;
             let (len, wide) = if big { (5, 4) } else { (4, 3) };
@@ -1001,7 +1001,7 @@ fn place_props(editor: &mut WorldEditor, block: BlockWithProperties, x: i32, y: 
 }
 
 /// Bulkheads are clad like the building when it is masonry, else rendered grey.
-fn bulkhead_wall(wall: Block, rng: &mut impl Rng) -> Block {
+fn bulkhead_wall(wall: Block, rng: &mut impl RngExt) -> Block {
     if !is_glass(wall) && rng.random_bool(0.55) {
         wall
     } else {
@@ -1160,7 +1160,7 @@ fn place_condenser(
     (w, d): (i32, i32),
     body: Block,
     tall: bool,
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
 ) {
     let y1 = deck.surface_y + 1;
     let body_h = if tall { 2 } else { 1 };
@@ -1194,7 +1194,7 @@ fn place_small_unit(
     editor: &mut WorldEditor,
     deck: &mut RoofDeck,
     (x, z): (i32, i32),
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
 ) {
     let y1 = deck.surface_y + 1;
     let facing = ["north", "south", "east", "west"][rng.random_range(0..4)];
@@ -1269,7 +1269,9 @@ fn home_water(brief: &RooftopBrief) -> Option<(HomeWater, f64)> {
     }
     match brief.materials {
         MaterialRegion::LatinAmerica => Some((HomeWater::Tank { blue_too: true }, 0.7)),
-        MaterialRegion::SouthernCone => Some((HomeWater::Tank { blue_too: false }, 0.4)),
+        MaterialRegion::SouthernCone | MaterialRegion::Chile => {
+            Some((HomeWater::Tank { blue_too: false }, 0.4))
+        }
         MaterialRegion::SouthAsia | MaterialRegion::SubSaharanAfrica => {
             Some((HomeWater::Tank { blue_too: false }, 0.6))
         }
@@ -1334,7 +1336,7 @@ fn place_vent(
     deck: &mut RoofDeck,
     (x, z): (i32, i32),
     pipes_only: bool,
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
 ) {
     let y1 = deck.surface_y + 1;
     match rng.random_range(0..if pipes_only { 3 } else { 6 }) {

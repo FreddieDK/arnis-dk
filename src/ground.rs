@@ -54,6 +54,8 @@ pub struct Ground {
     ground_level: i32,
     elevation_data: Option<ElevationData>,
     land_cover: Option<LandCoverData>,
+    /// Water along the area's border as the One World margin saw it, before the crop.
+    water_rim: Option<Arc<crate::water_depth::WaterRim>>,
     /// `None` when the option is off or the fetch failed, which restores the
     /// land-cover-only behaviour.
     canopy: Option<CanopyData>,
@@ -66,6 +68,8 @@ pub struct Ground {
     rotation_mask: Option<RotationMask>,
     /// Minecraft Y at/above which terrain is snow-capped; `i32::MAX` disables it.
     snow_threshold_y: i32,
+    /// Metres below the snow line where alpine ground starts.
+    alpine_band_m: f64,
     /// Climate at the bbox center, driving arid/polar surface palettes and biomes.
     climate: crate::climate::Climate,
     /// Set by `--climate-mode per-position`; `None` reads `climate` everywhere.
@@ -379,7 +383,7 @@ impl FetchPlan {
 /// Climatic snow line in metres by absolute latitude, piecewise-linear through
 /// the cited anchors: equator 4500, subtropics (25 deg) 5700, mid-latitudes
 /// (46 deg) 3000, poles 0. Source: Wikipedia "Snow line".
-fn snow_line_meters(lat_deg: f64) -> f64 {
+fn latitude_snow_line(lat_deg: f64) -> f64 {
     let a = lat_deg.abs().min(90.0);
     if a <= 25.0 {
         4500.0 + (5700.0 - 4500.0) * (a / 25.0)
@@ -393,8 +397,28 @@ fn snow_line_meters(lat_deg: f64) -> f64 {
 /// Minecraft Y threshold for the snow line at this latitude, inverting the
 /// affine metre->Y scaling. Returns `i32::MAX` (never) / `i32::MIN` (always)
 /// for the flat-terrain extremes.
-fn snow_threshold_for(ed: &ElevationData, lat_deg: f64, ground_level: i32) -> i32 {
-    let snowline = snow_line_meters(lat_deg);
+/// Snow line in metres at a point: the latitude curve, lowered where the climate grid
+/// puts it lower, as it does where cool summers or heavy snowfall keep glaciers low.
+/// The grid's summer rule fits no tropical mountain, so it fades out below 30 degrees.
+fn snow_line_meters(lat_deg: f64, lon_deg: f64) -> f64 {
+    let by_lat = latitude_snow_line(lat_deg);
+    let Some(climate) = crate::climate::climatic_snow_line_m(lat_deg, lon_deg) else {
+        return by_lat;
+    };
+    let weight = ((lat_deg.abs() - 20.0) / 10.0).clamp(0.0, 1.0);
+    by_lat + weight * (climate.clamp(0.0, by_lat) - by_lat)
+}
+
+/// Metres below the snow line where alpine ground starts: down to the treeline, within
+/// 500 and 1000 metres of the snow line.
+fn alpine_band_meters(lat_deg: f64, lon_deg: f64, snow_line_m: f64) -> f64 {
+    crate::climate::tree_line_m(lat_deg, lon_deg)
+        .map_or(crate::ground_decoration::ALPINE_BAND_METRES, |tree| {
+            (snow_line_m - tree).clamp(500.0, crate::ground_decoration::ALPINE_BAND_METRES)
+        })
+}
+
+fn snow_threshold_for(ed: &ElevationData, snowline: f64, ground_level: i32) -> i32 {
     if ed.blocks_per_meter <= 0.0 {
         return if ed.min_height_m >= snowline {
             i32::MIN
@@ -407,6 +431,16 @@ fn snow_threshold_for(ed: &ElevationData, lat_deg: f64, ground_level: i32) -> i3
         ..ed.affine()
     };
     affine.y_for_metres(snowline).round() as i32
+}
+
+/// The water rim of an area, read from its land cover before the margin is cropped.
+fn water_rim_before_crop(
+    lc: &LandCoverData,
+    pad: usize,
+    width: usize,
+    height: usize,
+) -> Option<Arc<crate::water_depth::WaterRim>> {
+    crate::water_depth::WaterRim::from_padded(&lc.grid, pad, width, height).map(Arc::new)
 }
 
 impl Ground {
@@ -431,8 +465,10 @@ impl Ground {
             world_height: 0,
             rotation_mask: None,
             snow_threshold_y: i32::MAX,
+            alpine_band_m: crate::ground_decoration::ALPINE_BAND_METRES,
             climate: crate::climate::Climate::Temperate,
             climate_field: None,
+            water_rim: None,
             body: CelestialBody::Earth,
             ecoregions: None,
             winter: false,
@@ -484,8 +520,10 @@ impl Ground {
             }
         }
         let (world_w, world_h) = plan.final_dims;
+        let mut water_rim = None;
         if plan.pad > 0 {
             if let Some(lc) = land_cover.as_mut() {
+                water_rim = water_rim_before_crop(lc, plan.pad, world_w, world_h);
                 lc.crop(plan.pad, plan.pad, world_w, world_h);
             }
             if let Some(c) = canopy.as_mut() {
@@ -498,12 +536,14 @@ impl Ground {
             ground_level,
             elevation_data: None,
             land_cover,
+            water_rim,
             canopy,
             survey: None,
             world_width: world_w,
             world_height: world_h,
             rotation_mask: None,
             snow_threshold_y: i32::MAX,
+            alpine_band_m: crate::ground_decoration::ALPINE_BAND_METRES,
             climate: crate::climate::Climate::classify(frame.anchor.as_ref().unwrap_or(bbox)),
             climate_field: None,
             body: CelestialBody::Earth,
@@ -533,8 +573,10 @@ impl Ground {
             world_height,
             rotation_mask: None,
             snow_threshold_y: i32::MAX,
+            alpine_band_m: crate::ground_decoration::ALPINE_BAND_METRES,
             climate: crate::climate::Climate::Temperate,
             climate_field: None,
+            water_rim: None,
             body: CelestialBody::Earth,
             ecoregions: None,
             winter: false,
@@ -568,8 +610,10 @@ impl Ground {
             world_height,
             rotation_mask: None,
             snow_threshold_y: i32::MAX,
+            alpine_band_m: crate::ground_decoration::ALPINE_BAND_METRES,
             climate: crate::climate::Climate::Temperate,
             climate_field: None,
+            water_rim: None,
             body: CelestialBody::Earth,
             ecoregions: None,
             winter: false,
@@ -626,8 +670,10 @@ impl Ground {
             world_height,
             rotation_mask: None,
             snow_threshold_y: i32::MAX,
+            alpine_band_m: crate::ground_decoration::ALPINE_BAND_METRES,
             climate: crate::climate::Climate::Temperate,
             climate_field: None,
+            water_rim: None,
             body: CelestialBody::Earth,
             ecoregions: None,
             winter: false,
@@ -664,10 +710,13 @@ impl Ground {
         let requested_bbox = *bbox;
         let bbox = &plan.bbox;
         let (world_w, world_h, grid_w, grid_h) = plan.dims;
-        // Canopy needs neither of the other two, so it downloads behind both.
+        // Canopy needs neither of the other two, so it downloads beside both. The elevation
+        // waits for it only where its source counts treetops as ground.
         std::thread::scope(|scope| {
-            let canopy_job = canopy_height
-                .then(|| scope.spawn(|| canopy::fetch_canopy_data(bbox, grid_w, grid_h)));
+            let mut canopy_job = canopy::CanopyJob::new(
+                canopy_height
+                    .then(|| scope.spawn(|| canopy::fetch_canopy_data(bbox, grid_w, grid_h))),
+            );
             let mut land_cover = if body.is_earth() {
                 let lc = land_cover::fetch_land_cover_data(bbox, grid_w, grid_h, plan.m_per_cell);
                 if lc.is_some() {
@@ -725,6 +774,7 @@ impl Ground {
                 (world_w, world_h, grid_w, grid_h),
                 frame.affine,
                 peaks,
+                &mut canopy_job,
                 (frame.pad_blocks > 0).then_some(crate::elevation::Seam {
                     pad: plan.pad,
                     origin: plan.origin,
@@ -733,15 +783,18 @@ impl Ground {
                 Ok(mut elevation_data) => {
                     let at = frame.anchor.as_ref().unwrap_or(&requested_bbox);
                     let lat = (at.min().lat() + at.max().lat()) / 2.0;
+                    let lon = (at.min().lng() + at.max().lng()) / 2.0;
+                    let snow_line_m = snow_line_meters(lat, lon);
                     // Must use the base the scaler actually settled on: snow_threshold_for
                     // inverts that exact affine, so a mismatched base misplaces every snow cap.
                     let base = elevation_data.ground_level;
                     let snow_threshold_y = if body.is_earth() {
-                        snow_threshold_for(&elevation_data, lat, base)
+                        snow_threshold_for(&elevation_data, snow_line_m, base)
                     } else {
                         i32::MAX
                     };
-                    let mut canopy = canopy_job.and_then(|h| h.join().ok()).flatten();
+                    let alpine_band_m = alpine_band_meters(lat, lon, snow_line_m);
+                    let mut canopy = canopy_job.into_data();
                     // Providers sample equal latitude steps.
                     match &plan.layout {
                         GridLayout::AsFetched => {}
@@ -766,9 +819,11 @@ impl Ground {
                         }
                     }
                     let (final_w, final_h) = plan.final_dims;
+                    let mut water_rim = None;
                     if plan.pad > 0 {
                         elevation_data.crop(plan.pad, plan.pad, final_w, final_h);
                         if let Some(lc) = land_cover.as_mut() {
+                            water_rim = water_rim_before_crop(lc, plan.pad, final_w, final_h);
                             lc.crop(plan.pad, plan.pad, final_w, final_h);
                         }
                         if let Some(c) = canopy.as_mut() {
@@ -781,12 +836,14 @@ impl Ground {
                         ground_level: base,
                         elevation_data: Some(elevation_data),
                         land_cover,
+                        water_rim,
                         canopy,
                         survey: None,
                         world_width: final_w,
                         world_height: final_h,
                         rotation_mask: None,
                         snow_threshold_y,
+                        alpine_band_m,
                         climate: crate::climate::Climate::classify(
                             frame.anchor.as_ref().unwrap_or(&requested_bbox),
                         ),
@@ -816,7 +873,7 @@ impl Ground {
                     // Land cover we already fetched is discarded since it has no
                     // elevation grid to align against.
                     // Still has to be collected before the scope can close.
-                    drop(canopy_job.and_then(|h| h.join().ok()));
+                    drop(canopy_job.into_data());
                     Self {
                         elevation_enabled: false,
                         extended_ceiling: false,
@@ -829,10 +886,12 @@ impl Ground {
                         world_height: 0,
                         rotation_mask: None,
                         snow_threshold_y: i32::MAX,
+                        alpine_band_m: crate::ground_decoration::ALPINE_BAND_METRES,
                         climate: crate::climate::Climate::classify(
                             frame.anchor.as_ref().unwrap_or(&requested_bbox),
                         ),
                         climate_field: None,
+                        water_rim: None,
                         body,
                         ecoregions: body
                             .is_earth()
@@ -853,6 +912,11 @@ impl Ground {
     #[inline(always)]
     pub fn snow_threshold_y(&self) -> i32 {
         self.snow_threshold_y
+    }
+
+    /// Metres below the snow line where alpine ground starts.
+    pub fn alpine_band_m(&self) -> f64 {
+        self.alpine_band_m
     }
 
     /// Climate at the bbox center (Temperate keeps the existing surface/biome behaviour).
@@ -941,6 +1005,11 @@ impl Ground {
     #[inline(always)]
     pub fn has_land_cover(&self) -> bool {
         self.land_cover.is_some()
+    }
+
+    /// Water along the area's border as the One World margin saw it.
+    pub fn water_rim(&self) -> Option<&crate::water_depth::WaterRim> {
+        self.water_rim.as_deref()
     }
 
     /// Returns whether canopy height data is available.
@@ -1175,6 +1244,71 @@ impl Ground {
             }
             None => mark_inland_water(lc, world_width, world_height, elements, xzbbox, channels),
         }
+    }
+
+    /// Return ESA water no OSM water accounts for to land where OSM maps streets and buildings.
+    pub fn drop_unmapped_water(
+        &mut self,
+        elements: &[ProcessedElement],
+        xzbbox: &XZBBox,
+        scale: f64,
+        channel_width_cap: Option<i32>,
+    ) {
+        let (world_width, world_height) = self.world_dims();
+        let Ground {
+            land_cover,
+            elevation_data,
+            roads_at_grade,
+            ..
+        } = self;
+        let Some(lc) = land_cover.as_mut() else {
+            return;
+        };
+        let channels = crate::element_processing::waterways::ChannelShape {
+            scale,
+            width_cap: channel_width_cap,
+            roads_at_grade: roads_at_grade.as_ref(),
+        };
+        let terrain = elevation_data
+            .as_mut()
+            .map(|d| (d.heights.as_mut_slice(), d.blocks_per_meter));
+        crate::land_cover::unmapped_water::drop_unmapped_water(
+            lc,
+            terrain,
+            world_width,
+            world_height,
+            elements,
+            xzbbox,
+            scale,
+            channels,
+        );
+    }
+
+    /// Set ESA water in mapped fountains and reflecting pools at the ground around them.
+    pub fn level_walled_basins(
+        &mut self,
+        elements: &[ProcessedElement],
+        xzbbox: &XZBBox,
+        args: &crate::args::Args,
+    ) {
+        let (world_width, world_height) = self.world_dims();
+        let Ground {
+            land_cover,
+            elevation_data,
+            ..
+        } = self;
+        let (Some(lc), Some(data)) = (land_cover.as_mut(), elevation_data.as_mut()) else {
+            return;
+        };
+        crate::land_cover::walled_basins::level_walled_basins(
+            lc,
+            (data.heights.as_mut_slice(), data.blocks_per_meter),
+            world_width,
+            world_height,
+            elements,
+            xzbbox,
+            &|kind, id| crate::landmarks::builds(args, kind, id),
+        );
     }
 
     /// Trim ESA water back to land where OSM shows roads, buildings or its own shoreline.
@@ -1926,10 +2060,14 @@ fn fetch_survey(args: &Args, bbox: &LLBBox) -> Option<crate::survey::SurveyData>
     };
     let frame = GroundFrame::from_args(args, bbox);
     let plan = frame.fetch_plan(bbox, args.scale);
+    // Arnis-DK: the laser's grids are not laid on a UTM frame's blocks (`GridLayout::Blocks`).
+    if matches!(plan.layout, GridLayout::Blocks { .. }) {
+        println!("Laser data off: a world in UTM zone 32 does not use it");
+        return None;
+    }
     let (grid_w, grid_h) = plan.grid_dims();
     let mut survey =
         crate::survey::fetch_survey_data(&plan.bbox, grid_w, grid_h, args.lidar_max_mb, features)?;
-    // Laser data is off in a One World, the only place the UTM frame is used.
     if matches!(plan.layout, GridLayout::MercatorRows) {
         survey.remap_rows_to_mercator(plan.bbox.max().lat(), plan.bbox.min().lat());
     }
@@ -2321,10 +2459,6 @@ pub fn settle_build_height(
                  (Bedrock 1.21.120+).{instead}"
             );
         }
-        crate::progress::emit_gui_progress_update(
-            crate::progress::MESSAGE_ONLY,
-            "Extended build height: this area needs more room than vanilla Minecraft has",
-        );
     }
     let Some(dir) = new_java_world else {
         return Ok(());
@@ -2336,12 +2470,13 @@ pub fn settle_build_height(
         crate::world_editor::min_y(),
         crate::world_editor::world_max_y(),
     );
-    crate::world_utils::install_tall_datapack(dir, min_y, max_y)
+    crate::world_utils::install_tall_datapack(dir, min_y, max_y, args.mc_version)
         .map_err(|e| format!("Failed to install tall-world datapack: {e}"))?;
     println!(
-        "Note: added the tall-world datapack for Y {min_y} to {max_y} (Minecraft 1.21.4+). The \
+        "Note: added the tall-world datapack for Y {min_y} to {max_y} (Minecraft {}+). The \
          first load asks about experimental features, and the world can't be uploaded to \
-         Realms.{instead}"
+         Realms.{instead}",
+        args.mc_version.name()
     );
     Ok(())
 }
@@ -2413,8 +2548,10 @@ mod tests {
             world_height: h,
             rotation_mask: None,
             snow_threshold_y: i32::MAX,
+            alpine_band_m: crate::ground_decoration::ALPINE_BAND_METRES,
             climate: crate::climate::Climate::Temperate,
             climate_field: None,
+            water_rim: None,
             body: CelestialBody::Earth,
             ecoregions: None,
             winter: false,
@@ -2541,12 +2678,48 @@ mod tests {
 
     #[test]
     fn snow_line_follows_latitude() {
-        assert!((snow_line_meters(0.0) - 4500.0).abs() < 1.0);
-        assert!((snow_line_meters(25.0) - 5700.0).abs() < 1.0);
-        assert!((snow_line_meters(46.0) - 3000.0).abs() < 1.0);
-        assert!(snow_line_meters(90.0).abs() < 1.0);
+        assert!((latitude_snow_line(0.0) - 4500.0).abs() < 1.0);
+        assert!((latitude_snow_line(25.0) - 5700.0).abs() < 1.0);
+        assert!((latitude_snow_line(46.0) - 3000.0).abs() < 1.0);
+        assert!(latitude_snow_line(90.0).abs() < 1.0);
         // Symmetric across the equator.
-        assert_eq!(snow_line_meters(-46.0), snow_line_meters(46.0));
+        assert_eq!(latitude_snow_line(-46.0), latitude_snow_line(46.0));
+    }
+
+    #[test]
+    fn climate_lowers_the_snow_line_where_summers_are_cool() {
+        // Central Alps and the dry Rockies keep the latitude curve.
+        for (lat, lon) in [(46.45, 8.05), (45.85, 6.9), (40.05, -105.6)] {
+            let line = snow_line_meters(lat, lon);
+            assert!(
+                (line - latitude_snow_line(lat)).abs() < 60.0,
+                "{lat},{lon}: {line}"
+            );
+        }
+        // Maritime ranges come down to roughly where their glaciers turn to firn.
+        for (lat, lon, from, to) in [
+            (58.6, -134.4, 900.0, 1500.0),
+            (-43.6, 170.2, 1800.0, 2600.0),
+            (64.1, -16.6, 900.0, 1500.0),
+            (-46.9, -73.5, 800.0, 1500.0),
+        ] {
+            let line = snow_line_meters(lat, lon);
+            assert!((from..to).contains(&line), "{lat},{lon}: {line}");
+        }
+        // Never above the latitude curve, and tropical mountains keep it.
+        assert!(snow_line_meters(47.55, 12.95) <= latitude_snow_line(47.55));
+        assert!((snow_line_meters(-3.07, 37.35) - latitude_snow_line(-3.07)).abs() < 1.0);
+    }
+
+    #[test]
+    fn alpine_ground_starts_near_the_treeline() {
+        let alps = snow_line_meters(46.45, 8.05);
+        let band = alpine_band_meters(46.45, 8.05, alps);
+        assert!((1900.0..2300.0).contains(&(alps - band)), "{}", alps - band);
+        let nz = snow_line_meters(-43.6, 170.2);
+        let band = alpine_band_meters(-43.6, 170.2, nz);
+        assert!((500.0..=1000.0).contains(&band), "{band}");
+        assert!((1200.0..1700.0).contains(&(nz - band)), "{}", nz - band);
     }
 
     #[test]
@@ -2567,11 +2740,11 @@ mod tests {
             halo: None,
             decks: Default::default(),
         };
-        // 46 deg snow line is 3000 m; at 0.1 block/m from min 0 m, ground 64 => Y 364.
-        assert_eq!(snow_threshold_for(&ed(0.0, 0.1), 46.0, 64), 364);
+        // A 3000 m snow line at 0.1 block/m from min 0 m, ground 64 => Y 364.
+        assert_eq!(snow_threshold_for(&ed(0.0, 0.1), 3000.0, 64), 364);
         // Flat terrain: never below the line, always above it.
-        assert_eq!(snow_threshold_for(&ed(100.0, 0.0), 46.0, 64), i32::MAX);
-        assert_eq!(snow_threshold_for(&ed(4000.0, 0.0), 46.0, 64), i32::MIN);
+        assert_eq!(snow_threshold_for(&ed(100.0, 0.0), 3000.0, 64), i32::MAX);
+        assert_eq!(snow_threshold_for(&ed(4000.0, 0.0), 3000.0, 64), i32::MIN);
     }
 
     fn scaled_ground(
@@ -2891,6 +3064,12 @@ pub(crate) mod test_support {
         )
     }
 
+    /// `ground` as a One World area whose margin saw `rim` along its border.
+    pub(crate) fn with_water_rim(mut ground: Ground, rim: crate::water_depth::WaterRim) -> Ground {
+        ground.water_rim = Some(Arc::new(rim));
+        ground
+    }
+
     /// Flat ground at `level`, its land cover water where `water` says and grassland elsewhere.
     pub(crate) fn ground_with_water(
         width: usize,
@@ -2898,6 +3077,15 @@ pub(crate) mod test_support {
         level: f32,
         water: impl Fn(usize, usize) -> bool,
     ) -> Ground {
+        ground_with_water_over(vec![vec![level; width]; height], water)
+    }
+
+    /// `ground_with_water` over the given terrain, in blocks, a row for each z.
+    pub(crate) fn ground_with_water_over(
+        heights: Vec<Vec<f32>>,
+        water: impl Fn(usize, usize) -> bool,
+    ) -> Ground {
+        let (width, height) = (heights[0].len(), heights.len());
         let grid = (0..height)
             .map(|z| {
                 (0..width)
@@ -2921,7 +3109,7 @@ pub(crate) mod test_support {
             height,
             cells_per_meter: 1.0,
         };
-        ground_with_land_cover_and_heights(lc, vec![vec![level; width]; height], width, height)
+        ground_with_land_cover_and_heights(lc, heights, width, height)
     }
 
     /// `ground_with_land_cover_and_elevation` over the given terrain, in blocks.
@@ -2959,8 +3147,10 @@ pub(crate) mod test_support {
             world_height,
             rotation_mask: None,
             snow_threshold_y: i32::MAX,
+            alpine_band_m: crate::ground_decoration::ALPINE_BAND_METRES,
             climate: crate::climate::Climate::Temperate,
             climate_field: None,
+            water_rim: None,
             body: CelestialBody::Earth,
             ecoregions: None,
             winter: false,

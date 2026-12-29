@@ -11,9 +11,37 @@ on:
   push:
     branches:
       - main
+      - arnis-3.6.0
   workflow_dispatch:
 
+concurrency:
+  group: ci-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
+  # Compiler errors in a few minutes, before the long build; readable without a login
+  # (`annotate.py`).
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-arnis-linux
+        with:
+          rust-components: rustfmt
+
+      - name: Check formatting
+        id: format
+        continue-on-error: true
+        run: python3 .github/scripts/annotate.py format cargo fmt
+
+      - name: Check that everything compiles
+        run: python3 .github/scripts/annotate.py check cargo check --all-targets --all-features
+
+      - name: Report the formatting
+        if: steps.format.outcome == 'failure'
+        run: exit 1
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -23,15 +51,14 @@ jobs:
         with:
           rust-components: clippy,rustfmt
 
-      - name: Check formatting
-        run: cargo fmt -- --check
-
       - name: Check clippy lints
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: |
+          rustup component add clippy
+          python3 .github/scripts/annotate.py check cargo clippy --all-targets --all-features -- -D warnings
 
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-arnis-linux
@@ -40,4 +67,4 @@ jobs:
         run: cargo build --all-targets --all-features --release
 
       - name: Run unit tests
-        run: cargo test --all-targets --all-features
+        run: python3 .github/scripts/annotate.py test cargo test --all-targets --all-features --no-fail-fast

@@ -93,6 +93,17 @@ pub fn rotate_world(
     xzbbox: &mut XZBBox,
     ground: &mut Ground,
 ) -> Result<(), String> {
+    rotate_world_onto(angle_degrees, elements, xzbbox, ground, None)
+}
+
+/// `rotate_world` with the area after the turn given: the ground is laid onto `onto` alone.
+pub fn rotate_world_onto(
+    angle_degrees: f64,
+    elements: &mut [ProcessedElement],
+    xzbbox: &mut XZBBox,
+    ground: &mut Ground,
+    onto: Option<XZBBoxRect>,
+) -> Result<(), String> {
     if angle_degrees.abs() < f64::EPSILON {
         return Ok(()); // No rotation needed
     }
@@ -178,16 +189,19 @@ pub fn rotate_world(
             })
             .collect(),
     );
-    let rect = XZBBox::Rect(XZBBoxRect::new(
-        XZPoint {
-            x: new_min_x,
-            z: new_min_z,
-        },
-        XZPoint {
-            x: new_max_x,
-            z: new_max_z,
-        },
-    )?);
+    let rect = XZBBox::Rect(match onto {
+        Some(rect) => rect,
+        None => XZBBoxRect::new(
+            XZPoint {
+                x: new_min_x,
+                z: new_min_z,
+            },
+            XZPoint {
+                x: new_max_x,
+                z: new_max_z,
+            },
+        )?,
+    });
     *xzbbox = match outline {
         Some(polygons) => rect.with_outline(polygons)?,
         None => rect,
@@ -200,7 +214,10 @@ pub fn rotate_world(
                 let (rx, rz) = rotate_point(node.x as f64, node.z as f64, cx, cz, sin_r, cos_r);
                 node.x = rx.round() as i32;
                 node.z = rz.round() as i32;
-                rotate_bearing_tags(&mut node.tags, angle_degrees);
+                // A mutable borrow would unshare the node's tags, so only for a bearing to turn.
+                if BEARING_TAGS.iter().any(|key| node.tags.contains_key(*key)) {
+                    rotate_bearing_tags(&mut node.tags, angle_degrees);
+                }
             }
             ProcessedElement::Way(way) => {
                 for node in way.nodes.iter_mut() {
@@ -277,6 +294,17 @@ pub fn rotate_xz_point(x: i32, z: i32, angle_degrees: f64, xzbbox: &XZBBox) -> (
     let cz = (xzbbox.min_z() + xzbbox.max_z()) as f64 / 2.0;
     let (rx, rz) = rotate_point(x as f64, z as f64, cx, cz, rad.sin(), rad.cos());
     (rx.round() as i32, rz.round() as i32)
+}
+
+/// `rotate_xz_point` before rounding.
+pub fn rotate_xz_f64(x: f64, z: f64, angle_degrees: f64, xzbbox: &XZBBox) -> (f64, f64) {
+    if angle_degrees.abs() < f64::EPSILON {
+        return (x, z);
+    }
+    let rad = (-angle_degrees).to_radians();
+    let cx = (xzbbox.min_x() + xzbbox.max_x()) as f64 / 2.0;
+    let cz = (xzbbox.min_z() + xzbbox.max_z()) as f64 / 2.0;
+    rotate_point(x, z, cx, cz, rad.sin(), rad.cos())
 }
 
 /// Rotate elevation grid and land-cover data, applying Laplacian smoothing to
@@ -562,7 +590,7 @@ mod tests {
                 id: 1,
                 nodes: vec![ProcessedNode {
                     id: 1,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                     x: 10,
                     z: 10,
                 }],
@@ -609,6 +637,39 @@ mod tests {
                 "roof:orientation is relative to the footprint, not the compass"
             );
         }
+    }
+
+    #[test]
+    fn a_lone_node_turns_its_bearing_too() {
+        use crate::osm_parser::ProcessedNode;
+
+        let node = |tags: &[(&str, &str)]| {
+            ProcessedElement::Node(ProcessedNode {
+                id: 1,
+                tags: tags
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                x: 10,
+                z: 10,
+            })
+        };
+        let mut elements = vec![
+            node(&[("roof:direction", "350")]),
+            node(&[("direction", "350")]),
+            node(&[]),
+        ];
+        let mut xzbbox = XZBBox::rect_from_xz_lengths(100.0, 100.0).unwrap();
+        let mut ground = Ground::new_flat(-62);
+        rotate_world(45.0, &mut elements, &mut xzbbox, &mut ground).unwrap();
+
+        let tag = |i: usize, key: &str| match &elements[i] {
+            ProcessedElement::Node(n) => n.tags.get(key).cloned(),
+            _ => panic!("element kind changed"),
+        };
+        assert_eq!(tag(0, "roof:direction").as_deref(), Some("35"));
+        assert_eq!(tag(1, "direction").as_deref(), Some("350"));
+        assert_eq!(tag(2, "roof:direction"), None);
     }
 
     // An unparseable bearing is left alone so the consumer's fallback still runs.

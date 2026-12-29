@@ -2,6 +2,9 @@ name: Linux CLI
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - arnis-3.6.0
 
 permissions:
   contents: read

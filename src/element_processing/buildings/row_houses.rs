@@ -402,6 +402,8 @@ pub(super) struct KitFacts<'a> {
     pub shop: bool,
     /// Shutters or pilasters dress its piers already, so its windows take no hood.
     pub dressed_piers: bool,
+    /// A label saw its windows bare.
+    pub bare_windows: bool,
 }
 
 /// The kit of an old row house or Main Street block; the run's rolls, filtered by its facts.
@@ -464,7 +466,7 @@ pub(super) fn row_kit(f: &KitFacts) -> Option<RowKit> {
         tradition,
         bays,
         false_front,
-        heads: rolls.ornament < heads_below && !f.dressed_piers,
+        heads: rolls.ornament < heads_below && !f.dressed_piers && !f.bare_windows,
         courses: (heads_below..courses_below).contains(&rolls.ornament),
         garden: tradition.is_some() && rolls.garden < 0.65,
         painted: false,
@@ -492,11 +494,36 @@ pub enum Road {
     Major,
 }
 
+/// What the street a building fronts is, as far as shops at its foot go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Frontage {
+    /// No street within reach, or none read.
+    #[default]
+    Unknown,
+    /// A street of homes: `residential` or `living_street`.
+    Homes,
+    /// A through road below the main ones.
+    Through,
+    /// A main road or a pedestrian street.
+    Main,
+}
+
+fn frontage_of(tags: &HashMap<String, String>) -> Frontage {
+    match tags.get("highway").map(String::as_str) {
+        Some("residential" | "living_street") => Frontage::Homes,
+        Some(
+            "trunk" | "trunk_link" | "primary" | "primary_link" | "secondary" | "secondary_link"
+            | "pedestrian",
+        ) => Frontage::Main,
+        _ => Frontage::Through,
+    }
+}
+
 /// Street and run of every building fronting a street, read once from the whole map.
 #[derive(Default)]
 pub struct RowRuns {
-    /// Each building's run and its place along its cluster.
-    by_way: FnvHashMap<u64, (u32, u32)>,
+    /// Each building's run, its place along its cluster and the street it fronts.
+    by_way: FnvHashMap<u64, (u32, u32, Frontage)>,
     runs: Vec<RunInfo>,
 }
 
@@ -518,6 +545,7 @@ pub struct RunId {
     pub cluster: u64,
     pub slot: u32,
     pub road: Road,
+    pub frontage: Frontage,
 }
 
 /// Highways a house fronts, by class.
@@ -662,6 +690,7 @@ struct Fronting<'a> {
     bbox: [f64; 4],
     street: u64,
     road: Road,
+    frontage: Frontage,
     centre: Pt,
     /// The street's direction where the building fronts it.
     dir: Pt,
@@ -669,7 +698,7 @@ struct Fronting<'a> {
 
 impl RowRuns {
     pub fn get(&self, id: u64) -> Option<RunId> {
-        let &(run, slot) = self.by_way.get(&id)?;
+        let &(run, slot, frontage) = self.by_way.get(&id)?;
         let r = self.runs[run as usize];
         Some(RunId {
             street: r.street,
@@ -677,6 +706,7 @@ impl RowRuns {
             cluster: r.cluster,
             slot,
             road: r.road,
+            frontage,
         })
     }
 
@@ -817,6 +847,7 @@ impl RowRuns {
                     bbox,
                     street: mix(groups[street as usize].0, u64::from(side)),
                     road: street_class(&streets[street as usize].tags).unwrap_or(Road::Local),
+                    frontage: frontage_of(&streets[street as usize].tags),
                     centre,
                     dir: unit(a, b),
                 })
@@ -825,7 +856,8 @@ impl RowRuns {
         let mut out = Self::default();
         if one_world {
             for f in &fronting {
-                out.by_way.insert(f.id, (out.runs.len() as u32, 0));
+                out.by_way
+                    .insert(f.id, (out.runs.len() as u32, 0, f.frontage));
                 out.runs.push(RunInfo {
                     street: None,
                     run: mix(f.id, 0x501E),
@@ -906,8 +938,10 @@ impl RowRuns {
                         .unwrap_or(Road::Local),
                 });
                 for (i, &m) in chunk.iter().enumerate() {
-                    out.by_way
-                        .insert(fronting[m].id, (index, (k * size + i) as u32));
+                    out.by_way.insert(
+                        fronting[m].id,
+                        (index, (k * size + i) as u32, fronting[m].frontage),
+                    );
                 }
             }
         }
@@ -1733,6 +1767,7 @@ mod tests {
             corner: false,
             shop: false,
             dressed_piers: false,
+            bare_windows: false,
         }
     }
 
@@ -1931,6 +1966,24 @@ mod tests {
     }
 
     #[test]
+    fn bare_windows_take_no_heads() {
+        let boston = place_at(42.343, -71.073);
+        let mut headed = 0;
+        for seed in 0..200 {
+            let own = with(facts(boston, BuildingRegion::NorthAmerica), |r| {
+                r.rolls = RunRolls::draw(seed)
+            });
+            headed += usize::from(row_kit(&own).is_some_and(|k| k.heads));
+            let bare = row_kit(&KitFacts {
+                bare_windows: true,
+                ..own
+            });
+            assert!(bare.is_none_or(|k| !k.heads), "seed {seed}");
+        }
+        assert!(headed > 0, "no heads on 200 Boston runs");
+    }
+
+    #[test]
     fn painted_walls_belong_to_painted_runs() {
         let na = BuildingRegion::NorthAmerica;
         let ctx = |lat, lon| {
@@ -2032,7 +2085,7 @@ mod tests {
         let (s, c) = deg.to_radians().sin_cos();
         let at = |u: f64, v: f64, id: u64| ProcessedNode {
             id,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x: (500.0 + u * c - v * s).round() as i32,
             z: (500.0 + u * s + v * c).round() as i32,
         };
@@ -2163,7 +2216,7 @@ mod tests {
         let (s, c) = deg.to_radians().sin_cos();
         let at = |u: f64, v: f64, id: u64| ProcessedNode {
             id,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x: (500.0 + u * c - v * s).round() as i32,
             z: (500.0 + u * s + v * c).round() as i32,
         };
@@ -2378,6 +2431,7 @@ mod tests {
             eras: None,
             interior_uses:
                 crate::element_processing::subprocessor::interior::InteriorUseIndex::empty(),
+            bridge_decks: None,
         };
         generate_buildings(&mut editor, &way, &flat_ground_args(), None, None, &ctx, id);
         let mut out = FnvHashMap::default();

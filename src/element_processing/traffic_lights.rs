@@ -45,11 +45,13 @@ pub(crate) fn group_of(dir: (f64, f64)) -> char {
 }
 
 pub(crate) fn is_signal(tags: &HashMap<String, String>) -> bool {
-    tags.get("highway").map(String::as_str) == Some("traffic_signals") || is_crossing(tags)
+    tags.get("highway").map(String::as_str) == Some("traffic_signals") || crossing_signalled(tags)
 }
 
-fn is_crossing(tags: &HashMap<String, String>) -> bool {
+/// A crossing with signals, as `crossing=traffic_signals` or `crossing:signals=yes`.
+pub(crate) fn crossing_signalled(tags: &HashMap<String, String>) -> bool {
     tags.get("crossing").map(String::as_str) == Some("traffic_signals")
+        || tags.get("crossing:signals").map(String::as_str) == Some("yes")
 }
 
 fn is_bike_path(highway: &str) -> bool {
@@ -251,7 +253,7 @@ impl Junctions {
         };
         // A crosswalk just past the junction is the junction's own. Further along, people
         // cross on their own green, whichever way cars came.
-        let reach = if is_crossing(&node.tags) {
+        let reach = if crossing_signalled(&node.tags) {
             self.widest(junction) as f64 + self.upstream / 2.0
         } else {
             self.reach(junction)
@@ -338,7 +340,14 @@ fn signal_nodes(elements: &[ProcessedElement], scale: f64) -> FnvHashMap<u64, Si
             Kind::Bike,
             scale,
             None,
-            |n| !nodes.contains_key(&n.id) && if is_crossing(&n.tags) { crossed } else { bike },
+            |n| {
+                !nodes.contains_key(&n.id)
+                    && if crossing_signalled(&n.tags) {
+                        crossed
+                    } else {
+                        bike
+                    }
+            },
         );
     }
     for node in off_road.values_mut().filter(|n| n.crossing) {
@@ -390,7 +399,7 @@ fn add_arms(
         let entry = nodes.entry(node.id).or_insert_with(|| SignalNode {
             x: node.x,
             z: node.z,
-            crossing: is_crossing(&node.tags),
+            crossing: crossing_signalled(&node.tags),
             kind,
             arms: Vec::new(),
         });
@@ -539,15 +548,15 @@ impl Plan<'_> {
                 node.x as f64 + 0.5 + arm.dir.0 * back as f64,
                 node.z as f64 + 0.5 + arm.dir.1 * back as f64,
             );
-            let kerb = self
-                .kerb_cell(origin, side, arm.half)
+            let own = self.kerb_cell(origin, side, arm.half);
+            let kerb = own
                 .or_else(|| {
                     // A bike path, tram tracks or the other carriageway often run along
                     // the road on that side; the head then stands on the other.
                     self.kerb_cell(origin, (-side.0, -side.1), arm.half)
                 })
                 .or_else(|| island_cell(origin, self.road_mask, self.ground));
-            let Some((px, pz, off)) = kerb else {
+            let Some((px, pz, _)) = kerb else {
                 continue;
             };
             self.handled.insert(id);
@@ -567,11 +576,7 @@ impl Plan<'_> {
                     j != i && o.inbound && o.dir.0 * arm.dir.0 + o.dir.1 * arm.dir.1 < -0.9
                 });
                 let lane = if both_ways { arm.half / 2 } else { 0 };
-                let reach = (off - lane).max(1) as f64;
-                let end = (
-                    (px as f64 + 0.5 - side.0 * reach).floor() as i32,
-                    (pz as f64 + 0.5 - side.1 * reach).floor() as i32,
-                );
+                let end = mast_end(origin, (px, pz), own.map(|k| k.2), side, lane);
                 self.poles[pole].mast = Some((end, head));
                 self.poles[pole].top = MAST_Y;
             }
@@ -821,6 +826,29 @@ pub(crate) fn kerb_side(travel: (f64, f64), drives_on_left: bool) -> (f64, f64) 
     } else {
         (-travel.1, travel.0)
     }
+}
+
+/// Where a mast from `pole` ends: over the inbound lanes, `lane` blocks to the kerb `side` of
+/// the centre line through `origin`. `own` is how far out a pole on its own kerb stands.
+fn mast_end(
+    origin: (f64, f64),
+    pole: (i32, i32),
+    own: Option<i32>,
+    side: (f64, f64),
+    lane: i32,
+) -> (i32, i32) {
+    let (px, pz) = (f64::from(pole.0) + 0.5, f64::from(pole.1) + 0.5);
+    let (toward, reach) = match own {
+        Some(off) => (-1.0, f64::from((off - lane).max(1))),
+        None => {
+            let out = (px - origin.0) * side.0 + (pz - origin.1) * side.1 - f64::from(lane);
+            (-out.signum(), out.abs().round().max(1.0))
+        }
+    };
+    (
+        (px + side.0 * toward * reach).floor() as i32,
+        (pz + side.1 * toward * reach).floor() as i32,
+    )
 }
 
 /// How far past the road's edge a pole may stand: across a bike path or a sidewalk.
@@ -1440,6 +1468,23 @@ mod tests {
     }
 
     #[test]
+    fn a_mast_reaches_over_the_road_from_either_kerb() {
+        // A road along x, its centre line at z = 0.5, inbound lanes on the +z kerb side.
+        let (origin, side) = ((0.5, 0.5), (0.0, 1.0));
+        assert_eq!(mast_end(origin, (0, 9), Some(9), side, 4), (0, 4));
+        // The pole on the far kerb reaches back across the road, not out over the sidewalk.
+        assert_eq!(mast_end(origin, (0, -9), None, side, 4), (0, 4));
+        // Island poles on either side of the lanes reach them too.
+        for z in [0, 1, 6] {
+            assert_eq!(
+                mast_end(origin, (0, z), None, side, 4),
+                (0, 4),
+                "island at z {z}"
+            );
+        }
+    }
+
+    #[test]
     fn a_pole_stands_out_of_the_walkers_way() {
         // The same road, its sidewalk mapped along z = 5, and a crosswalk along x = 0
         // meeting it.
@@ -1614,31 +1659,29 @@ mod tests {
 
     #[test]
     fn a_signalised_crossing_gets_a_pedestrian_head_on_each_kerb() {
-        let crossing = way(
-            1,
-            vec![
-                node(1, -30, 0, &[]),
-                node(
-                    9,
-                    0,
-                    0,
-                    &[("highway", "crossing"), ("crossing", "traffic_signals")],
-                ),
-                node(2, 30, 0, &[]),
-            ],
-            &[("highway", "residential")],
-        );
-        let mask = road_mask((-30..=30).flat_map(|x| (-2..=2).map(move |z| (x, z))));
-        let index = SignalIndex::build(&[crossing], 1.0, false, &mask, true);
-        let peds: Vec<&Head> = index
-            .poles
-            .iter()
-            .flat_map(|p| &p.heads)
-            .filter(|h| h.kind == Kind::Pedestrian)
-            .collect();
-        assert_eq!(peds.len(), 2);
-        // They face across the road, so north and south.
-        assert!(peds.iter().all(|h| h.facing.1.abs() > 0.9));
+        // In either tagging of a signalised crossing.
+        for signals in [("crossing", "traffic_signals"), ("crossing:signals", "yes")] {
+            let crossing = way(
+                1,
+                vec![
+                    node(1, -30, 0, &[]),
+                    node(9, 0, 0, &[("highway", "crossing"), signals]),
+                    node(2, 30, 0, &[]),
+                ],
+                &[("highway", "residential")],
+            );
+            let mask = road_mask((-30..=30).flat_map(|x| (-2..=2).map(move |z| (x, z))));
+            let index = SignalIndex::build(&[crossing], 1.0, false, &mask, true);
+            let peds: Vec<&Head> = index
+                .poles
+                .iter()
+                .flat_map(|p| &p.heads)
+                .filter(|h| h.kind == Kind::Pedestrian)
+                .collect();
+            assert_eq!(peds.len(), 2, "{signals:?}");
+            // They face across the road, so north and south.
+            assert!(peds.iter().all(|h| h.facing.1.abs() > 0.9));
+        }
     }
 
     fn heads_of(index: &SignalIndex, kind: Kind) -> Vec<(&Pole, &Head)> {
