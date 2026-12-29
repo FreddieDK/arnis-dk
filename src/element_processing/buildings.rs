@@ -33575,7 +33575,10 @@ mod style_tests {
         assert!(bare_white_windows(Residential, dk, WHITE_CONCRETE));
         assert!(!bare_white_windows(House, dk, WHITE_CONCRETE), "a house");
         assert!(!bare_white_windows(Residential, dk, BRICK), "brick");
-        assert!(!bare_white_windows(Residential, dk, SMOOTH_SANDSTONE), "yellow");
+        assert!(
+            !bare_white_windows(Residential, dk, SMOOTH_SANDSTONE),
+            "yellow"
+        );
         let central = MaterialRegion::Central;
         assert!(!bare_white_windows(Residential, central, WHITE_CONCRETE));
     }
