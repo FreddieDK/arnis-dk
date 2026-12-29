@@ -759,11 +759,7 @@ mod tests {
         for (outer, surface) in [
             (
                 // Arnis-DK: without `area` it is the line round its infield, a band of lanes.
-                &[
-                    ("leisure", "track"),
-                    ("sport", "running"),
-                    ("area", "yes"),
-                ][..],
+                &[("leisure", "track"), ("sport", "running"), ("area", "yes")][..],
                 RED_TERRACOTTA,
             ),
             (

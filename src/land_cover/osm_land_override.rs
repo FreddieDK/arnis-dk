@@ -1556,6 +1556,7 @@ mod tests {
             &elements,
             &bbox,
             1.0,
+            &mut Default::default(),
         );
         for (x, &class) in lc.grid[30].iter().enumerate().take(37).skip(20) {
             assert_eq!(class, LC_BUILT_UP, "x={x}");
@@ -1627,6 +1628,7 @@ mod tests {
             &elements,
             &bbox,
             1.0,
+            &mut Default::default(),
         );
         for (x, &class) in lc.grid[30].iter().enumerate().take(30).skip(10) {
             assert_eq!(class, LC_BUILT_UP, "x={x}");
@@ -1659,6 +1661,7 @@ mod tests {
             &elements,
             &bbox,
             1.0,
+            &mut Default::default(),
         );
         assert_eq!(lc.grid[30][18], LC_BUILT_UP);
         for (x, &class) in lc.grid[30].iter().enumerate().take(59).skip(21) {

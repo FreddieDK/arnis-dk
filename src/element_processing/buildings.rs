@@ -11067,6 +11067,8 @@ fn generate_roof_only_structure(
         area.sort_unstable();
         area.dedup();
         let span = whole_box(element).1;
+        let (lat, lon) = editor.geo_anchor();
+        let materials = MaterialRegion::at(lat, lon);
         let trim = RoofTrim {
             turned: outline_is_turned(&element.nodes),
             short_eave: true,
@@ -11081,6 +11083,7 @@ fn generate_roof_only_structure(
             walls,
             &RoofMembrane::uniform(cover),
             cover,
+            materials,
             None,
             Some(cover),
             mapped_roof_type(shape, &element.nodes, scale_factor),
@@ -23007,10 +23010,7 @@ pub fn generate_buildings(
             // A neighbour built later writes its walls only into empty cells.
             &|x, z| ctx.building_footprints.contains(x, z) && !own_fill.contains(&(x, z)),
         );
-        door_floors.insert(
-            (plan.x, plan.z),
-            lower.unwrap_or(config.start_y_offset),
-        );
+        door_floors.insert((plan.x, plan.z), lower.unwrap_or(config.start_y_offset));
     }
     // A mapped entrance node sets a door of its own where it was mapped,
     // which the stepped wall no longer overwrites: the building's door
