@@ -1476,6 +1476,8 @@ struct FolderEntry {
     interior_marker: Vec<String>,
     suppress_half_x: f64,
     suppress_half_z: f64,
+    #[serde(default)]
+    ground_ring_m: f64,
     reach_m: i32,
     height: i32,
     #[serde(default)]
@@ -1582,6 +1584,7 @@ fn folder_landmark(dir: &std::path::Path, e: FolderEntry) -> Result<&'static Lan
         ground_overlap: e.ground_overlap,
         suppress_half_x: e.suppress_half_x,
         suppress_half_z: e.suppress_half_z,
+        ground_ring_m: e.ground_ring_m,
         reach_m: e.reach_m,
         height: e.height,
         shared_walls,
@@ -4432,6 +4435,7 @@ mod tests {
                 landmark,
                 world_x: 100,
                 world_z: -40,
+                base_y: None,
             };
             let block = (
                 landmark.anchor_x.floor() as i32,

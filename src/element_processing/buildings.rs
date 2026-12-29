@@ -11525,8 +11525,7 @@ fn render_entrance(
             !editor.on_sunk_street(x, z)
                 && !paved(x, z)
                 && !neighbours(t)
-                && (!args.terrain()
-                    || editor.terrain_level(x, z).is_none_or(|g| g == floor))
+                && (!args.terrain() || editor.terrain_level(x, z).is_none_or(|g| g == floor))
                 && editor.get_block_absolute(x, y, z).is_none_or(|b| b == AIR)
         };
         if (0..leaves).all(|t| fits(editor, t)) {
@@ -21890,13 +21889,7 @@ pub fn generate_buildings(
             None
         };
         if let Some(plan) = door.or_else(|| {
-            plan_special_door(
-                element,
-                &config,
-                &facade,
-                &wall_outline,
-                effective_passages,
-            )
+            plan_special_door(element, &config, &facade, &wall_outline, effective_passages)
         }) {
             for t in 0..=i32::from(plan.double) {
                 let (x, z) = (plan.x + plan.tangent.0 * t, plan.z + plan.tangent.1 * t);
@@ -21912,9 +21905,8 @@ pub fn generate_buildings(
     for plan in &entrance_plans {
         let paved = |x: i32, z: i32| ctx.road_mask.contains(x, z);
         // A neighbour built later writes its walls only into empty cells.
-        let foreign = |x: i32, z: i32| {
-            ctx.building_footprints.contains(x, z) && !own_fill.contains(&(x, z))
-        };
+        let foreign =
+            |x: i32, z: i32| ctx.building_footprints.contains(x, z) && !own_fill.contains(&(x, z));
         let mapped = outline.nodes.iter().any(|node| {
             (node.x, node.z) == (plan.x, plan.z)
                 && (node.tags.contains_key("door") || node.tags.contains_key("entrance"))
@@ -29571,7 +29563,8 @@ mod height_tests {
             .collect();
         for seed in 0..20u64 {
             // A pale grey stays pale.
-            let b = tagged_roof_block(&white, false, None, None, None, &mut element_rng(seed)).unwrap();
+            let b =
+                tagged_roof_block(&white, false, None, None, None, &mut element_rng(seed)).unwrap();
             assert!(
                 !matches!(
                     b,
@@ -29580,7 +29573,8 @@ mod height_tests {
                 "{}",
                 b.name()
             );
-            let b = tagged_roof_block(&tags, false, None, None, None, &mut element_rng(seed)).unwrap();
+            let b =
+                tagged_roof_block(&tags, false, None, None, None, &mut element_rng(seed)).unwrap();
             assert!(
                 matches!(b, SLATE | SLATE_DARK | GLAZED_BLACK),
                 "{}",

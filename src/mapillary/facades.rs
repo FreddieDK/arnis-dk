@@ -1675,7 +1675,10 @@ mod tests {
         )
         .unwrap();
         let export = load(tmp.path()).unwrap();
-        assert_eq!(export.roof_colours.get(&Owner::Way(5)), Some(&(180, 80, 60)));
+        assert_eq!(
+            export.roof_colours.get(&Owner::Way(5)),
+            Some(&(180, 80, 60))
+        );
         assert_eq!(export.roof_colours.get(&Owner::Way(6)), None);
         assert_eq!(export.colours.get(&Owner::Way(6)), Some(&(200, 190, 180)));
     }

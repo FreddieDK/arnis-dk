@@ -4988,7 +4988,7 @@ mod eviction_guard_tests {
         let llbbox = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
         let mut editor = WorldEditor::new(std::env::temp_dir(), &xzbbox, llbbox);
         // A frame on the south face of a wall at z = 10: its cell is at z = 11.
-        let mut hang = |editor: &mut WorldEditor, x: i32, y: i32, z: i32, facing: i8, map: i32| {
+        let hang = |editor: &mut WorldEditor, x: i32, y: i32, z: i32, facing: i8, map: i32| {
             let extra = HashMap::from([
                 ("Facing".to_string(), Value::Byte(facing)),
                 ("TileX".to_string(), Value::Int(x)),

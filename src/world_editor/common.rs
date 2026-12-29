@@ -1342,6 +1342,7 @@ impl SectionToModify {
         let valuable = |block: Block| LOOK_ALIKES.iter().any(|&(v, _)| v == block);
         match &self.storage {
             BlockStorage::Uniform(block) => valuable(*block),
+            BlockStorage::Packed(storage) => storage.kinds().iter().any(|&b| valuable(b)),
             BlockStorage::Dense(ids) => LOOK_ALIKES
                 .iter()
                 .any(|(v, _)| u8::try_from(v.id()).is_ok_and(|id| ids.contains(&id))),
@@ -3359,8 +3360,33 @@ mod survival_safe_tests {
 
     #[test]
     fn valuable_blocks_are_saved_as_look_alikes_in_every_storage() {
+        // A few kinds share a small palette.
+        let mut packed = SectionToModify::default();
+        for (i, block) in [IRON_BLOCK, WHITE_CONCRETE, GOLD_BLOCK, STONE]
+            .into_iter()
+            .enumerate()
+        {
+            packed.set_block(i as u8, 0, 0, block);
+        }
+        assert!(matches!(packed.storage, BlockStorage::Packed(_)));
+        assert_safe(&packed.to_section(0));
+
+        // Plain blocks with small ids, enough of them to need a byte a cell.
+        let plain: Vec<Block> = (1..256)
+            .map(Block::from_raw_id)
+            .filter(|b| {
+                b.try_name()
+                    .is_some_and(|n| !n.ends_with("_stairs") && !n.ends_with("_door"))
+                    && *b != AIR
+                    && survival_safe(*b) == *b
+            })
+            .take(PACKED_KINDS + 4)
+            .collect();
         // One byte per block: iron, anvils and copper all have small ids.
         let mut dense = SectionToModify::default();
+        for (i, &block) in plain.iter().enumerate() {
+            dense.storage.set(1000 + i, block);
+        }
         for (i, block) in [IRON_BLOCK, ANVIL, WAXED_COPPER_BLOCK, STONE]
             .into_iter()
             .enumerate()
@@ -3374,6 +3400,9 @@ mod survival_safe_tests {
 
         // A section palette, with the iron's look-alike already in it.
         let mut paletted = SectionToModify::default();
+        for (i, &block) in plain.iter().enumerate() {
+            paletted.storage.set(1000 + i, block);
+        }
         for (i, block) in [
             IRON_BLOCK,
             WHITE_CONCRETE,

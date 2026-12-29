@@ -2644,6 +2644,7 @@ mod tests {
             &args,
             piece,
             1,
+            &Default::default(),
             SignRegion::NorthAmerica,
             crate::element_processing::guide_signs::Style::at(47.42, 12.36),
             &XZBBox::rect_from_xz_lengths(256.0, 256.0).unwrap(),

@@ -1071,7 +1071,7 @@ mod tests {
         for (id, x, z) in [(1, 10, 20), (2, 30, 16)] {
             let node = ProcessedElement::Node(ProcessedNode {
                 id,
-                tags: tag_map(&[("amenity", "bench")]),
+                tags: tag_map(&[("amenity", "bench")]).into(),
                 x,
                 z,
             });
@@ -1120,7 +1120,7 @@ mod tests {
         editor.set_wall_footprints(std::sync::Arc::new(walls));
         let node = ProcessedElement::Node(ProcessedNode {
             id: 3,
-            tags: tag_map(&[("amenity", "bench")]),
+            tags: tag_map(&[("amenity", "bench")]).into(),
             x: 28,
             z: 19,
         });

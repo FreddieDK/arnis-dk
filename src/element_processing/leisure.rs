@@ -622,7 +622,14 @@ mod tests {
         assert!(lanes > 300, "{lanes} red blocks in the lanes");
         assert_eq!(infield, 0, "the infield keeps its lawn");
         // An outline of the paved ground is filled.
-        let (_, filled) = red(&rect_way(2, 10, 10, 89, 89, &[track, sport, ("area", "yes")]));
+        let (_, filled) = red(&rect_way(
+            2,
+            10,
+            10,
+            89,
+            89,
+            &[track, sport, ("area", "yes")],
+        ));
         assert_eq!(filled, 3600);
         let (_, straight) = red(&rect_way(3, 10, 40, 89, 48, &[track, sport]));
         assert!(straight > 400, "{straight} red blocks on the sprint track");

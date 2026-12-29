@@ -547,7 +547,7 @@ pub fn measured_walls(tags: &HashMap<String, String>) -> Option<i32> {
     let rows = (measured_eave(tags)?.round() as i32).max(3);
     let flat = tags.get("roof:shape").is_some_and(|shape| shape == "flat");
     let needed = 3 * counted_levels(tags).map_or(1, |l| l.floor() as i32);
-    Some(if flat && rows - 1 >= needed.max(3) {
+    Some(if flat && rows > needed.max(3) {
         rows - 1
     } else {
         rows

@@ -232,6 +232,7 @@ mod tests {
             &xzbbox,
             false,
             1.0,
+            false,
             Some(&values),
         );
         let tags = elements[0].tags();

@@ -602,6 +602,8 @@ fn one_world(bbox: [f64; 4], origin_lat: f64, origin_lon: f64) -> crate::args::A
         elevation: None,
         replaced_chunks: 0,
         area_id: 0,
+        projection: crate::projection::ProjectionKind::WebMercator,
+        rect: [0; 4],
         piece: None,
         unit: None,
     });
