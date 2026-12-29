@@ -5262,6 +5262,15 @@ fn pale_frame_for(wall: Block, turned: bool) -> Option<Block> {
     })
 }
 
+/// Arnis-DK: a white block of flats, offices or shops in Denmark keeps its windows bare, with no
+/// timber frame in the reveal and no plate at the head.
+fn bare_white_windows(category: BuildingCategory, materials: MaterialRegion, wall: Block) -> bool {
+    materials == MaterialRegion::Denmark
+        && category != BuildingCategory::House
+        && is_pale_wall(wall)
+        && !is_warm_stone(wall)
+}
+
 /// Trapdoor of the timber frame in the window reveals, for unshuttered dressed fronts and houses.
 fn window_reveal_for(
     category: BuildingCategory,
@@ -22064,6 +22073,7 @@ pub fn generate_buildings(
         surrounds_fit && dressed,
         shutters_fit.then(|| shutter_block_for(category, window_frame, group_seed)),
     );
+    let bare_windows = bare_white_windows(category, roof_ctx.materials, wall_block);
     let window_reveal = window_reveal_for(
         category,
         dressed,
@@ -22072,7 +22082,8 @@ pub fn generate_buildings(
         outline_turned,
         shutters,
         group_seed,
-    );
+    )
+    .filter(|_| !bare_windows);
     let (hot_window_units, split_units) =
         air_conditioning_for(roof_ctx, climate, dressed, group_seed);
     let shop_points = street_shops(ctx.interior_uses.tenants(element.id));
@@ -22378,13 +22389,14 @@ pub fn generate_buildings(
             trim_block,
             is_tall_building,
             args.hytale,
-        ),
+        )
+        .filter(|_| !bare_windows),
         window_pane: window_pane_for(
             category,
             dressed,
             window_archetype,
             window_block,
-            window_reveal.is_some() || is_tall_building,
+            window_reveal.is_some() || bare_windows || is_tall_building,
             group_seed,
         ),
         shutters,
@@ -33554,6 +33566,18 @@ mod style_tests {
         for wall in [BRICK, LIGHT_GRAY_CONCRETE] {
             assert!(count(wall, false, DARK_OAK_TRAPDOOR) > 45);
         }
+    }
+
+    #[test]
+    fn white_danish_blocks_keep_bare_windows() {
+        use BuildingCategory::*;
+        let dk = MaterialRegion::Denmark;
+        assert!(bare_white_windows(Residential, dk, WHITE_CONCRETE));
+        assert!(!bare_white_windows(House, dk, WHITE_CONCRETE), "a house");
+        assert!(!bare_white_windows(Residential, dk, BRICK), "brick");
+        assert!(!bare_white_windows(Residential, dk, SMOOTH_SANDSTONE), "yellow");
+        let central = MaterialRegion::Central;
+        assert!(!bare_white_windows(Residential, central, WHITE_CONCRETE));
     }
 
     #[test]
