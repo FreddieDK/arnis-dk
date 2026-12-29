@@ -706,7 +706,13 @@ mod tests {
             ("sport", "running"),
             ("type", "multipolygon"),
         ];
-        assert_eq!(rel(&running), None);
+        assert_eq!(rel(&running), Some(RelationArea::Leisure));
+        let horses = [
+            ("leisure", "track"),
+            ("sport", "horse_racing"),
+            ("type", "multipolygon"),
+        ];
+        assert_eq!(rel(&horses), None);
     }
 
     #[test]

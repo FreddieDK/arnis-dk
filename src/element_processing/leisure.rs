@@ -400,11 +400,15 @@ fn marina_water(area: &[(i32, i32)], coastlines: &[ProcessedWay]) -> HashSet<(i3
         .collect()
 }
 
-/// Leisure relations drawn as areas: parks, and track areas raced by motor sport.
+/// Leisure relations drawn as areas: parks, running tracks round their infield, and track
+/// areas raced by motor sport.
 pub fn relation_is_area(tags: &HashMap<String, String>) -> bool {
     match tags.get("leisure").map(String::as_str) {
         Some("park") => true,
-        Some("track") => raceways::track_area_block(tags).is_some(),
+        Some("track") => {
+            raceways::track_area_block(tags).is_some()
+                || crate::element_processing::sport_pitches::is_running_ring(tags)
+        }
         _ => false,
     }
 }
@@ -500,6 +504,53 @@ mod tests {
             nodes: vec![node(91, 70), node(92, -10)],
             tags: tag_map(&[(crate::osm_parser::COASTLINE_TAG, "yes")]),
         }
+    }
+
+    #[test]
+    fn a_running_track_relation_is_red_round_a_green_infield() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap();
+        let mut editor = test_editor(&xzbbox);
+        for x in 0..60 {
+            for z in 0..60 {
+                editor.set_block(GRASS_BLOCK, x, 0, z, None, None);
+            }
+        }
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"]);
+        let bridges = no_bridges(&editor);
+        let member = |role, way| crate::osm_parser::ProcessedMember {
+            role,
+            way: std::sync::Arc::new(way),
+        };
+        let relation = |tags: &[(&str, &str)]| ProcessedRelation {
+            id: 3,
+            tags: tag_map(tags),
+            members: vec![
+                member(ProcessedMemberRole::Outer, rect_way(1, 5, 5, 54, 54, &[])),
+                member(ProcessedMemberRole::Inner, rect_way(2, 15, 15, 44, 44, &[])),
+            ],
+        };
+        let mut red = |tags: &[(&str, &str)]| {
+            generate_leisure_from_relation(
+                &mut editor,
+                &relation(tags),
+                &args,
+                &FloodFillCache::new(),
+                &BuildingFootprintBitmap::new_empty(),
+                &bridges,
+                &CoordinateBitmap::new_empty(),
+                &[],
+            );
+            (
+                count_blocks(&editor, 6..14, 6..53, 0, &[RED_TERRACOTTA]),
+                count_blocks(&editor, 17..42, 17..42, 0, &[RED_TERRACOTTA]),
+            )
+        };
+        let track = ("leisure", "track");
+        let ring = ("type", "multipolygon");
+        assert_eq!(red(&[track, ring, ("sport", "horse_racing")]), (0, 0));
+        let (lane, infield) = red(&[track, ring, ("sport", "running")]);
+        assert!(lane > 300, "{lane} red blocks in the lanes");
+        assert_eq!(infield, 0, "the infield keeps its lawn");
     }
 
     #[test]

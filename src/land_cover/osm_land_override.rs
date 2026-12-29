@@ -4,6 +4,8 @@
 //! as water, so promenades, quays and the first row of a town end up under water. Within a
 //! band of the ESA shore, water becomes land where OSM puts a road or a building on it, or
 //! where a mapped water area ends further out. Cells inside OSM water are never touched.
+//! Pools, pitches and running tracks are land wherever they lie: ESA reads a pool, and a dark
+//! artificial pitch, as a pond.
 use std::collections::HashMap;
 
 use crate::bresenham::bresenham_line;
@@ -11,6 +13,7 @@ use crate::clipping::clip_water_ring_to_bbox;
 use crate::coordinate_system::cartesian::XZBBox;
 use crate::element_processing::bridges::is_bridge_way;
 use crate::element_processing::highways::highway_block_range;
+use crate::element_processing::sport_pitches::is_dry_ground;
 use crate::element_processing::swimming_pools::is_swimming_pool;
 use crate::element_processing::waterways::{
     channel_cells, is_channel_waterway, is_underground_waterway, ChannelShape, MAX_WATERWAY_WIDTH,
@@ -77,7 +80,7 @@ pub fn apply_osm_land_override(
     let mut over_water = vec![0u64; n.div_ceil(64)];
     let mut any_area = false;
     let mut any_land = false;
-    // Pools, handled each on its own window below.
+    // Pools and sports grounds, handled each on its own window below.
     let mut pools: Vec<Vec<Vec<ProcessedNode>>> = Vec::new();
 
     for elem in elements {
@@ -116,14 +119,16 @@ pub fn apply_osm_land_override(
                         fill_rings(&mut land, &[ring], &map);
                         any_land = true;
                     }
-                } else if is_swimming_pool(&way.tags) && is_ring_closed(&way.nodes) {
+                } else if (is_swimming_pool(&way.tags) || is_dry_ground(&way.tags))
+                    && is_ring_closed(&way.nodes)
+                {
                     if let Some(ring) = clip_water_ring_to_bbox(&way.nodes, xzbbox) {
                         pools.push(vec![ring]);
                     }
                 }
             }
             ProcessedElement::Relation(rel) => {
-                if is_swimming_pool(&rel.tags) {
+                if is_swimming_pool(&rel.tags) || is_dry_ground(&rel.tags) {
                     let rings = relation_rings(rel, xzbbox);
                     if !rings.is_empty() {
                         pools.push(rings);
@@ -303,9 +308,9 @@ impl GridMap {
     }
 }
 
-/// Turns ESA water under a pool and its coping back to land. ESA often reads a pool as a
-/// pond, and the lake carve would then flood the basin. No shore band applies here: a
-/// pool complex can be water far from any land.
+/// Turns ESA water under a pool and its coping, or a sports ground, back to land. ESA often
+/// reads a pool, or a dark artificial pitch, as a pond, and the lake carve would then flood it.
+/// No shore band applies here: a pool complex can be water far from any land.
 fn pool_changes(
     grid: &[Vec<u8>],
     rings: &[Vec<ProcessedNode>],
@@ -790,6 +795,40 @@ mod tests {
         );
         assert_ne!(lc.grid[30][30], LC_WATER, "the middle stayed water");
         assert_ne!(lc.grid[30][7], LC_WATER, "the coping stayed water");
+    }
+
+    /// ESA water over a 40 by 25 pitch, and what is left of it with `tags` on the outline.
+    fn water_left_on_a_ground(tags: &[(&str, &str)]) -> usize {
+        let on = |x: usize, z: usize| (10..50).contains(&x) && (15..40).contains(&z);
+        let (mut lc, bbox) = grid_from(|x, z| {
+            if on(x, z) {
+                LC_WATER
+            } else {
+                LC_GRASSLAND
+            }
+        });
+        let ring = vec![
+            node(1, 10, 15),
+            node(2, 50, 15),
+            node(3, 50, 40),
+            node(4, 10, 40),
+            node(1, 10, 15),
+        ];
+        run(&mut lc, &bbox, &[way(9, ring, tags)]);
+        lc.grid.iter().flatten().filter(|&&c| c == LC_WATER).count()
+    }
+
+    #[test]
+    fn a_dark_artificial_pitch_is_not_a_pond() {
+        let pitch = ("leisure", "pitch");
+        assert_eq!(water_left_on_a_ground(&[pitch, ("sport", "soccer")]), 0);
+        assert_eq!(water_left_on_a_ground(&[pitch]), 0);
+        let track = [("leisure", "track"), ("sport", "athletics")];
+        assert_eq!(water_left_on_a_ground(&track), 0);
+        // A course on the water stays water, and so does ground of any other kind.
+        assert!(water_left_on_a_ground(&[pitch, ("sport", "water_polo;canoe")]) > 900);
+        assert!(water_left_on_a_ground(&[("leisure", "track"), ("sport", "horse_racing")]) > 900);
+        assert!(water_left_on_a_ground(&[("leisure", "park")]) > 900);
     }
 
     #[test]

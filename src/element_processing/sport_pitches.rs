@@ -86,6 +86,51 @@ pub(crate) fn default_surface(tags: &std::collections::HashMap<String, String>) 
     })
 }
 
+/// A running track mapped as a ring: a multipolygon with the infield as its hole. Drawn as a
+/// closed way it is only the track's line, so a way is left to that.
+pub(crate) fn is_running_ring(tags: &std::collections::HashMap<String, String>) -> bool {
+    tags.get("leisure").map(String::as_str) == Some("track")
+        && tags.get("type").map(String::as_str) == Some("multipolygon")
+        && has_sport(tags, &["athletics", "running"])
+}
+
+/// Ground laid for sport, which the satellite's land cover reads as a pond where it is a dark
+/// artificial pitch: a pitch, or a running track, unless the sport is held on the water.
+pub(crate) fn is_dry_ground(tags: &std::collections::HashMap<String, String>) -> bool {
+    let laid = match tags.get("leisure").map(String::as_str) {
+        Some("pitch") => true,
+        Some("track") => has_sport(tags, &["athletics", "running"]),
+        _ => false,
+    };
+    laid
+        && tags.get("surface").map(String::as_str) != Some("water")
+        && !tags.contains_key("water")
+        && tags.get("natural").map(String::as_str) != Some("water")
+        && !has_sport(
+            tags,
+            &[
+                "canoe",
+                "canoe_polo",
+                "kayak",
+                "kayaking",
+                "rowing",
+                "sailing",
+                "scuba_diving",
+                "surfing",
+                "swimming",
+                "wakeboarding",
+                "water_polo",
+                "water_ski",
+                "windsurfing",
+            ],
+        )
+}
+
+fn has_sport(tags: &std::collections::HashMap<String, String>, wanted: &[&str]) -> bool {
+    tags.get("sport")
+        .is_some_and(|s| s.split(';').any(|s| wanted.contains(&s.trim())))
+}
+
 // Unit direction of the way's longest edge, or None for degenerate geometry.
 pub(crate) fn longest_edge_dir(way: &ProcessedWay) -> Option<(f64, f64)> {
     let mut best: Option<((f64, f64), f64)> = None;
