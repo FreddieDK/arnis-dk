@@ -33,6 +33,8 @@ const MIN_BAND_CELLS: i32 = 1;
 const MAX_BAND_CELLS: i32 = 64;
 /// How far past a pool's outline ESA water goes back to land: the coping and a block more.
 const POOL_MARGIN_BLOCKS: f64 = 2.0;
+/// Water past a sports ground's edge up to this many square metres is the same false pond.
+const MAX_FALSE_POND_M2: f64 = 1500.0;
 /// A pool window past this many cells is a broken outline, not a pool.
 const MAX_POOL_WINDOW_CELLS: usize = 1 << 20;
 
@@ -82,6 +84,7 @@ pub fn apply_osm_land_override(
     let mut any_land = false;
     // Pools and sports grounds, handled each on its own window below.
     let mut pools: Vec<Vec<Vec<ProcessedNode>>> = Vec::new();
+    let mut grounds: Vec<Vec<Vec<ProcessedNode>>> = Vec::new();
 
     for elem in elements {
         match elem {
@@ -119,19 +122,28 @@ pub fn apply_osm_land_override(
                         fill_rings(&mut land, &[ring], &map);
                         any_land = true;
                     }
-                } else if (is_swimming_pool(&way.tags) || is_dry_ground(&way.tags))
-                    && is_ring_closed(&way.nodes)
-                {
+                } else if is_swimming_pool(&way.tags) && is_ring_closed(&way.nodes) {
                     if let Some(ring) = clip_water_ring_to_bbox(&way.nodes, xzbbox) {
                         pools.push(vec![ring]);
+                    }
+                } else if is_dry_ground(&way.tags) && is_ring_closed(&way.nodes) {
+                    if let Some(ring) = clip_water_ring_to_bbox(&way.nodes, xzbbox) {
+                        grounds.push(vec![ring]);
                     }
                 }
             }
             ProcessedElement::Relation(rel) => {
-                if is_swimming_pool(&rel.tags) || is_dry_ground(&rel.tags) {
+                let kind = if is_swimming_pool(&rel.tags) {
+                    Some(&mut pools)
+                } else if is_dry_ground(&rel.tags) {
+                    Some(&mut grounds)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
                     let rings = relation_rings(rel, xzbbox);
                     if !rings.is_empty() {
-                        pools.push(rings);
+                        kind.push(rings);
                     }
                     continue;
                 }
@@ -152,7 +164,7 @@ pub fn apply_osm_land_override(
             _ => {}
         }
     }
-    if !any_area && !any_land && pools.is_empty() {
+    if !any_area && !any_land && pools.is_empty() && grounds.is_empty() {
         return;
     }
 
@@ -199,6 +211,13 @@ pub fn apply_osm_land_override(
     let keep = |idx: usize| get_bit(&water_area, idx) || get_bit(&water_line, idx);
     for rings in &pools {
         pool_changes(grid, rings, &map, keep, &mut changes);
+    }
+    let most = (MAX_FALSE_POND_M2 * land_cover.cells_per_meter * land_cover.cells_per_meter)
+        .clamp(1.0, MAX_POOL_WINDOW_CELLS as f64) as usize;
+    for rings in &grounds {
+        let first = changes.len();
+        pool_changes(grid, rings, &map, keep, &mut changes);
+        pond_rest(grid, keep, most, first, &mut changes);
     }
     if changes.is_empty() {
         return;
@@ -376,6 +395,54 @@ fn pool_changes(
             out.push((x as u32, z as u32, class));
         }
     }
+}
+
+/// Adds the rest of a pond ESA saw on a sports ground, whose pixels reach a little past its
+/// edge, to the cells `changes` has from `first` on. Water that goes on past `most` cells, or
+/// that the map knows, is real and stays.
+fn pond_rest(
+    grid: &[Vec<u8>],
+    keep: impl Fn(usize) -> bool,
+    most: usize,
+    first: usize,
+    changes: &mut Vec<(u32, u32, u8)>,
+) {
+    let (width, height) = (grid[0].len(), grid.len());
+    let mut seen: HashMap<(usize, usize), u8> = changes[first..]
+        .iter()
+        .map(|&(x, z, class)| ((x as usize, z as usize), class))
+        .collect();
+    let on_ground = seen.len();
+    let mut stack: Vec<(usize, usize)> = seen.keys().copied().collect();
+    stack.sort_unstable();
+    let mut rest = Vec::new();
+    while let Some((x, z)) = stack.pop() {
+        let class = seen[&(x, z)];
+        let around = [
+            (x.wrapping_sub(1), z),
+            (x + 1, z),
+            (x, z.wrapping_sub(1)),
+            (x, z + 1),
+        ];
+        for (nx, nz) in around {
+            if nx >= width || nz >= height || grid[nz][nx] != LC_WATER {
+                continue;
+            }
+            if keep(nz * width + nx) {
+                return;
+            }
+            if seen.contains_key(&(nx, nz)) {
+                continue;
+            }
+            seen.insert((nx, nz), class);
+            rest.push((nx as u32, nz as u32, class));
+            stack.push((nx, nz));
+            if seen.len() > on_ground + most {
+                return;
+            }
+        }
+    }
+    changes.append(&mut rest);
 }
 
 /// Even-odd scanline fill of rings given in world coordinates into a grid bitset.
@@ -800,13 +867,7 @@ mod tests {
     /// ESA water over a 40 by 25 pitch, and what is left of it with `tags` on the outline.
     fn water_left_on_a_ground(tags: &[(&str, &str)]) -> usize {
         let on = |x: usize, z: usize| (10..50).contains(&x) && (15..40).contains(&z);
-        let (mut lc, bbox) = grid_from(|x, z| {
-            if on(x, z) {
-                LC_WATER
-            } else {
-                LC_GRASSLAND
-            }
-        });
+        let (mut lc, bbox) = grid_from(|x, z| if on(x, z) { LC_WATER } else { LC_GRASSLAND });
         let ring = vec![
             node(1, 10, 15),
             node(2, 50, 15),
@@ -829,6 +890,30 @@ mod tests {
         assert!(water_left_on_a_ground(&[pitch, ("sport", "water_polo;canoe")]) > 900);
         assert!(water_left_on_a_ground(&[("leisure", "track"), ("sport", "horse_racing")]) > 900);
         assert!(water_left_on_a_ground(&[("leisure", "park")]) > 900);
+    }
+
+    #[test]
+    fn a_pond_on_a_pitch_goes_whole_and_a_lake_beside_one_stays() {
+        let pitch = |to: i32| {
+            let ring = vec![
+                node(1, 10, 15),
+                node(2, to, 15),
+                node(3, to, 40),
+                node(4, 10, 40),
+                node(1, 10, 15),
+            ];
+            way(9, ring, &[("leisure", "pitch"), ("sport", "soccer")])
+        };
+        // A pond of ESA's, seven cells past the pitch.
+        let pond = |x: usize, z: usize| (24..37).contains(&x) && (20..30).contains(&z);
+        let (mut lc, bbox) = grid_from(|x, z| if pond(x, z) { LC_WATER } else { LC_GRASSLAND });
+        run(&mut lc, &bbox, &[pitch(30)]);
+        assert!(lc.grid.iter().flatten().all(|&c| c != LC_WATER));
+        // A coast the pitch reaches a little into.
+        let (mut lc, bbox) = coast();
+        run(&mut lc, &bbox, &[pitch(35)]);
+        assert_eq!(lc.grid[25][50], LC_WATER, "the sea stays");
+        assert_ne!(lc.grid[25][33], LC_WATER, "the pitch is dry");
     }
 
     #[test]

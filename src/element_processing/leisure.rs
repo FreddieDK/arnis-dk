@@ -93,6 +93,11 @@ fn leisure_area(
             }
         }
 
+        if crate::element_processing::sport_pitches::is_running_loop(element, args.scale) {
+            running_loop(editor, element, block_type, args.scale);
+            return;
+        }
+
         // Resolve the fill before painting the edge, for the same reason as in natural.rs:
         // a closed ring the fill refused must not leave a border around unfilled ground.
         // Hole cells are skipped where read, so the shared fill is not copied.
@@ -400,11 +405,37 @@ fn marina_water(area: &[(i32, i32)], coastlines: &[ProcessedWay]) -> HashSet<(i3
         .collect()
 }
 
-/// Leisure relations drawn as areas: parks, running tracks round their infield, and track
-/// areas raced by motor sport.
+/// Metres across a running track mapped as a line, without a `width`: five or six lanes.
+const RUNNING_TRACK_M: f64 = 7.0;
+
+/// The lanes of a running track mapped as the line round its infield, on the grass only.
+fn running_loop(editor: &mut WorldEditor, way: &ProcessedWay, block: Block, scale: f64) {
+    let metres = way
+        .tags
+        .get("width")
+        .and_then(|w| w.trim_end_matches('m').trim().parse::<f64>().ok())
+        .filter(|w| (1.0..=20.0).contains(w))
+        .unwrap_or(RUNNING_TRACK_M);
+    let half = metres * scale / 2.0;
+    let reach = half.ceil() as i32;
+    for pair in way.nodes.windows(2) {
+        for (x, _, z) in bresenham_line(pair[0].x, 0, pair[0].z, pair[1].x, 0, pair[1].z) {
+            for dx in -reach..=reach {
+                for dz in -reach..=reach {
+                    if f64::from(dx * dx + dz * dz) <= half * half {
+                        editor.set_block(block, x + dx, 0, z + dz, Some(&[GRASS_BLOCK]), None);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Leisure relations drawn as areas: parks, pitches, running tracks round their infield, and
+/// track areas raced by motor sport.
 pub fn relation_is_area(tags: &HashMap<String, String>) -> bool {
     match tags.get("leisure").map(String::as_str) {
-        Some("park") => true,
+        Some("park" | "pitch") => true,
         Some("track") => {
             raceways::track_area_block(tags).is_some()
                 || crate::element_processing::sport_pitches::is_running_ring(tags)
@@ -551,6 +582,45 @@ mod tests {
         let (lane, infield) = red(&[track, ring, ("sport", "running")]);
         assert!(lane > 300, "{lane} red blocks in the lanes");
         assert_eq!(infield, 0, "the infield keeps its lawn");
+    }
+
+    #[test]
+    fn a_running_track_drawn_as_a_line_keeps_its_infield() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(100.0, 100.0).unwrap();
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"]);
+        let red = |way: &ProcessedWay| {
+            let mut editor = test_editor(&xzbbox);
+            for x in 0..100 {
+                for z in 0..100 {
+                    editor.set_block(GRASS_BLOCK, x, 0, z, None, None);
+                }
+            }
+            let bridges = no_bridges(&editor);
+            generate_leisure(
+                &mut editor,
+                way,
+                &args,
+                &FloodFillCache::new(),
+                &BuildingFootprintBitmap::new_empty(),
+                &bridges,
+                &CoordinateBitmap::new_empty(),
+                &[],
+            );
+            (
+                count_blocks(&editor, 8..14, 20..80, 0, &[RED_TERRACOTTA]),
+                count_blocks(&editor, 20..80, 20..80, 0, &[RED_TERRACOTTA]),
+            )
+        };
+        let track = ("leisure", "track");
+        let sport = ("sport", "athletics");
+        let (lanes, infield) = red(&rect_way(1, 10, 10, 89, 89, &[track, sport]));
+        assert!(lanes > 300, "{lanes} red blocks in the lanes");
+        assert_eq!(infield, 0, "the infield keeps its lawn");
+        // An outline of the paved ground is filled.
+        let (_, filled) = red(&rect_way(2, 10, 10, 89, 89, &[track, sport, ("area", "yes")]));
+        assert_eq!(filled, 3600);
+        let (_, straight) = red(&rect_way(3, 10, 40, 89, 48, &[track, sport]));
+        assert!(straight > 400, "{straight} red blocks on the sprint track");
     }
 
     #[test]

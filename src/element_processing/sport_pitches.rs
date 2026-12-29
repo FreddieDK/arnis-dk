@@ -94,6 +94,31 @@ pub(crate) fn is_running_ring(tags: &std::collections::HashMap<String, String>) 
         && has_sport(tags, &["athletics", "running"])
 }
 
+/// A running track mapped as the line round its infield: a wide closed way of some length that
+/// nothing says is an area. A narrow one is the outline of a sprint track.
+pub(crate) fn is_running_loop(way: &ProcessedWay, scale: f64) -> bool {
+    let tag = |key: &str| way.tags.get(key).map(String::as_str);
+    if tag("leisure") != Some("track")
+        || tag("area") == Some("yes")
+        || tag("type") == Some("multipolygon")
+        || !has_sport(&way.tags, &["athletics", "running"])
+        || way.nodes.len() < 4
+        || (way.nodes[0].x, way.nodes[0].z)
+            != way.nodes.last().map_or((i32::MIN, 0), |n| (n.x, n.z))
+    {
+        return false;
+    }
+    let (mut twice, mut length) = (0.0, 0.0);
+    for w in way.nodes.windows(2) {
+        let (ax, az) = (f64::from(w[0].x), f64::from(w[0].z));
+        let (bx, bz) = (f64::from(w[1].x), f64::from(w[1].z));
+        twice += ax * bz - bx * az;
+        length += (bx - ax).hypot(bz - az);
+    }
+    let area = twice.abs() / 2.0;
+    area > 2500.0 * scale * scale && area > 0.04 * length * length
+}
+
 /// Ground laid for sport, which the satellite's land cover reads as a pond where it is a dark
 /// artificial pitch: a pitch, or a running track, unless the sport is held on the water.
 pub(crate) fn is_dry_ground(tags: &std::collections::HashMap<String, String>) -> bool {
@@ -102,8 +127,7 @@ pub(crate) fn is_dry_ground(tags: &std::collections::HashMap<String, String>) ->
         Some("track") => has_sport(tags, &["athletics", "running"]),
         _ => false,
     };
-    laid
-        && tags.get("surface").map(String::as_str) != Some("water")
+    laid && tags.get("surface").map(String::as_str) != Some("water")
         && !tags.contains_key("water")
         && tags.get("natural").map(String::as_str) != Some("water")
         && !has_sport(
