@@ -2074,11 +2074,8 @@ impl<'a> WorldEditor<'a> {
                 continue;
             }
             for (chunk, held) in held.chunks.iter() {
-                let Some(Value::List(entities)) = held.other.get("entities") else {
-                    continue;
-                };
-                for (index, entity) in entities.iter().enumerate() {
-                    let Value::Compound(e) = entity else { continue };
+                for (index, entity) in held.entities.iter().enumerate() {
+                    let Ok(e) = entity.decode() else { continue };
                     let is_frame = matches!(e.get("id"), Some(Value::String(id))
                         if id == "minecraft:item_frame" || id == "minecraft:glow_item_frame");
                     let int = |k: &str| match e.get(k) {
@@ -2213,9 +2210,7 @@ impl<'a> WorldEditor<'a> {
             else {
                 continue;
             };
-            if let Some(Value::List(entities)) = chunk.other.get_mut("entities") {
-                entities.remove(f.index);
-            }
+            chunk.entities.remove(f.index);
             self.frame_cells.remove(&f.cell);
         }
         FRAMES_LEFT_OUT.fetch_add(out.len(), std::sync::atomic::Ordering::Relaxed);

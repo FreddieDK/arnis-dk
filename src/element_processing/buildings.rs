@@ -23525,6 +23525,8 @@ pub fn generate_buildings(
             .iter()
             .map(|h| h.way.nodes.as_slice())
             .collect();
+        let eave_y = config.start_y_offset + config.building_height + config.abs_terrain_offset + 1;
+        let others = roof_edge_shapes(editor, &pitched_area, eave_y);
         generate_building_roof(
             editor,
             element,
@@ -23546,11 +23548,7 @@ pub fn generate_buildings(
             outline_turned,
         );
         // Arnis-DK: the eave that follows a stepped wall leaves a tooth at every step.
-        trim_loose_roof_pieces(
-            editor,
-            &pitched_area,
-            config.start_y_offset + config.building_height + config.abs_terrain_offset + 1,
-        );
+        trim_loose_roof_pieces(editor, &pitched_area, eave_y, &others);
 
         // Tower ring above the podium roof; full height so top-floor
         // treatment stays at the actual top.
@@ -23674,34 +23672,15 @@ const ROOF_EDGE_RISE: i32 = 40;
 /// piece of eave or verge has the roof behind it, standing on the wall, so it stays; a sill
 /// lies under the eaves and is not looked at. In the middle of Slagelse 714 pieces hung
 /// loose; this takes the teeth among them.
-fn trim_loose_roof_pieces(editor: &mut WorldEditor, floor: &[(i32, i32)], eave_y: i32) {
-    if floor.is_empty() {
-        return;
-    }
-    let cells: FnvHashSet<(i32, i32)> = floor.iter().copied().collect();
-    let near = |x: i32, z: i32| {
-        (-ROOF_EDGE_REACH..=ROOF_EDGE_REACH).any(|dx| {
-            (-ROOF_EDGE_REACH..=ROOF_EDGE_REACH).any(|dz| cells.contains(&(x + dx, z + dz)))
-        })
-    };
-    // The edge: cells within reach of the floor that are not deep inside it.
-    let (x0, x1) = (
-        floor.iter().map(|c| c.0).min().unwrap() - ROOF_EDGE_REACH,
-        floor.iter().map(|c| c.0).max().unwrap() + ROOF_EDGE_REACH,
-    );
-    let (z0, z1) = (
-        floor.iter().map(|c| c.1).min().unwrap() - ROOF_EDGE_REACH,
-        floor.iter().map(|c| c.1).max().unwrap() + ROOF_EDGE_REACH,
-    );
-    let edge: Vec<(i32, i32)> = (x0..=x1)
-        .flat_map(|x| (z0..=z1).map(move |z| (x, z)))
-        .filter(|&(x, z)| {
-            near(x, z)
-                && [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                    .iter()
-                    .any(|&(dx, dz)| !cells.contains(&(x + dx, z + dz)))
-        })
-        .collect();
+///
+/// What `others` built before the roof was laid (`roof_edge_shapes`) is theirs, and stays.
+fn trim_loose_roof_pieces(
+    editor: &mut WorldEditor,
+    floor: &[(i32, i32)],
+    eave_y: i32,
+    others: &FnvHashSet<(i32, i32, i32)>,
+) {
+    let edge = roof_edge(floor);
     let solid = |b: Option<Block>| {
         b.is_some_and(|b| {
             let name = b.name();
@@ -23731,7 +23710,7 @@ fn trim_loose_roof_pieces(editor: &mut WorldEditor, floor: &[(i32, i32)], eave_y
                 if !(name.ends_with("_stairs") || name.ends_with("_slab")) {
                     continue;
                 }
-                if solid(editor.get_block_absolute(x, y - 1, z)) {
+                if others.contains(&(x, y, z)) || solid(editor.get_block_absolute(x, y - 1, z)) {
                     continue;
                 }
                 let held = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dz)| {
@@ -23750,6 +23729,56 @@ fn trim_loose_roof_pieces(editor: &mut WorldEditor, floor: &[(i32, i32)], eave_y
             editor.set_block_absolute(AIR, x, y, z, None, Some(&[]));
         }
     }
+}
+
+/// The stairs and slabs that stand where a roof's edge will be, before it is laid.
+fn roof_edge_shapes(
+    editor: &WorldEditor,
+    floor: &[(i32, i32)],
+    eave_y: i32,
+) -> FnvHashSet<(i32, i32, i32)> {
+    let mut out = FnvHashSet::default();
+    for (x, z) in roof_edge(floor) {
+        for y in eave_y..eave_y + ROOF_EDGE_RISE {
+            if editor.get_block_absolute(x, y, z).is_some_and(|b| {
+                let name = b.name();
+                name.ends_with("_stairs") || name.ends_with("_slab")
+            }) {
+                out.insert((x, y, z));
+            }
+        }
+    }
+    out
+}
+
+/// The cells within reach of a roof's floor that are not deep inside it.
+fn roof_edge(floor: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    if floor.is_empty() {
+        return Vec::new();
+    }
+    let cells: FnvHashSet<(i32, i32)> = floor.iter().copied().collect();
+    let near = |x: i32, z: i32| {
+        (-ROOF_EDGE_REACH..=ROOF_EDGE_REACH).any(|dx| {
+            (-ROOF_EDGE_REACH..=ROOF_EDGE_REACH).any(|dz| cells.contains(&(x + dx, z + dz)))
+        })
+    };
+    let (x0, x1) = (
+        floor.iter().map(|c| c.0).min().unwrap() - ROOF_EDGE_REACH,
+        floor.iter().map(|c| c.0).max().unwrap() + ROOF_EDGE_REACH,
+    );
+    let (z0, z1) = (
+        floor.iter().map(|c| c.1).min().unwrap() - ROOF_EDGE_REACH,
+        floor.iter().map(|c| c.1).max().unwrap() + ROOF_EDGE_REACH,
+    );
+    (x0..=x1)
+        .flat_map(|x| (z0..=z1).map(move |z| (x, z)))
+        .filter(|&(x, z)| {
+            near(x, z)
+                && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                    .iter()
+                    .any(|&(dx, dz)| !cells.contains(&(x + dx, z + dz)))
+        })
+        .collect()
 }
 
 /// Arnis-DK: what lies on a wall or against it without being wall: the carpet on a sill,
@@ -42290,7 +42319,7 @@ mod facade_integration_tests {
         editor.set_block_absolute(POLISHED_GRANITE_SLAB, 8, 6, 20, None, None);
         // A window sill under the eaves, beside nothing but its wall.
         editor.set_block_absolute(SMOOTH_STONE_SLAB, 9, 3, 15, None, None);
-        trim_loose_roof_pieces(&mut editor, &floor, 6);
+        trim_loose_roof_pieces(&mut editor, &floor, 6, &FnvHashSet::default());
         assert!(
             editor.get_block_absolute(8, 6, 20).is_none_or(|b| b == AIR),
             "the tooth goes"
