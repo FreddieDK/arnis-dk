@@ -321,6 +321,13 @@ impl ElevationData {
             .min()
     }
 
+    /// Block the lowest terrain in the grid stands on.
+    pub fn lowest_block(&self) -> Option<i32> {
+        let heights = self.heights.iter().flatten().copied();
+        let lowest = heights.fold(f32::INFINITY, f32::min);
+        lowest.is_finite().then(|| f64::from(lowest).round() as i32)
+    }
+
     pub fn remap_rows_to_mercator(&mut self, lat_top: f64, lat_bottom: f64) {
         let rows = self.height;
         crate::grid_ops::remap_rows_in_place(
@@ -557,8 +564,8 @@ pub fn fetch_elevation_data(
     let (bbox_height_m, bbox_width_m) = geo_distance(bbox.min(), bbox.max());
     // A One World area smooths with the metres per cell of its frame, not of its own
     // bbox, so both sides of a seam use the same sigma.
-    let m_per_cell = seam.filter(|s| s.pad > 0).map_or_else(
-        || (bbox_width_m / grid_width as f64 + bbox_height_m / grid_height as f64) * 0.5,
+    let m_per_cell = seam.filter(|s| s.pad > 0).map_or(
+        (bbox_width_m / grid_width as f64 + bbox_height_m / grid_height as f64) * 0.5,
         |_| 1.0 / scale,
     );
     // Both passes target Earth DSM defects and actively damage altimetry: the outlier

@@ -59,7 +59,7 @@ impl LineGrid {
                 }
             }
         }
-        (weight > 0.0).then(|| sum / weight)
+        (weight > 0.0).then_some(sum / weight)
     }
 }
 
@@ -189,8 +189,8 @@ impl Climate {
         }
         // Shares along one irregular field, so each material forms patches and the
         // listed order is also the order they grade into one another.
-        let n = ground_noise(x, z, 9, 0x00C1_1A7E);
         let pick = |bands: &[(f64, (Block, Block))]| {
+            let n = ground_noise(x, z, 9, 0x00C1_1A7E);
             let (surface, under) = bands
                 .iter()
                 .find(|(upto, _)| n < *upto)

@@ -1,6 +1,6 @@
 //! Generic Sponge .schem loader keeping full blocks + states, for stamping props.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -670,6 +670,7 @@ fn drawing_block<'a>(name: &'a str) -> Result<Option<Drawn<'a>>, String> {
         // An invisible light only shines: its level and nothing else.
         "light" => k == "level",
         "water" => k == "level" || KEPT_STATES.contains(&k),
+        "bubble_column" => k == "drag",
         _ => KEPT_STATES.contains(&k) || (k == "lit" && lit_as_drawn(base)),
     };
     Ok(Some(Drawn {
@@ -713,10 +714,33 @@ fn safe_states(drawn: &Drawn, built_in: Option<Value>) -> HashMap<String, Value>
     states
 }
 
-/// Why a block a drawing's list says it uses keeps the drawing out, if it does; and whether
-/// the block lies beyond the table.
-pub fn drawing_block_listed(name: &str) -> Result<bool, String> {
-    drawing_block(name).map(|drawn| drawn.is_some_and(|d| d.table.is_none()))
+/// Drawing palettes are nested. Every output takes the shared table, Bedrock
+/// also takes names with tested translations, and modern Java takes every
+/// name accepted by `drawing_block`. The most restrictive block decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DrawingPalette {
+    Shared,
+    Bedrock,
+    Java,
+}
+
+impl DrawingPalette {
+    fn extra(name: &str) -> Self {
+        if crate::bedrock_block_map::supports_drawing_block(name) {
+            Self::Bedrock
+        } else {
+            Self::Java
+        }
+    }
+}
+
+/// Check the advertised palette before downloading. The file is checked
+/// independently, even when its listing omits a block.
+pub(crate) fn drawing_block_listed(name: &str) -> Result<DrawingPalette, String> {
+    Ok(match drawing_block(name)? {
+        Some(drawn) if drawn.table.is_none() => DrawingPalette::extra(drawn.name),
+        _ => DrawingPalette::Shared,
+    })
 }
 
 /// A relief's block by a drawing's rules (`None` air), with beyond-table, falls and bears flags.
@@ -763,8 +787,9 @@ fn map_drawing_block(
     Ok(Some(BlockWithProperties::new(block, states)))
 }
 
-/// Most cells a drawing's box spans, and most of them that hold a block.
-const MAX_DRAWN_VOLUME: usize = 1 << 24;
+/// Most cells a drawing's box spans, as many as its file may unpack to, and most of them that
+/// hold a block.
+pub(crate) const MAX_DRAWN_VOLUME: usize = 32 << 20;
 const MAX_DRAWN_CELLS: usize = 2_000_000;
 /// Most a tag of a drawing's file may nest, most tags it may hold, most bytes a name or text.
 const MAX_NBT_DEPTH: usize = 16;
@@ -1032,66 +1057,258 @@ pub fn load_palettized_in_box(gz_bytes: &[u8]) -> Result<(PalettizedSchematic, i
     })
 }
 
-/// A drawing whole or not at all, with its box's height and whether it goes beyond the table.
+/// A drawing, its height and the palette needed to place it.
 pub fn load_drawing(
     gz_bytes: &[u8],
     max_unpacked: u64,
     named: bool,
     ground_y: i32,
-) -> Result<(PalettizedSchematic, i32, bool), String> {
-    let beyond = std::cell::Cell::new(false);
-    let name = |name: &str| {
-        beyond.set(true);
-        match named {
-            true => Block::drawn(name),
-            false => Some(UNNAMED),
-        }
+) -> Result<(PalettizedSchematic, i32, DrawingPalette), String> {
+    let (drawing, height, states, required) = read_drawing(gz_bytes, max_unpacked, named)?;
+    nothing_falls(&drawing, &states, ground_y)?;
+    Ok((drawing, height, required))
+}
+
+/// A drawing's file, size and origin, and where that lies from the first's of its group.
+pub(crate) struct DrawingFile<'a> {
+    pub schem: &'a [u8],
+    pub size: [i32; 3],
+    pub origin: [i32; 3],
+    pub at: (f64, f64),
+}
+
+/// The whole offset nearest `at`, or of two nearly as near where `columns` meet less of `taken`.
+fn apart(taken: &HashSet<(i32, i32)>, columns: &HashSet<(i32, i32)>, at: (f64, f64)) -> (i32, i32) {
+    let beside = |v: f64| match (v - v.round()).abs() < 0.4 {
+        true => [v.round() as i32; 2],
+        false => [v.floor() as i32, v.ceil() as i32],
     };
-    // Per palette slot: the name of a block that falls, and whether it holds one up.
-    let kinds = std::cell::RefCell::new(Vec::new());
+    let all = beside(at.0).map(|x| beside(at.1).map(|z| (x, z)));
+    let cost = |&(x, z): &(i32, i32)| {
+        let met = columns
+            .iter()
+            .filter(|c| taken.contains(&(c.0 + x, c.1 + z)));
+        let off = (f64::from(x) - at.0).powi(2) + (f64::from(z) - at.1).powi(2);
+        (met.count(), (off * 1e6).round() as i64, x, z)
+    };
+    let best = all.into_iter().flatten().min_by_key(cost);
+    best.unwrap_or_default()
+}
+
+/// `files` turned by any angle, all as one about the first's origin.
+pub(crate) fn turn_drawings(
+    files: &[DrawingFile],
+    max_unpacked: impl Fn([i32; 3]) -> u64,
+    degrees: f64,
+) -> Result<Vec<super::free_turn::Cells>, String> {
+    use super::free_turn::{turned, turned_together, Cells};
+    let read = |file: &DrawingFile| -> Result<Cells, String> {
+        let most = max_unpacked(file.size);
+        let (drawing, height, states, _) = read_drawing(file.schem, most, false)?;
+        if [drawing.width, height, drawing.length] != file.size {
+            return Err(OTHER_SIZE.to_string());
+        }
+        let voxels = drawing.voxels.into_iter();
+        Ok(Cells {
+            size: file.size,
+            origin: file.origin,
+            states,
+            voxels: voxels.map(|(x, y, z, s)| (x, y, z, s.into())).collect(),
+            shared: Vec::new(),
+        })
+    };
+    if let [alone] = files {
+        return Ok(vec![turned(read(alone)?, degrees)]);
+    }
+    let mut members: Vec<(Cells, (i32, i32))> = Vec::new();
+    let mut taken: HashSet<(i32, i32)> = HashSet::new();
+    for file in files {
+        let cells = read(file)?;
+        let at = |v: &(i16, i16, i16, u16)| {
+            (
+                i32::from(v.0) - cells.origin[0],
+                i32::from(v.2) - cells.origin[2],
+            )
+        };
+        let columns: HashSet<(i32, i32)> = cells.voxels.iter().map(at).collect();
+        let to = apart(&taken, &columns, file.at);
+        taken.extend(columns.iter().map(|c| (c.0 + to.0, c.1 + to.1)));
+        members.push((cells, to));
+    }
+    Ok(turned_together(members, degrees))
+}
+
+/// The blocks of turned cells, the shared ones last, and their required palette.
+pub(crate) fn turned_blocks(
+    cells: &super::free_turn::Cells,
+    named: bool,
+) -> Result<(PalettizedSchematic, DrawingPalette), String> {
+    let [width, height, length] = cells.size;
+    if (width * height * length) as usize > MAX_DRAWN_VOLUME
+        || cells.voxels.len() + cells.shared.len() > MAX_DRAWN_CELLS
+        || cells.states.len() > 256
+    {
+        return Err("turned with this world it is larger than a drawing may be".to_string());
+    }
+    let required = std::cell::Cell::new(DrawingPalette::Shared);
+    let name = drawn_name(named, &required);
+    let mut palette = Vec::with_capacity(cells.states.len());
+    for state in &cells.states {
+        palette.push(map_drawing_block(state, &name)?.ok_or("schem: a block turned to air")?);
+    }
+    let voxels = cells.voxels.iter().chain(&cells.shared);
+    let drawing = PalettizedSchematic {
+        width,
+        length,
+        palette,
+        voxels: voxels.map(|&(x, y, z, s)| (x, y, z, s as u8)).collect(),
+    };
+    nothing_falls(&drawing, &cells.states, cells.origin[1])?;
+    Ok((drawing, required.get()))
+}
+
+/// Why a file that is not as its entry lists it is left out.
+pub(crate) const OTHER_SIZE: &str = "it is not of its listed size";
+
+/// The block of a name beyond the table; while a drawing is only judged, a stand-in.
+fn drawn_name(
+    named: bool,
+    required: &std::cell::Cell<DrawingPalette>,
+) -> impl Fn(&str) -> Option<Block> + '_ {
+    move |name| {
+        required.set(required.get().max(DrawingPalette::extra(name)));
+        if named {
+            Block::drawn(name)
+        } else {
+            Some(UNNAMED)
+        }
+    }
+}
+
+/// A drawing's blocks, height, states and required palette.
+fn read_drawing(
+    gz_bytes: &[u8],
+    max_unpacked: u64,
+    named: bool,
+) -> Result<(PalettizedSchematic, i32, Vec<String>, DrawingPalette), String> {
+    let required = std::cell::Cell::new(DrawingPalette::Shared);
+    let name = drawn_name(named, &required);
+    let states = std::cell::RefCell::new(Vec::new());
     let (drawing, height) = load_in_box(gz_bytes, max_unpacked, true, |state| {
         let block = map_drawing_block(state, &name)?;
         if block.is_some() {
-            let base = state.split('[').next().unwrap_or(state);
-            let base = base.strip_prefix("minecraft:").unwrap_or(base);
-            let falling = falls(base).then(|| base.to_string());
-            kinds
-                .borrow_mut()
-                .push((falling, !GIVES_WAY.contains(&base)));
+            states.borrow_mut().push(state.to_string());
         }
         Ok(block)
     })?;
-    let kinds: Vec<(Option<String>, bool)> = kinds.into_inner();
+    Ok((drawing, height, states.into_inner(), required.get()))
+}
+
+/// A drawing's cells as the turn takes them.
+#[cfg(test)]
+pub(crate) fn read_cells(gz_bytes: &[u8], origin: [i32; 3]) -> super::free_turn::Cells {
+    let (drawing, height, states, _) = read_drawing(gz_bytes, 32 << 20, false).unwrap();
+    let voxels = drawing.voxels.into_iter();
+    super::free_turn::Cells {
+        size: [drawing.width, height, drawing.length],
+        origin,
+        states,
+        voxels: voxels.map(|(x, y, z, s)| (x, y, z, s.into())).collect(),
+        shared: Vec::new(),
+    }
+}
+
+/// Refuses a drawing that holds a block the game would let fall.
+fn nothing_falls(
+    drawing: &PalettizedSchematic,
+    states: &[String],
+    ground_y: i32,
+) -> Result<(), String> {
+    // Per palette slot: the name of a block that falls, and whether it holds one up.
+    let kinds: Vec<(Option<&str>, bool)> = states
+        .iter()
+        .map(|state| {
+            let base = state.split('[').next().unwrap_or(state);
+            let base = base.strip_prefix("minecraft:").unwrap_or(base);
+            (falls(base).then_some(base), !GIVES_WAY.contains(&base))
+        })
+        .collect();
     if kinds.iter().any(|k| k.0.is_some()) {
-        let at: HashMap<(i16, i16, i16), u8> = drawing
-            .voxels
-            .iter()
-            .map(|&(x, y, z, s)| ((x, y, z), s))
-            .collect();
-        let mut lowest: HashMap<(i16, i16), i16> = HashMap::new();
+        // A file's cells come layer by layer and row by row, turned ones do not.
+        let place = |v: &(i16, i16, i16, u8)| (v.1, v.2, v.0);
+        let mut cells = std::borrow::Cow::Borrowed(drawing.voxels.as_slice());
+        if !cells.is_sorted_by_key(place) {
+            cells.to_mut().sort_unstable_by_key(place);
+        }
+        let at = |x: i16, y: i16, z: i16| {
+            let i = cells.binary_search_by_key(&(y, z, x), place);
+            i.ok().map(|i| usize::from(cells[i].3))
+        };
+        let column = |x: i16, z: i16| x as usize + z as usize * drawing.width as usize;
+        let mut lowest = vec![i16::MAX; drawing.width as usize * drawing.length as usize];
         for &(x, y, z, _) in &drawing.voxels {
-            let low = lowest.entry((x, z)).or_insert(y);
+            let low = &mut lowest[column(x, z)];
             *low = (*low).min(y);
         }
         for &(x, y, z, s) in &drawing.voxels {
-            let Some(falling) = &kinds[s as usize].0 else {
+            let Some(falling) = kinds[s as usize].0 else {
                 continue;
             };
-            let held = at.get(&(x, y - 1, z)).is_some_and(|&b| kinds[b as usize].1);
+            let held = y > 0 && at(x, y - 1, z).is_some_and(|b| kinds[b].1);
             // The lowest block of a column on the ground stands on what the placer fills under it.
-            let borne = lowest[&(x, z)] == y && i32::from(y) <= ground_y;
+            let borne = lowest[column(x, z)] == y && i32::from(y) <= ground_y;
             if !held && !borne {
                 return Err(format!("{falling} in it would fall"));
             }
         }
     }
-    Ok((drawing, height, beyond.get()))
+    Ok(())
 }
 
 /// Blocks the game lets fall where nothing holds them up.
 fn falls(base: &str) -> bool {
     let anvil = matches!(base, "anvil" | "chipped_anvil" | "damaged_anvil");
     anvil || matches!(base, "sand" | "red_sand" | "gravel") || base.ends_with("_concrete_powder")
+}
+
+/// A palette's entries by index. The small ones, all a sound file uses, are not hashed.
+pub(crate) struct ByIndex<T> {
+    dense: Vec<Option<T>>,
+    rest: HashMap<i32, T>,
+}
+
+impl<T: Copy> ByIndex<T> {
+    const DENSE: usize = 1 << 12;
+
+    pub fn new() -> Self {
+        Self {
+            dense: Vec::new(),
+            rest: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, index: i32) -> Option<T> {
+        match self.dense.get(index as usize) {
+            Some(&entry) => entry,
+            None if self.rest.is_empty() => None,
+            None => self.rest.get(&index).copied(),
+        }
+    }
+
+    pub fn insert(&mut self, index: i32, entry: T) {
+        match usize::try_from(index) {
+            Ok(i) if i < Self::DENSE => {
+                if self.dense.len() <= i {
+                    self.dense.resize(i + 1, None);
+                }
+                self.dense[i] = Some(entry);
+            }
+            _ => {
+                self.rest.insert(index, entry);
+            }
+        }
+    }
 }
 
 /// `strict`: the file is from outside the build, and anything amiss in it refuses it whole.
@@ -1103,7 +1320,10 @@ fn load_in_box(
 ) -> Result<(PalettizedSchematic, i32), String> {
     // Scoped so the decompressed NBT is freed before the voxel list grows.
     let root: Value = {
-        let mut raw = Vec::new();
+        // A gzip file ends in its unpacked size, which a broken one may overstate.
+        let unpacked = gz_bytes.last_chunk().map_or(0, |b| u32::from_le_bytes(*b));
+        let room = u64::from(unpacked).min(max_unpacked).min(32 << 20);
+        let mut raw = Vec::with_capacity(room as usize + 1);
         flate2::read::GzDecoder::new(gz_bytes)
             .take(max_unpacked.saturating_add(1))
             .read_to_end(&mut raw)
@@ -1142,20 +1362,23 @@ fn load_in_box(
 
     // Compacted so the per-voxel index stays a byte however sparse the source is.
     let mut palette: Vec<BlockWithProperties> = Vec::new();
-    let mut idx_to_slot: HashMap<i32, u8> = HashMap::new();
-    let mut listed: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    // No slot for a listed block the caller leaves out.
+    let mut slots: ByIndex<Option<u8>> = ByIndex::new();
     for (name, v) in palette_c {
         if let Value::Int(i) = v {
             // Which of two entries of one index a cell takes would hang on the hash order.
-            if !listed.insert(*i) && strict {
+            let listed = slots.get(*i).is_some();
+            if listed && strict {
                 return Err("schem: two palette entries share an index".into());
             }
             if let Some(bwp) = block(name)? {
                 if palette.len() >= 256 {
                     return Err("schem: more than 256 rendered palette entries".into());
                 }
-                idx_to_slot.insert(*i, palette.len() as u8);
+                slots.insert(*i, Some(palette.len() as u8));
                 palette.push(bwp);
+            } else if !listed {
+                slots.insert(*i, None);
             }
         } else if strict {
             return Err("schem: a palette entry has no index".into());
@@ -1178,17 +1401,24 @@ fn load_in_box(
     }
 
     let wl = width * length;
-    let mut voxels: Vec<(i16, i16, i16, u8)> = Vec::new();
+    // Counted first: a big model's list would be copied, and held twice, each time it grew.
+    let drawn = varint_indices(data.iter().as_slice())
+        .take(volume)
+        .filter(|&idx| slots.get(idx).flatten().is_some())
+        .count();
+    let most = if strict { MAX_DRAWN_CELLS } else { volume };
+    let mut voxels: Vec<(i16, i16, i16, u8)> = Vec::with_capacity(drawn.min(most));
     let mut seen = 0usize;
     for (i, idx) in varint_indices(data.iter().as_slice()).enumerate() {
         if i >= volume {
             return Err("schem: BlockData longer than Width*Height*Length".into());
         }
         seen = i + 1;
-        if strict && !listed.contains(&idx) {
+        let slot = slots.get(idx);
+        if strict && slot.is_none() {
             return Err("schem: a cell holds a block the palette does not list".into());
         }
-        if let Some(&slot) = idx_to_slot.get(&idx) {
+        if let Some(slot) = slot.flatten() {
             // A solid box would cost gigabytes once the placer maps it.
             if strict && voxels.len() >= MAX_DRAWN_CELLS {
                 return Err("schem: it holds more blocks than a drawing may".into());
@@ -1208,8 +1438,6 @@ fn load_in_box(
             "schem: BlockData has {seen} entries, expected {volume}"
         ));
     }
-
-    voxels.shrink_to_fit();
 
     Ok((
         PalettizedSchematic {
@@ -1706,6 +1934,20 @@ fn plant_holds(editor: &WorldEditor, x: i32, y: i32, z: i32, plant: Block) -> bo
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_drawing_beside_another_goes_where_they_meet_least() {
+        let floor = |w: i32, l: i32| -> HashSet<(i32, i32)> {
+            (0..w).flat_map(|x| (0..l).map(move |z| (x, z))).collect()
+        };
+        let (one, two) = (floor(20, 12), floor(14, 9));
+        // Half way it gives way, and what fits wall to wall stays there.
+        assert_eq!(apart(&one, &two, (19.45, 1.2)), (20, 1));
+        assert_eq!(apart(&one, &two, (20.45, 1.2)), (20, 1));
+        assert_eq!(apart(&one, &two, (19.1, 1.2)), (19, 1));
+        assert_eq!(apart(&one, &two, (-13.45, -0.4)), (-14, 0));
+        assert_eq!(apart(&HashSet::new(), &one, (0.0, 0.0)), (0, 0));
+    }
+
     /// A model's plant lands only on ground: its own block, or the terrain the ground pass lays.
     #[test]
     fn a_models_plants_need_ground_under_them() {
@@ -1959,9 +2201,11 @@ mod tests {
         }
     }
 
-    /// A box of `size` filled with stone.
-    fn solid_schem(size: [i16; 3]) -> Vec<u8> {
-        let volume = size.iter().map(|&s| s as usize).product();
+    /// A box of `size` with stone in its lowest `layers`.
+    fn stone_schem(size: [i16; 3], layers: i16) -> Vec<u8> {
+        let [width, height, length] = size.map(|s| s as usize);
+        let mut cells = vec![0; width * height * length];
+        cells[..width * layers as usize * length].fill(1);
         let palette = [
             ("minecraft:air", Value::Int(0)),
             ("minecraft:stone", Value::Int(1)),
@@ -1973,7 +2217,7 @@ mod tests {
             ),
             (
                 "Data".to_string(),
-                Value::ByteArray(fastnbt::ByteArray::new(vec![1; volume])),
+                Value::ByteArray(fastnbt::ByteArray::new(cells)),
             ),
         ]);
         let schematic = HashMap::from([
@@ -1989,12 +2233,17 @@ mod tests {
     // A small file of a large solid box would cost gigabytes at placing.
     #[test]
     fn a_drawing_holds_a_bounded_box_and_count_of_blocks() {
-        let load = |size: [i16; 3]| load_drawing(&solid_schem(size), 32 << 20, false, 0);
-        let why = load([256, 384, 256]).err().unwrap();
+        let load = |size: [i16; 3], layers: i16| {
+            let file = stone_schem(size, layers);
+            load_drawing(&file, 48 << 20, false, 0).map(|d| d.0.voxels.len())
+        };
+        let why = load([256, 520, 256], 1).err().unwrap();
         assert!(why.contains("box is larger"), "{why}");
-        let why = load([200, 60, 200]).err().unwrap();
+        let why = load([200, 60, 200], 60).err().unwrap();
         assert!(why.contains("more blocks"), "{why}");
-        assert_eq!(load([100, 60, 100]).unwrap().0.voxels.len(), 600_000);
+        assert_eq!(load([100, 60, 100], 60), Ok(600_000));
+        // The box of the tallest tower there is.
+        assert_eq!(load([150, 830, 150], 2), Ok(45_000));
     }
 
     fn kept_states(name: &str) -> Option<Vec<String>> {
@@ -2182,7 +2431,11 @@ mod tests {
             "terracotta",
             "yellow_concrete",
         ] {
-            assert_eq!(drawing_block_listed(name), Ok(false), "{name}");
+            assert_eq!(
+                drawing_block_listed(name),
+                Ok(DrawingPalette::Shared),
+                "{name}"
+            );
         }
     }
 
@@ -2207,7 +2460,7 @@ mod tests {
             .collect();
         let schem = test_schem([drawn.len() as i16, 1, 1], &cells);
         let (drawing, _, beyond) = load_drawing(&schem, 32 << 20, false, 0).unwrap();
-        assert!(!beyond);
+        assert_eq!(beyond, DrawingPalette::Shared);
         let mut out = vec![String::new(); drawn.len()];
         for &(x, _, _, slot) in &drawing.voxels {
             let block = &drawing.palette[slot as usize];
@@ -2264,6 +2517,28 @@ mod tests {
             ([0, 2, 0], "minecraft:anvil[facing=north]"),
         ];
         assert!(load(&anvil, 0).is_err());
+    }
+
+    // Turned cells come column by column, a file's layer by layer.
+    #[test]
+    fn a_turned_drawing_keeps_a_block_that_is_held_up() {
+        let load = |held: bool| {
+            let columns = (0..6).flat_map(|x| [(x, 0, 0, 0), (x, 1, 0, 1)]);
+            let cells = crate::structures::free_turn::Cells {
+                size: [6, 2, 1],
+                origin: [0, 0, 0],
+                states: ["minecraft:stone", "minecraft:sand"]
+                    .map(String::from)
+                    .into(),
+                voxels: columns
+                    .filter(|&(x, y, ..)| held || x != 5 || y > 0)
+                    .collect(),
+                shared: vec![(2, 1, 0, 1)],
+            };
+            turned_blocks(&cells, false)
+        };
+        assert!(load(true).is_ok());
+        assert!(load(false).is_err());
     }
 
     // BlockData must match the declared volume. A stream that runs long or short

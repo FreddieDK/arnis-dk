@@ -1,8 +1,8 @@
 # Arnis-DK
 
 Generate real places in Denmark as Minecraft worlds, with buildings from official Danish
-geodata. Arnis-DK builds on [Arnis](https://github.com/louis-e/arnis) 3.5.0 and its
-development branch up to 5 December 2026, which provides terrain, roads, vegetation and
+geodata. Arnis-DK builds on [Arnis](https://github.com/louis-e/arnis) 3.6.0 and its
+development branch up to 29 December 2026, which provides terrain, roads, vegetation and
 world generation.
 
 ## What it adds
@@ -24,6 +24,8 @@ world generation.
   [colours the oblique photos show](danish_data/README.md#facade-colours-from-oblique-photos).
   A colour mapped in OpenStreetMap wins. Older houses the register only calls brick take
   Arnis' own mix of colours, as most of them are painted.
+- Danish walls and roofs in Arnis' Nordic colours, not those of the brick coast it counts
+  Denmark to since 3.6.0.
 - Calm fronts on small houses, plain low gables on low ones, additions that match their
   house, church towers, shopfronts where shops are mapped, café canopies on posts.
 - Tidier details: finished doorways, no holes beside windows, no loose roof edges, shop
@@ -34,6 +36,8 @@ world generation.
 
 - Landmarks made from oblique aerial photos (skråfotos) can be connected with
   `--landmarks-dir <folder>` or `ARNIS_DK_LANDMARKS`. The models are private and not included.
+- With such a folder the run reads no models from the lists published online (the ImmersiveMap
+  catalogue and Arnis' building entries), so only the folder's stand on a building.
 
 **Bridges**
 
@@ -44,7 +48,10 @@ world generation.
 
 - Real hedges and scrub, fewer trees in towns, fields as grass (`--fields classic` for
   Arnis' crops) and wind turbines at their real size.
+- Running tracks as red lanes round their lawn, whether mapped as a line, a ring or an area.
 - Keeps coastal water and bridges when open sea is skipped.
+- Streets level with the sidewalk and no Christmas decorations, unless asked for
+  (`--lowered-streets`, `--christmas auto`).
 
 **Servers and large worlds**
 

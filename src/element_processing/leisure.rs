@@ -15,6 +15,17 @@ use crate::world_editor::WorldEditor;
 use rand::RngExt;
 use std::collections::{HashMap, HashSet};
 
+/// A surface park can have a positive layer over e.g. a car park. Only
+/// explicit floors and structures give a reason to lift it off the ground.
+pub(crate) fn ground_playground(tags: &HashMap<String, String>) -> bool {
+    let get = |key: &str| tags.get(key).map(String::as_str);
+    get("indoor") != Some("yes")
+        && !matches!(get("location"), Some("underground" | "roof" | "rooftop"))
+        && matches!(get("bridge"), None | Some("no"))
+        && matches!(get("level"), None | Some("0"))
+        && !get("layer").is_some_and(|s| s.starts_with('-'))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_leisure(
     editor: &mut WorldEditor,
@@ -54,7 +65,9 @@ fn leisure_area(
 ) {
     if let Some(leisure_type) = element.tags.get("leisure") {
         // A reserve is a boundary around whatever grows there, which the land cover draws.
-        if leisure_type == "nature_reserve" {
+        if leisure_type == "nature_reserve"
+            || (leisure_type == "playground" && !ground_playground(&element.tags))
+        {
             return;
         }
         let mut previous_node: Option<(i32, i32)> = None;
@@ -65,9 +78,21 @@ fn leisure_area(
         let mut block_type: Block = match leisure_type.as_str() {
             "park" | "garden" | "disc_golf_course" | "golf_course" => GRASS_BLOCK,
             "schoolyard" => BLACK_CONCRETE,
-            "playground" | "recreation_ground" | "pitch" | "beach_resort" | "dog_park" => {
-                GREEN_STAINED_HARDENED_CLAY
+            "playground" | "dog_park" => {
+                let dry = element.nodes.first().is_some_and(|n| {
+                    let here = editor.local_climate(n.x, n.z);
+                    here.unwrap_or_else(|| editor.climate()).is_dry()
+                });
+                if dry {
+                    SAND
+                } else {
+                    GRASS_BLOCK
+                }
             }
+            // Watered even in dry country.
+            "recreation_ground" => GRASS_BLOCK,
+            "pitch" => GREEN_STAINED_HARDENED_CLAY,
+            "beach_resort" => SAND,
             // Area in a larger body of water. Pools have their own basin in swimming_pools.rs.
             "swimming_area" => WATER,
             "marina" => WATER, // A sort of parking lot for small watercraft
@@ -87,10 +112,15 @@ fn leisure_area(
         // Explicit surface=* overrides the category default. Leave
         // `block_type` untouched for unknown surface values so existing
         // behaviour is preserved.
-        if let Some(surface) = element.tags.get("surface") {
-            if let Some(blocks) = get_blocks_for_surface(surface) {
-                block_type = blocks[0];
+        let mapped_surface = element.tags.get("surface").and_then(|surface| {
+            if leisure_type == "playground" && surface == "rubber" {
+                Some(RED_TERRACOTTA)
+            } else {
+                get_blocks_for_surface(surface).map(|blocks| blocks[0])
             }
+        });
+        if let Some(surface) = mapped_surface {
+            block_type = surface;
         }
 
         if crate::element_processing::sport_pitches::is_running_loop(element, args.scale) {
@@ -115,6 +145,10 @@ fn leisure_area(
             (leisure_type == "marina").then(|| marina_water(filled_area.as_slice(), coastlines));
         let dry = |x: i32, z: i32| wet.as_ref().is_some_and(|w| !w.contains(&(x, z)));
 
+        // Smaller areas come first, so a pitch's grass is down before the ground round it.
+        let turf = leisure_type == "pitch" && block_type == GRASS_BLOCK;
+        let repaves = block_type != GRASS_BLOCK;
+
         // Process leisure area nodes
         for node in &element.nodes {
             if let Some(prev) = previous_node {
@@ -122,7 +156,10 @@ fn leisure_area(
                 let bresenham_points: Vec<(i32, i32, i32)> =
                     bresenham_line(prev.0, 0, prev.1, node.x, 0, node.z);
                 for (bx, _, bz) in bresenham_points {
-                    if edge_in_hole(holes, bx, bz) || dry(bx, bz) {
+                    if edge_in_hole(holes, bx, bz)
+                        || dry(bx, bz)
+                        || repaves && editor.is_turf(bx, bz)
+                    {
                         continue;
                     }
                     // On a mapped road or path the edge goes only over grass, so a path it runs
@@ -136,6 +173,7 @@ fn leisure_area(
                             SMOOTH_STONE,
                             LIGHT_GRAY_CONCRETE,
                             COBBLESTONE,
+                            COBBLED_DEEPSLATE,
                             GRAY_CONCRETE,
                         ]
                     };
@@ -167,6 +205,12 @@ fn leisure_area(
                 }
                 if spares_nested_turf && editor.surface_is_sealed(x, z) {
                     continue;
+                }
+                if repaves && editor.is_turf(x, z) {
+                    continue;
+                }
+                if turf {
+                    editor.register_turf(x, z);
                 }
                 editor.set_block(block_type, x, 0, z, Some(&[GRASS_BLOCK]), None);
                 let park = matches!(leisure_type.as_str(), "park" | "garden");
@@ -253,14 +297,22 @@ fn leisure_area(
                 }
             }
 
-            // Bundled playground structures; a recreation ground is a meadow or sports ground.
-            if leisure_type == "playground" {
+            if leisure_type == "playground"
+                && !args.mode.natural_land_cover()
+                && element
+                    .tags
+                    .get("playground")
+                    .is_none_or(|v| v != "splash_pad")
+            {
                 let filled_area = without_holes(&filled_area, holes);
                 crate::structures::playground::scatter_playgrounds(
                     editor,
                     filled_area.as_slice(),
                     road_mask,
                     building_footprints,
+                    bridge_surface,
+                    element.id,
+                    mapped_surface.unwrap_or(SAND),
                 );
             }
 
@@ -427,7 +479,10 @@ fn running_loop(editor: &mut WorldEditor, way: &ProcessedWay, block: Block, scal
         for (x, _, z) in bresenham_line(pair[0].x, 0, pair[0].z, pair[1].x, 0, pair[1].z) {
             for dx in -reach..=reach {
                 for dz in -reach..=reach {
-                    if f64::from(dx * dx + dz * dz) <= half * half {
+                    // A grass pitch keeps its turf where the lanes graze it.
+                    if f64::from(dx * dx + dz * dz) <= half * half
+                        && !editor.is_turf(x + dx, z + dz)
+                    {
                         editor.set_block(block, x + dx, 0, z + dz, Some(&[GRASS_BLOCK]), None);
                     }
                 }
@@ -496,7 +551,7 @@ mod tests {
     use super::*;
     use crate::coordinate_system::cartesian::XZBBox;
     use crate::element_processing::building_test_support::*;
-    use crate::osm_parser::ProcessedNode;
+    use crate::osm_parser::{ProcessedElement, ProcessedNode};
     use clap::Parser;
 
     /// A marina over a lawn, with `coastlines`; the water it lays north and south of z 30.
@@ -646,5 +701,104 @@ mod tests {
     fn a_marina_no_coastline_reaches_is_water() {
         let (north, south) = marina_water_on_a_lawn(&[]);
         assert!(north > 1000 && south > 800, "{north} and {south}");
+    }
+
+    #[test]
+    fn rubber_playgrounds_keep_their_surface_but_splash_pads_get_no_dry_playsets() {
+        let bounds = XZBBox::rect_from_min_max(0, 0, 40, 40).unwrap();
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"]);
+        for extra in [
+            ("layer", "3"),
+            ("indoor", "yes"),
+            ("level", "1"),
+            ("location", "roof"),
+            ("playground", "splash_pad"),
+        ] {
+            let mut editor = test_editor(&bounds);
+            let way = rect_way(
+                1,
+                10,
+                10,
+                20,
+                20,
+                &[("leisure", "playground"), ("surface", "rubber"), extra],
+            );
+            let fills = FloodFillCache::precompute(&[ProcessedElement::Way(way.clone())], None);
+            let mask = CoordinateBitmap::new_empty();
+            generate_leisure(
+                &mut editor,
+                &way,
+                &args,
+                &fills,
+                &mask,
+                &BridgeSurfaceMap::empty(),
+                &mask,
+                &[],
+            );
+            let mut built = false;
+            for x in 11..20 {
+                for z in 11..20 {
+                    assert_eq!(
+                        editor.check_for_block(x, 0, z, Some(&[RED_TERRACOTTA])),
+                        matches!(extra.0, "layer" | "playground"),
+                        "{extra:?}"
+                    );
+                    built |= editor
+                        .get_block_absolute(x, editor.get_absolute_y(x, 1, z), z)
+                        .is_some();
+                }
+            }
+            assert_eq!(built, extra.0 == "layer", "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn a_grass_pitch_keeps_its_grass_inside_a_track_or_dry_ground() {
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 100, 100).unwrap();
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"].iter());
+        for (outer, surface) in [
+            (
+                // Arnis-DK: without `area` it is the line round its infield, a band of lanes.
+                &[
+                    ("leisure", "track"),
+                    ("sport", "running"),
+                    ("area", "yes"),
+                ][..],
+                RED_TERRACOTTA,
+            ),
+            (
+                &[("leisure", "recreation_ground"), ("surface", "sand")],
+                SAND,
+            ),
+        ] {
+            for pitch in [
+                &[("leisure", "pitch"), ("sport", "soccer")][..],
+                &[("leisure", "pitch"), ("surface", "grass")],
+            ] {
+                let pitch = rect_way(1, 30, 30, 70, 60, pitch);
+                let outer = rect_way(2, 10, 10, 90, 90, outer);
+                let elements = [
+                    ProcessedElement::Way(pitch.clone()),
+                    ProcessedElement::Way(outer.clone()),
+                ];
+                let fills = FloodFillCache::precompute(&elements, None);
+                let mut editor = test_editor(&xzbbox);
+                let none = CoordinateBitmap::new(&xzbbox);
+                for way in [&pitch, &outer] {
+                    generate_leisure(
+                        &mut editor,
+                        way,
+                        &args,
+                        &fills,
+                        &none,
+                        &BridgeSurfaceMap::empty(),
+                        &none,
+                        &[],
+                    );
+                }
+                assert!(editor.check_for_block(33, 0, 33, Some(&[GRASS_BLOCK, MOSS_BLOCK])));
+                assert!(editor.check_for_block(15, 0, 15, Some(&[surface])));
+            }
+        }
     }
 }

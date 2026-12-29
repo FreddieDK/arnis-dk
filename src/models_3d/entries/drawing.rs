@@ -14,8 +14,9 @@ use crate::models_3d::catalogue::client::{
 use crate::models_3d::catalogue::decisions::Decisions;
 use crate::models_3d::catalogue::index::shown;
 use crate::osm_parser::ProcessedElement;
+use crate::structures::schematic::{DrawingPalette, MAX_DRAWN_VOLUME};
 use colored::Colorize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -120,6 +121,12 @@ const UNFIT: [&str; 3] = [
     "it is drawn for another turn of the world",
 ];
 
+/// Why a piece leaves out what its job left out.
+const ELSEWHERE: &str = "another piece of this world left it out";
+
+/// Why an entry gives way to one of the app's own landmarks.
+const BUILT_IN: &str = "a landmark built into the app stands there";
+
 /// What the entries hold of an area beside the drawings placed.
 #[derive(Default)]
 pub struct Prescan {
@@ -127,7 +134,7 @@ pub struct Prescan {
 }
 
 impl Prescan {
-    /// Buildings the generator builds from an entry's values: no later source takes them.
+    /// What no later source takes: buildings built from values, and models a placed drawing stands for.
     pub fn held(&self) -> &HashSet<ElementKey> {
         &self.held
     }
@@ -170,6 +177,7 @@ pub fn prescan(
     let fetch_relief =
         |e: &Entry, r: &list::Variant| fetch_relief(&dir, e, r, &file_rules(r.bytes, &RELIEF));
     let job = whole::take().and_then(|kept| Job::of(kept, args));
+    let catalogue = std::cell::LazyCell::new(crate::models_3d::catalogue::listed);
     let world = World {
         elements,
         llbbox,
@@ -177,11 +185,14 @@ pub fn prescan(
         outlines,
         args,
         ground,
+        catalogued: &|kind, id| (*catalogue)(kind, id),
         job: job.as_ref(),
     };
     let fetches = Fetches {
         drawing: &fetch,
         relief: &fetch_relief,
+        groups: Default::default(),
+        said_alone: Default::default(),
     };
     prescan_with(
         &list,
@@ -201,6 +212,8 @@ struct World<'a> {
     outlines: &'a HashSet<ElementKey>,
     args: &'a Args,
     ground: &'a dyn Fn(i32, i32) -> i32,
+    /// Whether a model of the catalogue replaces an element.
+    catalogued: &'a dyn Fn(&str, u64) -> bool,
     /// In a piece of a job, the replaced elements as the job's single run holds them.
     job: Option<&'a Job>,
 }
@@ -240,7 +253,13 @@ struct Replaced<'a> {
 struct Fetches<'a> {
     drawing: Fetch<'a>,
     relief: FetchRelief<'a>,
+    /// The files of groups by their first member, or why one is not to be had.
+    groups: std::cell::RefCell<HashMap<String, GroupFiles>>,
+    /// Whether the run said that some touching drawings turn alone.
+    said_alone: std::cell::Cell<bool>,
 }
+
+type GroupFiles = Result<Arc<Vec<landmarks::GroupFile>>, String>;
 
 fn prescan_with(
     list: &Entries,
@@ -249,7 +268,6 @@ fn prescan_with(
     world: &World,
     landmarks: &mut LandmarkPrescan,
 ) -> Prescan {
-    let fetch = fetches.drawing;
     let valued: HashSet<&str> = world
         .elements
         .iter()
@@ -257,6 +275,7 @@ fn prescan_with(
         .map(String::as_str)
         .collect();
     let mut out = Prescan::default();
+    let built_in = landmarks.suppressed().clone();
     let mut present = present(list, world.elements);
     // A piece may reach an entry none of whose elements reaches its build area.
     for e in world.job.iter().flat_map(|job| &job.views) {
@@ -271,6 +290,15 @@ fn prescan_with(
         keys.dedup();
         // A landmark of this run has the building.
         if keys.iter().any(|k| landmarks.suppressed().contains(k)) {
+            // The first piece of a job says it for all; an earlier entry's drawing goes unsaid.
+            let key = format!("built-in/{}", entry.id);
+            if keys.iter().any(|k| built_in.contains(k)) && job.get(&key).is_none() {
+                job.settle(&key, false, BUILT_IN);
+                let name = shown(&entry.name);
+                say(format!(
+                    "  Left the building entry of {name} out: {BUILT_IN}"
+                ));
+            }
             continue;
         }
         let all = replaced_by(entry, &own, world);
@@ -279,6 +307,11 @@ fn prescan_with(
             .is_some_and(|job| !job.near(&all, whole::ENTRY_REACH))
         {
             out.held.extend(keys);
+            if let Some(drawing) = &entry.drawing {
+                out.held.extend(models_from_afar(
+                    list, entry, drawing, job, fetches, world, &all, landmarks,
+                ));
+            }
             continue;
         }
         // One nearby that writes none of its blocks follows the job, or judges it for itself alone.
@@ -293,9 +326,12 @@ fn prescan_with(
         let drawn = entry
             .drawing
             .as_ref()
-            .map(|d| draw(entry, d, job, fetch, world, &on, landmarks));
+            .map(|d| draw(list, entry, d, job, fetches, world, &on, landmarks));
         let why = match drawn {
-            Some(Ok(())) => continue,
+            Some(Ok(models)) => {
+                out.held.extend(models);
+                continue;
+            }
             Some(Err(why)) => Some(why),
             None => None,
         };
@@ -307,6 +343,11 @@ fn prescan_with(
             .map(|r| lay_relief(entry, r, job, fetches.relief, world, &on));
         // Its line is said when the generator lays it, not for a building it does not build.
         if let Some(Ok(())) = &relieved {
+            // Why the relief stands in for the drawing, unless this world is none for it.
+            let why = why.filter(|w| !UNFIT.contains(&w.as_str()) && w != ELSEWHERE);
+            if let Some(why) = why {
+                say(format!("  Left the drawing of {name} out: {}", shown(&why)));
+            }
             out.held.extend(keys);
             continue;
         }
@@ -344,16 +385,239 @@ fn credits(entry: &Entry) -> String {
     }
 }
 
-/// Fetches and judges `drawing` and, if the job agrees, adds it to `landmarks`; else why not.
-fn draw(
+/// Blocks between the boxes of two drawings that count as touching, and most turned as one.
+const TOUCHING: f64 = 2.0;
+const MOST_TOGETHER: usize = 6;
+
+/// A drawing of the list and where its anchor lies in the world it was made in.
+struct Member<'a> {
+    entry: &'a Entry,
+    drawing: &'a list::Drawing,
+    at: (f64, f64),
+}
+
+impl Member<'_> {
+    /// The least and the most of its box along x and z.
+    fn bounds(&self) -> [(f64, f64); 2] {
+        let (size, origin) = (self.drawing.size, self.drawing.origin);
+        [(self.at.0, 0), (self.at.1, 2)].map(|(at, i)| {
+            let low = at - f64::from(origin[i]);
+            (low, low + f64::from(size[i]))
+        })
+    }
+
+    fn touches(&self, other: &Member) -> bool {
+        let (a, b) = (self.bounds(), other.bounds());
+        (0..2).all(|i| (a[i].0 - b[i].1).max(b[i].0 - a[i].1) <= TOUCHING)
+    }
+}
+
+/// The drawings turned as one with `entry`'s, by the list alone; none if they are too many.
+fn group_of<'a>(
+    list: &'a Entries,
+    entry: &'a Entry,
+    drawing: &'a list::Drawing,
+    llbbox: LLBBox,
+    args: &Args,
+) -> Option<Vec<Member<'a>>> {
+    let member = |entry: &'a Entry, drawing: &'a list::Drawing| {
+        let at = landmarks::drawn_at(entry.lat, entry.lon, llbbox, args, drawing.turn)?;
+        Some(Member { entry, drawing, at })
+    };
+    let Some(own) = member(entry, drawing) else {
+        return Some(Vec::new());
+    };
+    let near = |e: &&Entry| (e.lat - entry.lat).abs() < 0.02 && (e.lon - entry.lon).abs() < 0.05;
+    let mut others: Vec<Member> = list
+        .entries
+        .iter()
+        .filter(near)
+        .filter_map(|e| Some((e, e.drawing.as_ref()?)))
+        .filter(|(e, d)| d.turns_freely && d.turn == drawing.turn && e.id != entry.id)
+        .filter_map(|(e, d)| member(e, d))
+        .collect();
+    let mut group = vec![own];
+    while let Some(next) = others
+        .iter()
+        .position(|other| group.iter().any(|m| m.touches(other)))
+    {
+        group.push(others.swap_remove(next));
+        if group.len() > MOST_TOGETHER {
+            return None;
+        }
+    }
+    if group.len() < 2 {
+        return Some(Vec::new());
+    }
+    let span = |i: usize| {
+        let low = group.iter().map(|m| m.bounds()[i].0);
+        let high = group.iter().map(|m| m.bounds()[i].1);
+        high.fold(f64::MIN, f64::max) - low.fold(f64::MAX, f64::min)
+    };
+    let most = f64::from(landmarks::MAX_DRAWING_SIZE[0]);
+    let above = group
+        .iter()
+        .map(|m| m.drawing.size[1] - m.drawing.origin[1]);
+    let below = group.iter().map(|m| m.drawing.origin[1]).max();
+    let height = f64::from(above.max().unwrap_or(0) + below.unwrap_or(0));
+    let volume = span(0) * span(1) * height;
+    if span(0).max(span(1)) > most || volume > MAX_DRAWN_VOLUME as f64 {
+        return None;
+    }
+    let blocks = |m: &Member| {
+        m.drawing
+            .size
+            .iter()
+            .map(|&s| i64::from(s))
+            .product::<i64>()
+    };
+    group.sort_by(|a, b| (blocks(b), &a.entry.id).cmp(&(blocks(a), &b.entry.id)));
+    Some(group)
+}
+
+/// The files of `members`, read once a run; the error of one keeps every drawing of them out.
+fn files_of(members: &[Member], fetches: &Fetches) -> GroupFiles {
+    let first = &members[0];
+    let mut groups = fetches.groups.borrow_mut();
+    if let Some(files) = groups.get(&first.entry.id) {
+        return files.clone();
+    }
+    let file = |m: &Member| {
+        let schem = (fetches.drawing)(m.entry, m.drawing).map_err(|why| {
+            format!(
+                "a drawing it is turned with is not to be had ({}): {why}",
+                m.entry.name
+            )
+        })?;
+        Ok(landmarks::GroupFile {
+            schem,
+            sha256: m.drawing.sha256.clone(),
+            size: m.drawing.size,
+            origin: m.drawing.origin,
+            at: (m.at.0 - first.at.0, m.at.1 - first.at.1),
+        })
+    };
+    let files: Result<Vec<_>, String> = members.iter().map(file).collect();
+    let files = files.map(Arc::new);
+    groups.insert(first.entry.id.clone(), files.clone());
+    files
+}
+
+/// Says how far a drawing was turned to go into this world.
+fn turned_by(degrees: f64) -> String {
+    let degrees = degrees - 360.0 * (degrees / 360.0).round();
+    format!(", turned {} degrees", (degrees * 10.0).round() / 10.0)
+}
+
+/// Whether a downloaded 3D model may stand for `e`.
+fn modelled(e: &ProcessedElement, world: &World) -> bool {
+    crate::models_3d::may_replace(e.tags()) || (world.catalogued)(e.kind(), e.id())
+}
+
+/// Fetches `drawing` and judges it for this world, on `ground` unless another piece did; turned
+/// as one with `members`, if any.
+#[allow(clippy::too_many_arguments)]
+fn judge(
+    entry: &Entry,
+    drawing: &list::Drawing,
+    members: &[Member],
+    fetches: &Fetches,
+    world: &World,
+    all: &[&ProcessedElement],
+    landmarks: &LandmarkPrescan,
+    ground: Option<&dyn Fn(i32, i32) -> i32>,
+) -> Result<landmarks::ReadyDrawing, String> {
+    let args = world.args;
+    let schem = (fetches.drawing)(entry, drawing)?;
+    let which = members.iter().position(|m| m.entry.id == entry.id);
+    let files = which.map(|_| files_of(members, fetches));
+    let group = match which.zip(files) {
+        Some((which, Ok(files))) => Some(landmarks::Group {
+            files,
+            which,
+            first: (members[0].entry.lat, members[0].entry.lon),
+        }),
+        // Placed elsewhere in the job: whole on its own is better than half of it.
+        Some((_, Err(why))) if ground.is_some() => return Err(why),
+        _ => None,
+    };
+    let moved = match quarter_turns(drawing.turn, args.rotation) {
+        Some(_) => String::new(),
+        None => turned_by(args.rotation - drawing.turn),
+    };
+    let credits = format!(" from its building entry{moved}{}", credits(entry));
+    let drawing = landmarks::Drawing {
+        id: &entry.id,
+        modelled: &|e| modelled(e, world),
+        name: &entry.name,
+        credits: &credits,
+        replaces: &entry.replaces,
+        outlines: world.job.map(|_| all),
+        lat: entry.lat,
+        lon: entry.lon,
+        turn: drawing.turn,
+        turns_freely: drawing.turns_freely,
+        group: group.as_ref(),
+        size: drawing.size,
+        origin: drawing.origin,
+        schem: &schem,
+        sha256: &drawing.sha256,
+        levelled: drawing.levelled,
+    };
+    landmarks.judge_drawing(&drawing, world.elements, world.llbbox, args, ground)
+}
+
+/// In a piece out of the drawing's reach, whose ground it cannot read: the elements it stands for.
+#[allow(clippy::too_many_arguments)]
+fn models_from_afar(
+    list: &Entries,
     entry: &Entry,
     drawing: &list::Drawing,
     job: &Decisions,
-    fetch: Fetch,
+    fetches: &Fetches,
+    world: &World,
+    all: &[&ProcessedElement],
+    landmarks: &LandmarkPrescan,
+) -> HashSet<ElementKey> {
+    let mut others = world
+        .elements
+        .iter()
+        .filter(|e| modelled(e, world) && !entry.replaces.contains(&(e.kind(), e.id())));
+    let decided = job.get(&format!("entry/{}", entry.id));
+    if others.next().is_none()
+        || !placed(world.args)
+        || !drawing.fits(world.args.rotation)
+        || decided == Some(false)
+    {
+        return HashSet::new();
+    }
+    let members = match quarter_turns(drawing.turn, world.args.rotation) {
+        Some(_) => Vec::new(),
+        None => group_of(list, entry, drawing, world.llbbox, world.args).unwrap_or_default(),
+    };
+    // The piece that decides it will leave it out for a file of its group that is not to be had.
+    if decided.is_none() && !members.is_empty() && files_of(&members, fetches).is_err() {
+        return HashSet::new();
+    }
+    judge(
+        entry, drawing, &members, fetches, world, all, landmarks, None,
+    )
+    .map_or_else(|_| HashSet::new(), landmarks::ReadyDrawing::models)
+}
+
+/// Fetches and judges `drawing` and, if the job agrees, adds it to `landmarks`; else why not.
+/// Returns the elements whose downloaded model it stands for.
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    list: &Entries,
+    entry: &Entry,
+    drawing: &list::Drawing,
+    job: &Decisions,
+    fetches: &Fetches,
     world: &World,
     on: &Replaced,
     landmarks: &mut LandmarkPrescan,
-) -> Result<(), String> {
+) -> Result<HashSet<ElementKey>, String> {
     let args = world.args;
     // Before anything is fetched: a world the drawing cannot go into asks for nothing.
     if !placed(args) {
@@ -362,42 +626,37 @@ fn draw(
             false => UNFIT[1].to_string(),
         });
     }
-    if quarter_turns(drawing.turn, args.rotation).is_none() {
+    if !drawing.fits(args.rotation) {
         return Err(UNFIT[2].to_string());
     }
     // What the list says of its blocks spares the download; the file is checked all the same.
-    let takes_beyond = landmarks::takes_blocks_beyond_table(args);
+    let available = landmarks::drawing_palette(args);
     for name in &drawing.blocks {
-        let beyond = crate::structures::schematic::drawing_block_listed(name)?;
-        if beyond && !takes_beyond {
+        if crate::structures::schematic::drawing_block_listed(name)? > available {
             return Err(landmarks::BEYOND_TABLE.to_string());
         }
     }
-    let elsewhere = "another piece of this world left it out";
     let key = format!("entry/{}", entry.id);
     let decided = job.get_with_base(&key);
     if decided.is_some_and(|d| !d.0) {
-        return Err(elsewhere.to_string());
+        return Err(ELSEWHERE.to_string());
     }
-    let credits = format!(" from its building entry{}", credits(entry));
-    let outlines = world.job.map(|_| &on.all[..]);
+    let members = match quarter_turns(drawing.turn, args.rotation) {
+        Some(_) => Vec::new(),
+        None => group_of(list, entry, drawing, world.llbbox, args).unwrap_or_else(|| {
+            if !fetches.said_alone.replace(true) {
+                say(format!(
+                    "  {} and the drawings it touches are too many or too large to turn as one: each turns alone",
+                    shown(&entry.name)
+                ));
+            }
+            Vec::new()
+        }),
+    };
     let judge = |landmarks: &LandmarkPrescan, ground: Option<&dyn Fn(i32, i32) -> i32>| {
-        let schem = fetch(entry, drawing)?;
-        let drawing = landmarks::Drawing {
-            name: &entry.name,
-            credits: &credits,
-            replaces: &entry.replaces,
-            outlines,
-            lat: entry.lat,
-            lon: entry.lon,
-            turn: drawing.turn,
-            size: drawing.size,
-            origin: drawing.origin,
-            schem: &schem,
-            sha256: &drawing.sha256,
-            levelled: drawing.levelled,
-        };
-        landmarks.judge_drawing(&drawing, world.elements, world.llbbox, args, ground)
+        judge(
+            entry, drawing, &members, fetches, world, &on.all, landmarks, ground,
+        )
     };
     // Once the job says "placed" every piece places it, or a building would be half generated.
     let mut ready = judge(landmarks, decided.is_none().then_some(world.ground));
@@ -412,13 +671,22 @@ fn draw(
         base = stood;
         match (placed, ready.is_ok()) {
             (true, false) => ready = judge(landmarks, None),
-            (false, true) => return Err(elsewhere.to_string()),
+            (false, true) => return Err(ELSEWHERE.to_string()),
             _ => {}
         }
     }
     // Every piece of a job stands it on the layer the deciding piece read, or a seam would step.
     ready.map(|mut ready| {
         ready.base = base.filter(|_| world.job.is_some());
+        if ready.cut > 0 {
+            say(format!(
+                "  The ceiling at Y {} cuts {} layer{} off the top of {}",
+                crate::world_editor::world_max_y(),
+                ready.cut,
+                if ready.cut == 1 { "" } else { "s" },
+                shown(&entry.name)
+            ));
+        }
         landmarks.add_drawing(ready)
     })
 }
@@ -499,6 +767,9 @@ fn lay_relief(
     on: &Replaced,
 ) -> Result<(), String> {
     let args = world.args;
+    // Relief files have their own palette reader. Only modern Java takes
+    // unrestricted names there.
+    let named = landmarks::drawing_palette(args) == DrawingPalette::Java;
     // Where the job placed the entry's drawing, no piece lays its relief.
     if job.get(&format!("entry/{}", entry.id)) == Some(true) {
         return Err("its drawing stands in another piece of this world".to_string());
@@ -538,11 +809,10 @@ fn lay_relief(
         ));
     }
     // Past the world's own checks the first piece to judge decides for every piece.
-    let elsewhere = "another piece of this world left it out";
     let key = format!("relief/{}", entry.id);
     let decided = job.get(&key);
     if decided == Some(false) {
-        return Err(elsewhere.to_string());
+        return Err(ELSEWHERE.to_string());
     }
     let rings = rings_of(on, world);
     let judge = |ground: Option<&dyn Fn(i32, i32) -> i32>| -> Result<(Option<u64>, Plan), String> {
@@ -555,7 +825,6 @@ fn lay_relief(
             None => return Err("its front is not on the building's outline".to_string()),
         };
         let file = fetch(entry, variant)?;
-        let named = landmarks::takes_blocks_beyond_table(args);
         let mut read = Relief::read(&file, named)?;
         if variant.columns.is_some_and(|c| c != read.columns) {
             return Err("its file is not of the width the list gives it".to_string());
@@ -584,7 +853,7 @@ fn lay_relief(
                 laid_by_job = true;
                 ready = judge(None);
             }
-            (false, true) => return Err(elsewhere.to_string()),
+            (false, true) => return Err(ELSEWHERE.to_string()),
             _ => {}
         }
     }
@@ -600,10 +869,7 @@ fn lay_relief(
         // The job laid it and this piece holds no front of it: the same shell, no front.
         Err(why) if laid_by_job => {
             let variant = variant.ok_or(why)?;
-            let mut read = Relief::read(
-                &fetch(entry, variant)?,
-                landmarks::takes_blocks_beyond_table(args),
-            )?;
+            let mut read = Relief::read(&fetch(entry, variant)?, named)?;
             if let Some(span) = relief.span {
                 read.span = span;
             }
@@ -659,8 +925,16 @@ pub fn prewarm(elements: &[ProcessedElement], args: &Args) {
             continue;
         };
         // Align to Streets settles the turn later, so then every drawing is fetched.
-        if args.align_to_streets || quarter_turns(drawing.turn, args.rotation).is_some() {
+        if args.align_to_streets || drawing.fits(args.rotation) {
             let _ = fetch(&dir, entry, drawing, &run_rules(drawing.bytes));
+        }
+        // Turned freely it wants those it touches too, in the area or not.
+        let square = !args.align_to_streets && quarter_turns(drawing.turn, args.rotation).is_some();
+        let Some(llbbox) = args.bbox.filter(|_| drawing.turns_freely && !square) else {
+            continue;
+        };
+        for m in group_of(&list, entry, drawing, llbbox, args).unwrap_or_default() {
+            let _ = fetch(&dir, m.entry, m.drawing, &run_rules(m.drawing.bytes));
         }
     }
 }

@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use colored::Colorize;
 use fastnbt::Value;
+use fnv::FnvHashMap;
+use rayon::prelude::*;
 
 use crate::args::Args;
 use crate::block_definitions::{
-    Block, BlockWithProperties, AIR, LIGHT_GRAY_CONCRETE, POLISHED_BASALT, STONE,
+    Block, BlockWithProperties, AIR, LIGHT, LIGHT_GRAY_CONCRETE, POLISHED_BASALT, STONE,
 };
 use crate::coordinate_system::cartesian::XZBBox;
 use crate::coordinate_system::geographic::{LLBBox, LLPoint};
@@ -18,7 +20,7 @@ use crate::floodfill_cache::CoordinateBitmap;
 use crate::osm_parser::ProcessedElement;
 use crate::structures::schematic::{
     load_drawing, load_palettized, load_palettized_in_box, rotate_drawing_props, rotate_props,
-    PalettizedSchematic,
+    turn_drawings, turned_blocks, DrawingFile, DrawingPalette, PalettizedSchematic, OTHER_SIZE,
 };
 use crate::world_editor::WorldEditor;
 
@@ -51,14 +53,41 @@ enum Source {
 struct RunDrawing {
     schem: Vec<u8>,
     size: [i32; 3],
+    /// How its file is turned to it, where no quarter turn fits the world.
+    free: Option<FreeTurn>,
     /// Columns that stand on the ground, a sample of them: model x and z.
     footing: Vec<(i16, i16)>,
     /// One bit per column that holds a block, x fastest.
     columns: Vec<u64>,
-    /// Whether it holds a block beyond the generator's table.
-    beyond_table: bool,
-    /// Its layer that stands on the ground.
+    /// The palette required by the actual schematic, after rotation.
+    required: DrawingPalette,
+    /// Its layer that stands on the ground, and the highest that holds a block.
     ground_y: i32,
+    top_y: i32,
+}
+
+/// Degrees to turn by, the files turned as one and which of them is meant.
+struct FreeTurn {
+    degrees: f64,
+    group: Arc<Vec<GroupFile>>,
+    which: usize,
+}
+
+/// Drawings that touch: their files, which of them is meant, and the first one's anchor.
+pub(crate) struct Group {
+    pub files: Arc<Vec<GroupFile>>,
+    pub which: usize,
+    pub first: (f64, f64),
+}
+
+/// The file of one drawing of a group.
+pub(crate) struct GroupFile {
+    pub schem: Vec<u8>,
+    pub sha256: String,
+    pub size: [i32; 3],
+    pub origin: [i32; 3],
+    /// Where its origin lies from the first one's, in the world it was drawn in.
+    pub at: (f64, f64),
 }
 
 /// One bundled landmark model.
@@ -815,7 +844,7 @@ const LANDMARKS: &[Landmark] = &[
     Landmark {
         name: "Eiffel Tower",
         qid: "Q243",
-        // The tower way, which also carries the 3DMR model, and its mapped pillars, floors and parts.
+        // The tower way and its mapped pillars, floors and parts.
         osm_ids: &[
             ("way", 5_013_364),
             ("way", 69_034_127),
@@ -1617,9 +1646,9 @@ impl LandmarkPrescan {
     /// Regions each landmark reads or writes, so stream-to-disk keeps them resident until it is in.
     pub fn placement_regions(&self, args: &Args) -> Vec<Vec<(i32, i32)>> {
         self.placements
-            .iter()
-            .map(|p| match Model::load(p.landmark) {
-                Ok(model) => held_regions(p, args, &model),
+            .par_iter()
+            .map(|p| match Model::extent(p.landmark) {
+                Ok(extent) => held_regions(p, args, extent),
                 Err(_) => {
                     let r = (p.landmark.reach_m as f64 * args.scale).ceil() as i32;
                     crate::models_3d::region_keys_around(p.world_x, p.world_z, r)
@@ -1638,15 +1667,6 @@ pub fn tall_models_in(
     bbox: Option<&LLBBox>,
     rotation: Option<f64>,
 ) -> Vec<crate::elevation::TallModel> {
-    let in_data = |landmark: &Landmark| {
-        data.elements().iter().any(|e| {
-            landmark.osm_ids.contains(&(e.r#type.as_str(), e.id))
-                || e.tags
-                    .as_ref()
-                    .and_then(|t| t.get("wikidata"))
-                    .is_some_and(|q| landmark.is_qid(q))
-        })
-    };
     let in_reach = |landmark: &Landmark| {
         bbox.is_some_and(|b| {
             let lat_m = 111_320.0;
@@ -1658,9 +1678,31 @@ pub fn tall_models_in(
                 && landmark.lon - reach / lon_m <= b.max().lng()
         })
     };
-    every_landmark()
-        .filter(|l| rotation.is_none_or(|r| l.fits(r)) && (in_data(l) || in_reach(l)))
-        .map(|l| crate::elevation::TallModel {
+    let rows: Vec<&Landmark> = every_landmark()
+        .filter(|l| rotation.is_none_or(|r| l.fits(r)))
+        .collect();
+    let mut found: Vec<bool> = rows.iter().map(|l| in_reach(l)).collect();
+    // One pass over the map for all of them.
+    let mut by_id: FnvHashMap<u64, Vec<usize>> = FnvHashMap::default();
+    for (i, landmark) in rows.iter().enumerate() {
+        for &(_, id) in landmark.osm_ids {
+            by_id.entry(id).or_default().push(i);
+        }
+    }
+    for e in data.elements() {
+        for &i in by_id.get(&e.id).into_iter().flatten() {
+            found[i] |= rows[i].lists(e.r#type.as_str(), e.id);
+        }
+        if let Some(qid) = e.tags.as_ref().and_then(|t| t.get("wikidata")) {
+            for (found, landmark) in found.iter_mut().zip(&rows) {
+                *found |= landmark.is_qid(qid);
+            }
+        }
+    }
+    rows.iter()
+        .zip(found)
+        .filter(|(_, found)| *found)
+        .map(|(l, _)| crate::elevation::TallModel {
             lat: l.lat,
             lon: l.lon,
             height_m: f64::from(l.height),
@@ -1674,7 +1716,7 @@ pub fn builds(args: &Args, kind: &str, id: u64) -> bool {
     placed(args)
         && LANDMARKS
             .iter()
-            .any(|l| l.fits(args.rotation) && l.osm_ids.contains(&(kind, id)))
+            .any(|l| l.fits(args.rotation) && l.lists(kind, id))
 }
 
 /// Whether a bundled landmark model stands for this Wikidata QID.
@@ -1684,8 +1726,7 @@ pub fn has_landmark(qid: &str) -> bool {
 
 /// Whether a bundled landmark model lists this element among those it replaces.
 pub(crate) fn lists(kind: &str, id: u64) -> bool {
-    let listed = |l: &Landmark| l.osm_ids.iter().any(|&(k, i)| k == kind && i == id);
-    LANDMARKS.iter().any(listed)
+    LANDMARKS.iter().any(|l| l.lists(kind, id))
 }
 
 /// Where the bundled landmark models stand: latitude and longitude.
@@ -1696,6 +1737,11 @@ pub(crate) fn anchors() -> impl Iterator<Item = (f64, f64)> {
 impl Landmark {
     fn is_qid(&self, qid: &str) -> bool {
         !self.qid.is_empty() && qid.trim() == self.qid
+    }
+
+    /// Whether it lists this element among those it replaces.
+    fn lists(&self, kind: &str, id: u64) -> bool {
+        self.osm_ids.iter().any(|&(k, i)| i == id && k == kind)
     }
 
     /// Whether a world with this rotation suits the model.
@@ -1751,13 +1797,9 @@ pub fn prescan(
     relief: Option<f64>,
 ) -> LandmarkPrescan {
     let mut placements: Vec<LandmarkPlacement> = Vec::new();
-    let mut suppressed: HashSet<(&'static str, u64)> = HashSet::new();
 
     if !placed(args) {
-        return LandmarkPrescan {
-            placements,
-            suppressed,
-        };
+        return LandmarkPrescan::default();
     }
 
     for landmark in every_landmark().filter(|l| l.fits(args.rotation)) {
@@ -1789,13 +1831,12 @@ pub fn prescan(
             world_z,
             base_y: None,
         };
-        suppressed.extend(suppressed_by(&placement, elements, args));
         placements.push(placement);
     }
 
     LandmarkPrescan {
+        suppressed: suppressed_by(&placements, elements, args),
         placements,
-        suppressed,
     }
 }
 
@@ -1828,18 +1869,38 @@ fn entrances(element: &ProcessedElement, mut found: impl FnMut(u64)) {
 
 /// Project an anchor into world XZ the way the parser projects node coords.
 pub(crate) fn world_anchor(lat: f64, lon: f64, llbbox: LLBBox, args: &Args) -> Option<(i32, i32)> {
+    let ((x, z), frame) = unturned(lat, lon, llbbox, args)?;
+    let turn = crate::map_transformation::rotate::rotate_xz_point;
+    Some(turn(x, z, args.rotation, &frame))
+}
+
+/// The block of a point before the world is turned, and the box it is turned about.
+fn unturned(lat: f64, lon: f64, llbbox: LLBBox, args: &Args) -> Option<((i32, i32), XZBBox)> {
     let llpoint = LLPoint::new(lat, lon).ok()?;
-    let (transformer, pre_rotation_bbox) = crate::projection::ProjectionSpec::from_args(args)
+    let (transformer, frame) = crate::projection::ProjectionSpec::from_args(args)
         .transformer(&llbbox)
         .ok()?;
+    let point = transformer.transform_point(llpoint);
+    Some(((point.x, point.z), frame))
+}
 
-    let xzpoint = transformer.transform_point(llpoint);
-    Some(crate::map_transformation::rotate::rotate_xz_point(
-        xzpoint.x,
-        xzpoint.z,
-        args.rotation,
-        &pre_rotation_bbox,
-    ))
+/// Where a point lies turned about the frame's zero, which every piece of a job shares.
+pub(crate) fn drawn_at(
+    lat: f64,
+    lon: f64,
+    llbbox: LLBBox,
+    args: &Args,
+    turn: f64,
+) -> Option<(f64, f64)> {
+    let llpoint = LLPoint::new(lat, lon).ok()?;
+    let spec = crate::projection::ProjectionSpec::from_args(args);
+    let (x, z) = spec
+        .transformer(&llbbox)
+        .ok()?
+        .0
+        .transform_point_f64(llpoint);
+    let (sin, cos) = turn.to_radians().sin_cos();
+    Some((x * cos - z * sin, x * sin + z * cos))
 }
 
 /// Where `lat`, `lon` lies in this world before it is rounded to a block, and the block a map
@@ -1863,46 +1924,51 @@ pub(crate) fn world_point(
     ))
 }
 
-/// The landmark's own elements plus what stands where the model goes.
+/// The landmarks' own elements plus what stands where their models go.
 fn suppressed_by(
-    placement: &LandmarkPlacement,
+    placements: &[LandmarkPlacement],
     elements: &[ProcessedElement],
     args: &Args,
 ) -> HashSet<(&'static str, u64)> {
-    let landmark = placement.landmark;
     let mut out: HashSet<(&'static str, u64)> = HashSet::new();
+    if placements.is_empty() {
+        return out;
+    }
 
     for element in elements {
-        let key = (element.kind(), element.id());
-        let tags = element.tags();
-        let is_landmark = tags.get("wikidata").is_some_and(|q| landmark.is_qid(q))
-            || landmark.osm_ids.contains(&key);
-        if is_landmark {
-            out.insert(key);
-            continue;
-        }
-        if !is_replaceable(element) {
-            continue;
-        }
-        let Some((x, z)) = centroid_xz(element) else {
-            continue;
-        };
-        let (mx, mz) = to_model_xz(placement, args, x as f64, z as f64);
-        if (mx - landmark.anchor_x).abs() <= landmark.suppress_half_x
-            && (mz - landmark.anchor_z).abs() <= landmark.suppress_half_z
-        {
-            out.insert(key);
-            continue;
-        }
+        let (kind, id) = (element.kind(), element.id());
+        let qid = element.tags().get("wikidata");
         // Arnis-DK: Overture's footprints found in aerial photos take a tall landmark's shadow
         // for a building beside it (Hanstholm Fyr stood with a slate-roofed hut on its own
         // shadow). The model stands for everything mapped round it, so none of them is kept
         // within its reach.
-        let from_photos = tags.get("source").is_some_and(|s| s == "overture_maps");
-        if from_photos
-            && (mx - landmark.anchor_x).hypot(mz - landmark.anchor_z) <= f64::from(landmark.reach_m)
-        {
-            out.insert(key);
+        let from_photos = element
+            .tags()
+            .get("source")
+            .is_some_and(|s| s == "overture_maps");
+        let mut centre = None;
+        let replaced = placements.iter().any(|placement| {
+            let landmark = placement.landmark;
+            if qid.is_some_and(|q| landmark.is_qid(q)) || landmark.lists(kind, id) {
+                return true;
+            }
+            let centre = *centre.get_or_insert_with(|| {
+                is_replaceable(element)
+                    .then(|| centroid_xz(element))
+                    .flatten()
+            });
+            centre.is_some_and(|(x, z)| {
+                let (mx, mz) = to_model_xz(placement, args, x as f64, z as f64);
+                let inside = (mx - landmark.anchor_x).abs() <= landmark.suppress_half_x
+                    && (mz - landmark.anchor_z).abs() <= landmark.suppress_half_z;
+                inside
+                    || from_photos
+                        && (mx - landmark.anchor_x).hypot(mz - landmark.anchor_z)
+                            <= f64::from(landmark.reach_m)
+            })
+        });
+        if replaced {
+            out.insert((kind, id));
         }
     }
 
@@ -1919,6 +1985,20 @@ fn is_replaceable(element: &ProcessedElement) -> bool {
         tags.get("leisure").map(String::as_str),
         Some("stadium") | Some("pitch") | Some("track") | Some("sports_centre")
     )
+}
+
+/// Whether an element stands on a roof: a raised barrier, a mast, an antenna or a chimney.
+pub(crate) fn stands_on_a_roof(tags: &HashMap<String, String>) -> bool {
+    let is = |key: &str| tags.contains_key(key);
+    if is("building") || is("building:part") {
+        return false;
+    }
+    let raised = || {
+        let metres = tags.get("min_height")?.trim_end_matches('m').trim();
+        metres.parse::<f64>().ok().filter(|m| *m > 0.0)
+    };
+    let kind = tags.get("man_made").map(String::as_str);
+    matches!(kind, Some("mast" | "antenna" | "chimney")) || (is("barrier") && raised().is_some())
 }
 
 /// `ProcessedElement::nodes` is empty for relations, so walk their members.
@@ -2004,8 +2084,9 @@ struct Model {
 }
 
 impl Model {
-    fn load(landmark: &Landmark) -> Result<Self, String> {
-        let (mut parsed, own) = match (&landmark.model, landmark.shared_walls) {
+    /// The landmark's blocks as drawn, shared walls last, and how many come before those.
+    fn parse(landmark: &Landmark) -> Result<(PalettizedSchematic, usize), String> {
+        Ok(match (&landmark.model, landmark.shared_walls) {
             (&Source::Schem(bytes), Some(walls)) => with_shared_walls(bytes, walls)?,
             (Source::Schem(bytes) | Source::SchemOnTerrain(bytes) | Source::Terrain(bytes), _) => {
                 let parsed = load_palettized(bytes)?;
@@ -2018,11 +2099,34 @@ impl Model {
                 (parsed, own)
             }
             (Source::Drawing { run, .. }, _) => {
-                let (parsed, _) = run.load(true)?;
-                let own = parsed.voxels.len();
+                let (parsed, own, _) = run.load(true)?;
                 (parsed, own)
             }
+        })
+    }
+
+    /// First and last column along x, then along z, without laying the model out.
+    fn extent(landmark: &Landmark) -> Result<[i32; 4], String> {
+        let of = |columns: &mut dyn Iterator<Item = (i32, i32)>| {
+            columns.fold(
+                [i32::MAX, i32::MIN, i32::MAX, i32::MIN],
+                |[x0, x1, z0, z1], (x, z)| [x0.min(x), x1.max(x), z0.min(z), z1.max(z)],
+            )
         };
+        if let Source::Drawing { run, .. } = &landmark.model {
+            let cells = (0..run.size[2]).flat_map(|z| (0..run.size[0]).map(move |x| (x, z)));
+            return Ok(of(&mut cells.filter(|&(x, z)| run.covers(x, z))));
+        }
+        let (parsed, own) = Self::parse(landmark)?;
+        if own == 0 {
+            return Err("no mapped blocks".to_string());
+        }
+        let voxels = parsed.voxels.iter();
+        Ok(of(&mut voxels.map(|v| (i32::from(v.0), i32::from(v.2)))))
+    }
+
+    fn load(landmark: &Landmark) -> Result<Self, String> {
+        let (mut parsed, own) = Self::parse(landmark)?;
         join_connectables(&mut parsed);
         let mut voxels = parsed.voxels;
         let mut shared = voxels.split_off(own);
@@ -2428,33 +2532,79 @@ impl LandmarkPrescan {
         self.placements.iter().map(|p| p.base_y).collect()
     }
 
+    /// World columns holding a block of placement `p`, where that is a drawing.
+    fn drawn_cells(p: &LandmarkPlacement, args: &Args) -> Vec<(i32, i32)> {
+        let Source::Drawing { run, .. } = p.landmark.model else {
+            return Vec::new();
+        };
+        (0..run.size[2])
+            .flat_map(|z| (0..run.size[0]).map(move |x| (x, z)))
+            .filter(|&(x, z)| run.covers(x, z))
+            .map(|(x, z)| {
+                let (wx, wz) = to_world_xz(p, args, f64::from(x) + 0.5, f64::from(z) + 0.5);
+                (wx.floor() as i32, wz.floor() as i32)
+            })
+            .collect()
+    }
+
     /// Per placed drawing, every column holding a block of it and the block round them.
     pub fn drawn_masks(&self, args: &Args) -> Vec<CoordinateBitmap> {
-        let mut masks = Vec::new();
-        for p in &self.placements {
-            let Source::Drawing { run, .. } = p.landmark.model else {
-                continue;
+        let cells = self.placements.iter().map(|p| Self::drawn_cells(p, args));
+        cells.filter_map(|c| held_round(&c)).collect()
+    }
+
+    /// Per placement, a drawing's columns that also hold a wall of a building still `standing`.
+    pub fn neighbours_kept(
+        &self,
+        elements: &[ProcessedElement],
+        args: &Args,
+        standing: impl Fn(&(&'static str, u64)) -> bool,
+    ) -> Vec<HashSet<(i32, i32)>> {
+        use crate::models_3d::footprint::{walls_among, Bbox};
+        let kept_of = |p: &LandmarkPlacement| {
+            let drawn: HashSet<(i32, i32)> = Self::drawn_cells(p, args).into_iter().collect();
+            let mut kept = HashSet::new();
+            let (xs, zs) = (drawn.iter().map(|c| c.0), drawn.iter().map(|c| c.1));
+            let (Some(x0), Some(x1)) = (xs.clone().min(), xs.max()) else {
+                return kept;
             };
-            let cells: Vec<(i32, i32)> = (0..run.size[2])
-                .flat_map(|z| (0..run.size[0]).map(move |x| (x, z)))
-                .filter(|&(x, z)| run.covers(x, z))
-                .map(|(x, z)| {
-                    let (wx, wz) = to_world_xz(p, args, f64::from(x) + 0.5, f64::from(z) + 0.5);
-                    (wx.floor() as i32, wz.floor() as i32)
+            let (Some(z0), Some(z1)) = (zs.clone().min(), zs.max()) else {
+                return kept;
+            };
+            let near = |e: &ProcessedElement| {
+                Bbox::of(e).is_some_and(|b| {
+                    b.min_x <= x1 && b.max_x >= x0 && b.min_z <= z1 && b.max_z >= z0
                 })
-                .collect();
-            masks.extend(held_round(&cells));
-        }
-        masks
+            };
+            for e in elements {
+                let tags = e.tags();
+                if crate::models_3d::may_be_hidden(tags)
+                    && near(e)
+                    && standing(&(e.kind(), e.id()))
+                    && !crate::element_processing::buildings::is_underground_building(tags)
+                {
+                    kept.extend(walls_among(e, &drawn));
+                }
+            }
+            kept
+        };
+        self.placements.iter().map(kept_of).collect()
     }
 
     /// Stamp `indices` (ascending), after ground generation so terrain Y is final.
-    pub fn place(&self, editor: &mut WorldEditor, args: &Args, indices: &[usize]) {
+    /// `kept` is what `neighbours_kept` gave.
+    pub fn place(
+        &self,
+        editor: &mut WorldEditor,
+        args: &Args,
+        indices: &[usize],
+        kept: &[HashSet<(i32, i32)>],
+    ) {
         if indices.is_empty() || !editor.place_prop(crate::structures::Prop::Landmark) {
             return;
         }
         for &i in indices {
-            place_one(editor, args, &self.placements[i]);
+            place_beside(editor, args, &self.placements[i], kept.get(i));
         }
     }
 }
@@ -2478,6 +2628,10 @@ pub(crate) fn held_round(cells: &[(i32, i32)]) -> Option<CoordinateBitmap> {
 
 /// A building's drawing as its entry lists it.
 pub(crate) struct Drawing<'a> {
+    /// The entry's id, a building's Wikidata item where it has one.
+    pub id: &'a str,
+    /// Whether a downloaded 3D model may stand for an element.
+    pub modelled: &'a dyn Fn(&ProcessedElement) -> bool,
     pub name: &'a str,
     /// Said after the line that places it.
     pub credits: &'a str,
@@ -2488,6 +2642,10 @@ pub(crate) struct Drawing<'a> {
     pub lon: f64,
     /// The `--rotation` of the world it was drawn in.
     pub turn: f64,
+    /// Whether it goes into a world at any other turn too, its cells moved to it.
+    pub turns_freely: bool,
+    /// The drawings it is turned with, none where it stands alone.
+    pub group: Option<&'a Group>,
     /// Blocks along x, y and z.
     pub size: [i32; 3],
     /// The cell that sits on (`lat`, `lon`), in the layer that stands on the ground.
@@ -2511,24 +2669,43 @@ pub(crate) struct ReadyDrawing {
     origin: [i32; 3],
     world: (i32, i32),
     suppressed: HashSet<(&'static str, u64)>,
+    /// Elements whose downloaded 3D model is this building too.
+    models: HashSet<(&'static str, u64)>,
     levelled: bool,
+    /// Its top layers the world's ceiling cuts off.
+    pub cut: i32,
     /// The layer it stands on, where its job settled one.
     pub base: Option<i32>,
 }
 
-/// Whether this run's world can hold a block the generator's table lacks: a Java world for
-/// the newest version written, which takes a block by its name. Other outputs go by the table.
-pub(crate) fn takes_blocks_beyond_table(args: &Args) -> bool {
-    args.java() && args.mc_version == crate::java_version::JavaVersion::default()
+pub(crate) fn drawing_palette(args: &Args) -> DrawingPalette {
+    if args.java() && args.mc_version == crate::java_version::JavaVersion::default() {
+        DrawingPalette::Java
+    } else if args.bedrock {
+        DrawingPalette::Bedrock
+    } else {
+        DrawingPalette::Shared
+    }
 }
 
-/// Why a drawing with a block beyond the table is left out of a world that cannot hold it.
-pub(crate) const BEYOND_TABLE: &str =
-    "it holds blocks only a Java world for the newest version can take";
+pub(crate) const BEYOND_TABLE: &str = "it uses blocks without a mapping for this world format";
 
-/// Most blocks a drawing spans along x, y and z, and most layers of it under the ground.
-pub(crate) const MAX_DRAWING_SIZE: [i32; 3] = [512, 384, 512];
+/// Most blocks a drawing spans along x, y and z: as high as the tall world from flat ground at Y -62.
+pub(crate) const MAX_DRAWING_SIZE: [i32; 3] = [
+    512,
+    crate::world_utils::TALL_DATAPACK_FULL_RANGE.1 + 62,
+    512,
+];
+/// Most layers of a drawing under the ground.
 pub(crate) const MAX_CELLAR: i32 = 8;
+/// Most layers the world's ceiling may cut off a drawing, and most percent of its height.
+const MOST_CUT: i32 = 16;
+const MOST_CUT_PERCENT: i32 = 5;
+
+/// Whether a drawing `height` blocks over the ground still goes in with `over` of them cut off.
+pub(crate) fn cut_allowed(over: i32, height: i32) -> bool {
+    over <= 0 || (over <= MOST_CUT && over * 100 <= height * MOST_CUT_PERCENT)
+}
 /// Most a drawing's file unpacks to, whatever its size.
 const MAX_UNPACKED: u64 = 32 * 1024 * 1024;
 /// Most bytes of placed drawings a process keeps; past it no further drawing is placed.
@@ -2543,35 +2720,159 @@ pub(crate) const MAX_LEVELLED_SPREAD: i32 = 16;
 /// Most footing columns the ground is read at.
 const FOOTING_SAMPLES: usize = 512;
 /// Percent of drawn columns that may lie past the building's box widened by `NEAR_BUILDING`.
-const MOST_BEYOND_PERCENT: usize = 15;
-const NEAR_BUILDING: i32 = 6;
+pub(crate) const MOST_BEYOND_PERCENT: usize = 15;
+pub(crate) const NEAR_BUILDING: i32 = 6;
 /// No drawn column lies farther from the building's box.
 pub(crate) const FAR_FROM_BUILDING: i32 = 24;
 
+/// Most bytes a drawing's file of `size` may unpack to.
+fn most_unpacked(size: [i32; 3]) -> u64 {
+    let cells: u64 = size.iter().map(|&s| s.max(0) as u64).product();
+    (cells * 3 + (1 << 20)).min(MAX_UNPACKED)
+}
+
+/// The drawings turned in this run, kept to its end, so that it turns each once.
+#[derive(Default)]
+struct Turned {
+    run: u64,
+    bytes: usize,
+    groups: Vec<(String, TurnedGroup)>,
+}
+type TurnedGroup = Arc<Vec<crate::structures::free_turn::Cells>>;
+static TURNED: std::sync::Mutex<Turned> = std::sync::Mutex::new(Turned {
+    run: 0,
+    bytes: 0,
+    groups: Vec::new(),
+});
+/// Most kept at once, some fifty palaces; what comes after is turned anew each time.
+const MOST_TURNED: usize = 128 << 20;
+
+/// Lets go of a run's turned drawings.
+pub(crate) fn forget_turned() {
+    *TURNED.lock().unwrap_or_else(|e| e.into_inner()) = Turned::default();
+}
+
+impl FreeTurn {
+    fn key(&self) -> String {
+        let files = self.group.iter();
+        let files: Vec<_> = files.map(|f| (&f.sha256, f.size, f.origin, f.at)).collect();
+        format!("{} {files:?}", self.degrees)
+    }
+
+    /// Every drawing of the group turned.
+    fn turned(&self) -> Result<TurnedGroup, String> {
+        let (key, run) = (self.key(), crate::net::run_number());
+        let lock = || TURNED.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut kept = lock();
+            if kept.run != run {
+                *kept = Turned {
+                    run,
+                    ..Default::default()
+                };
+            }
+            if let Some((_, cells)) = kept.groups.iter().find(|(k, _)| *k == key) {
+                return Ok(cells.clone());
+            }
+        }
+        let file = |file| {
+            let GroupFile {
+                schem,
+                size,
+                origin,
+                at,
+                ..
+            }: &GroupFile = file;
+            DrawingFile {
+                schem,
+                size: *size,
+                origin: *origin,
+                at: *at,
+            }
+        };
+        let files: Vec<DrawingFile> = self.group.iter().map(file).collect();
+        let cells = Arc::new(turn_drawings(&files, most_unpacked, self.degrees)?);
+        let voxels = cells.iter().map(|c| c.voxels.len() + c.shared.len());
+        let bytes = voxels.sum::<usize>() * std::mem::size_of::<(i16, i16, i16, u16)>();
+        let mut kept = lock();
+        let known = kept.groups.iter().any(|(k, _)| *k == key);
+        if kept.run == run && !known && kept.bytes + bytes <= MOST_TURNED {
+            kept.bytes += bytes;
+            kept.groups.push((key, cells.clone()));
+        }
+        Ok(cells)
+    }
+
+    /// Every drawing turned, this one's blocks and their required palette.
+    fn load(
+        &self,
+        named: bool,
+    ) -> Result<(TurnedGroup, PalettizedSchematic, DrawingPalette), String> {
+        let turned = self.turned()?;
+        let cells = turned.get(self.which).ok_or("it is not of its own group")?;
+        let (parsed, required) = turned_blocks(cells, named)?;
+        Ok((turned, parsed, required))
+    }
+}
+
 impl RunDrawing {
-    /// Reads a drawing's file without naming a block beyond the table; an error refuses it.
+    /// Checks the drawing before allocating ids for any extra block names.
     fn read(schem: &[u8], size: [i32; 3], ground_y: i32) -> Result<RunDrawing, String> {
-        let mut run = RunDrawing {
+        let run = RunDrawing {
             schem: schem.to_vec(),
             size,
+            free: None,
             footing: Vec::new(),
-            columns: vec![0; (size[0] as usize * size[2] as usize).div_ceil(64)],
-            beyond_table: false,
+            columns: Vec::new(),
+            required: DrawingPalette::Shared,
             ground_y,
+            top_y: 0,
         };
-        let (parsed, beyond) = run.load(false)?;
-        run.beyond_table = beyond;
-        let mut lowest: HashMap<(i16, i16), i16> = HashMap::new();
+        let (parsed, _, required) = run.load(false)?;
+        run.with_columns(&parsed, required)
+    }
+
+    /// As `read`, the file turned by `free`; also where its origin comes to lie.
+    fn read_turned(free: FreeTurn) -> Result<(RunDrawing, [i32; 3]), String> {
+        let (turned, parsed, required) = free.load(false)?;
+        let (size, origin) = (turned[free.which].size, turned[free.which].origin);
+        if !(size.iter().zip(MAX_DRAWING_SIZE)).all(|(s, most)| *s <= most) {
+            return Err("turned with this world it is larger than a building".to_string());
+        }
+        let run = RunDrawing {
+            schem: Vec::new(),
+            size,
+            free: Some(free),
+            footing: Vec::new(),
+            columns: Vec::new(),
+            required: DrawingPalette::Shared,
+            ground_y: origin[1],
+            top_y: 0,
+        };
+        Ok((run.with_columns(&parsed, required)?, origin))
+    }
+
+    /// Notes the columns `parsed` draws, those it stands on and how high it goes.
+    fn with_columns(
+        mut self,
+        parsed: &PalettizedSchematic,
+        required: DrawingPalette,
+    ) -> Result<RunDrawing, String> {
+        let (size, ground_y) = (self.size, self.ground_y);
+        self.required = required;
+        self.top_y = parsed.voxels.iter().map(|v| v.1.into()).max().unwrap_or(0);
+        self.columns = vec![0; (size[0] as usize * size[2] as usize).div_ceil(64)];
+        let mut lowest = vec![i16::MAX; (size[0] * size[2]) as usize];
         for &(x, y, z, _) in &parsed.voxels {
-            let low = lowest.entry((x, z)).or_insert(y);
-            *low = (*low).min(y);
-            let column = i32::from(x) + i32::from(z) * size[0];
-            set_bit(&mut run.columns, column as usize);
+            let column = (i32::from(x) + i32::from(z) * size[0]) as usize;
+            lowest[column] = lowest[column].min(y);
+            set_bit(&mut self.columns, column);
         }
         let mut footing: Vec<(i16, i16)> = lowest
             .iter()
-            .filter(|(_, &low)| i32::from(low) <= ground_y)
-            .map(|(&column, _)| column)
+            .enumerate()
+            .filter(|(_, &low)| low != i16::MAX && i32::from(low) <= ground_y)
+            .map(|(i, _)| ((i as i32 % size[0]) as i16, (i as i32 / size[0]) as i16))
             .collect();
         if footing.is_empty() {
             return Err("nothing of it stands on its ground layer".to_string());
@@ -2588,19 +2889,24 @@ impl RunDrawing {
             footing.truncate(FOOTING_SAMPLES);
             footing.sort_unstable();
         }
-        run.footing = footing;
-        Ok(run)
+        self.footing = footing;
+        Ok(self)
     }
 
-    /// The file's blocks, and whether any lies beyond the table; `named` gives those their names.
-    fn load(&self, named: bool) -> Result<(PalettizedSchematic, bool), String> {
-        let cells: u64 = self.size.iter().map(|&s| s.max(0) as u64).product();
-        let most = (cells * 3 + (1 << 20)).min(MAX_UNPACKED);
-        let (parsed, height, beyond) = load_drawing(&self.schem, most, named, self.ground_y)?;
-        if [parsed.width, height, parsed.length] != self.size {
-            return Err("it is not of its listed size".to_string());
+    /// The file's blocks, how many come before the shared, and whether any needs its name.
+    fn load(&self, named: bool) -> Result<(PalettizedSchematic, usize, DrawingPalette), String> {
+        if let Some(free) = &self.free {
+            let (turned, parsed, required) = free.load(named)?;
+            let own = turned[free.which].voxels.len();
+            return Ok((parsed, own, required));
         }
-        Ok((parsed, beyond))
+        let most = most_unpacked(self.size);
+        let (parsed, height, required) = load_drawing(&self.schem, most, named, self.ground_y)?;
+        if [parsed.width, height, parsed.length] != self.size {
+            return Err(OTHER_SIZE.to_string());
+        }
+        let own = parsed.voxels.len();
+        Ok((parsed, own, required))
     }
 
     fn covers(&self, x: i32, z: i32) -> bool {
@@ -2609,7 +2915,13 @@ impl RunDrawing {
     }
 
     fn bytes(&self) -> usize {
-        self.schem.len() + 4 * self.footing.len() + 8 * self.columns.len() + 256
+        // The members of a group share its files.
+        let share = |free: &FreeTurn| {
+            let files: usize = free.group.iter().map(|file| file.schem.len()).sum();
+            files / free.group.len().max(1)
+        };
+        let group = self.free.as_ref().map_or(0, share);
+        self.schem.len() + group + 4 * self.footing.len() + 8 * self.columns.len() + 256
     }
 }
 
@@ -2694,6 +3006,11 @@ static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept {
 });
 
 impl ReadyDrawing {
+    /// Elements whose downloaded 3D model would stand for the same building.
+    pub(crate) fn models(self) -> HashSet<(&'static str, u64)> {
+        self.models
+    }
+
     /// The layer it stands on over `ground`, read as `base_ground_y` reads it on placing.
     pub(crate) fn base_on(&self, ground: &dyn Fn(i32, i32) -> i32, args: &Args) -> i32 {
         let laid = Laid {
@@ -2709,20 +3026,21 @@ impl ReadyDrawing {
         base_of(levels, 0, self.levelled)
     }
 
-    /// A file as read for its origin: the footing hangs on the layer on the ground.
+    /// A file as read for its origin and turn: the footing hangs on the layer on the ground.
     fn file_key(&self) -> String {
-        format!("{} {:?}", self.sha256, self.origin)
+        let free = self.run.free.as_ref();
+        let free = free.map(|free| (free.which, free.key()));
+        format!("{} {:?} {free:?}", self.sha256, self.origin)
     }
 
     /// Tells one entry's landmark from another's of the same file.
     fn key(&self) -> String {
         format!(
-            "{} {:?} {:?} {} {:?} {:?} {:?} {}",
-            self.sha256,
+            "{} {:?} {:?} {} {:?} {:?} {}",
+            self.file_key(),
             self.replaces,
             self.place,
             self.turn,
-            self.origin,
             self.name,
             self.credits,
             self.levelled
@@ -2823,26 +3141,63 @@ impl LandmarkPrescan {
         if args.scale != 1.0 {
             return Err("the world is not at one block a metre".to_string());
         }
-        let Some(quarters) = quarter_turns(d.turn, args.rotation) else {
+        let quarters = quarter_turns(d.turn, args.rotation);
+        if quarters.is_none() && !d.turns_freely {
             return Err("it is drawn for another turn of the world".to_string());
-        };
+        }
         let sized = (d.size.iter().zip(MAX_DRAWING_SIZE)).all(|(s, most)| (1..=most).contains(s));
         let inside = (d.origin.iter().zip(&d.size)).all(|(o, s)| (0..*s).contains(o));
         if !sized || !inside || d.origin[1] > MAX_CELLAR {
             return Err("its size or its origin is not a building's".to_string());
         }
-        let run = RunDrawing::read(d.schem, d.size, d.origin[1])?;
-        if run.beyond_table && !takes_blocks_beyond_table(args) {
+        // Turned freely it is from here on a drawing made in this very world.
+        let (run, origin, turn, quarters) = match quarters {
+            Some(quarters) => {
+                let run = RunDrawing::read(d.schem, d.size, d.origin[1])?;
+                (run, d.origin, d.turn, quarters)
+            }
+            None => {
+                let alone = || GroupFile {
+                    schem: d.schem.to_vec(),
+                    sha256: d.sha256.to_string(),
+                    size: d.size,
+                    origin: d.origin,
+                    at: (0.0, 0.0),
+                };
+                let (group, which) = match d.group {
+                    Some(group) => (group.files.clone(), group.which),
+                    None => (Arc::new(vec![alone()]), 0),
+                };
+                let free = FreeTurn {
+                    degrees: args.rotation - d.turn,
+                    group,
+                    which,
+                };
+                let (run, origin) = RunDrawing::read_turned(free)?;
+                (run, origin, args.rotation, 0)
+            }
+        };
+        if run.required > drawing_palette(args) {
             return Err(BEYOND_TABLE.to_string());
         }
-        let world = world_anchor(d.lat, d.lon, llbbox, args)
-            .ok_or("its anchor is no place in this world")?;
+        // Drawings turned as one stand on one anchor.
+        let (lat, lon) = match (d.group, &run.free) {
+            (Some(group), Some(_)) => group.first,
+            _ => (d.lat, d.lon),
+        };
+        let world =
+            world_anchor(lat, lon, llbbox, args).ok_or("its anchor is no place in this world")?;
         let laid = Laid {
             quarters,
-            origin: d.origin,
+            origin,
             world,
         };
         let replaced = |e: &&ProcessedElement| d.replaces.contains(&(e.kind(), e.id()));
+        let own: Vec<&ProcessedElement> = match d.outlines {
+            Some(on) => on.to_vec(),
+            None => elements.iter().filter(replaced).collect(),
+        };
+        let mut cut = 0;
         if let Some(ground) = ground {
             let points = |e: &ProcessedElement| -> Vec<(i32, i32)> {
                 match e {
@@ -2854,10 +3209,7 @@ impl LandmarkPrescan {
                     }
                 }
             };
-            let outlines: Vec<(i32, i32)> = match d.outlines {
-                Some(on) => on.iter().flat_map(|e| points(e)).collect(),
-                None => elements.iter().filter(replaced).flat_map(points).collect(),
-            };
+            let outlines: Vec<(i32, i32)> = own.iter().flat_map(|e| points(e)).collect();
             // A wrong anchor would take the building out and stand the drawing elsewhere.
             if !laid.lies_on(&run, &outlines) {
                 return Err("it does not lie on the building it replaces".to_string());
@@ -2876,18 +3228,55 @@ impl LandmarkPrescan {
             if levels[levels.len() - 1 - tenth] - levels[tenth] > most {
                 return Err("the ground under it is too uneven".to_string());
             }
+            // The editor drops what lies over the ceiling: a mast's tip may go, not more.
+            let height = run.top_y - run.ground_y + 1;
+            let top = base_of(levels, 0, d.levelled) + height - 1;
+            let ceiling = crate::world_editor::world_max_y();
+            cut = (top - ceiling).max(0);
+            if !cut_allowed(cut, height) {
+                return Err(format!(
+                    "it reaches Y {top} and this world ends at Y {ceiling}"
+                ));
+            }
         }
-        // A drawing is cut to its building: only what it lists goes, and parts drawn over.
-        let covered = |e: &ProcessedElement| {
-            centroid_xz(e).is_some_and(|(x, z)| {
-                let (mx, mz) = laid.to_model(x, z);
-                run.covers(mx, mz)
-            })
+        let drawn_at = |(x, z): (i32, i32)| {
+            let (mx, mz) = laid.to_model(x, z);
+            run.covers(mx, mz)
         };
-        let suppressed = elements
+        let grounds = std::cell::LazyCell::new(|| crate::models_3d::footprint::Grounds::of(&own));
+        let on_building = |at: (i32, i32)| drawn_at(at) || grounds.holds(at);
+        // By its nodes: the middle of a railing round a courtyard lies on no roof.
+        let on_roof = |e: &ProcessedElement| {
+            let reach = i32::from(e.tags().contains_key("barrier"));
+            let near = |&(x, z): &(i32, i32)| {
+                let mut round =
+                    (-reach..=reach).flat_map(|a| (-reach..=reach).map(move |b| (a, b)));
+                round.any(|(a, b)| on_building((x + a, z + b)))
+            };
+            let line = crate::models_3d::footprint::line_of(e);
+            2 * line.iter().filter(|at| near(at)).count() > line.len()
+        };
+        // Only what it lists goes, parts drawn over, and what would hang without the roof under it.
+        let goes = |e: &ProcessedElement| {
+            let part = e.tags().contains_key("building:part");
+            (part && centroid_xz(e).is_some_and(drawn_at))
+                || (stands_on_a_roof(e.tags()) && on_roof(e))
+        };
+        let suppressed: HashSet<_> = elements
             .iter()
-            .filter(|e| replaced(e) || (e.tags().contains_key("building:part") && covered(e)))
+            .filter(|e| replaced(e) || goes(e))
             .map(|e| (e.kind(), e.id()))
+            .collect();
+        // Where the element stands as mapped, so every piece of a job finds the same ones.
+        let same_building = |e: &ProcessedElement| {
+            e.tags().get("wikidata").is_some_and(|q| q.trim() == d.id)
+                || crate::models_3d::element_anchor(e).is_some_and(on_building)
+        };
+        let models = elements
+            .iter()
+            .filter(|e| (d.modelled)(e) && same_building(e))
+            .map(|e| (e.kind(), e.id()))
+            .filter(|key| !suppressed.contains(key))
             .collect();
         let ready = ReadyDrawing {
             run,
@@ -2896,11 +3285,13 @@ impl LandmarkPrescan {
             credits: d.credits.to_string(),
             replaces: d.replaces.to_vec(),
             place: (d.lat, d.lon),
-            turn: d.turn,
-            origin: d.origin,
+            turn,
+            origin,
             world,
             suppressed,
+            models,
             levelled: d.levelled,
+            cut,
             base: None,
         };
         let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2910,18 +3301,20 @@ impl LandmarkPrescan {
         Ok(ready)
     }
 
-    /// Places a judged drawing after the landmarks already here, and keeps it for the process.
-    pub(crate) fn add_drawing(&mut self, mut ready: ReadyDrawing) {
+    /// Places a judged drawing, kept for the process, and returns the elements whose model it stands for.
+    pub(crate) fn add_drawing(&mut self, mut ready: ReadyDrawing) -> HashSet<(&'static str, u64)> {
+        let models = std::mem::take(&mut ready.models);
         self.suppressed
             .extend(std::mem::take(&mut ready.suppressed));
         let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         self.placements.push(kept.keep(ready));
+        models
     }
 }
 
 /// Regions under the model's footprint, which `place_one` stamps, and under its base-height sample.
-fn held_regions(placement: &LandmarkPlacement, args: &Args, model: &Model) -> Vec<(i32, i32)> {
-    let (fx0, fx1, fz0, fz1) = footprint_bounds(placement, args, model);
+fn held_regions(placement: &LandmarkPlacement, args: &Args, extent: [i32; 4]) -> Vec<(i32, i32)> {
+    let (fx0, fx1, fz0, fz1) = footprint_bounds(placement, args, extent);
     let (sx0, sx1, sz0, sz1) = sample_bounds(placement, args);
     let (x0, x1, z0, z1) = (fx0.min(sx0), fx1.max(sx1), fz0.min(sz0), fz1.max(sz1));
     ((x0 >> 9)..=(x1 >> 9))
@@ -2949,19 +3342,14 @@ fn sample_bounds(placement: &LandmarkPlacement, args: &Args) -> (i32, i32, i32, 
     (min_x, max_x, min_z, max_z)
 }
 
-/// World AABB of the model's footprint, its four corners turned into the world: all it writes.
+/// World AABB of a model's columns, its four corners turned into the world: all it writes.
 fn footprint_bounds(
     placement: &LandmarkPlacement,
     args: &Args,
-    model: &Model,
+    [x0, x1, z0, z1]: [i32; 4],
 ) -> (i32, i32, i32, i32) {
     let (mut min_x, mut max_x, mut min_z, mut max_z) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
-    for (cx, cz) in [
-        (model.min_x, model.min_z),
-        (model.max_x + 1, model.min_z),
-        (model.min_x, model.max_z + 1),
-        (model.max_x + 1, model.max_z + 1),
-    ] {
+    for (cx, cz) in [(x0, z0), (x1 + 1, z0), (x0, z1 + 1), (x1 + 1, z1 + 1)] {
         let (wx, wz) = to_world_xz(placement, args, cx as f64, cz as f64);
         min_x = min_x.min(wx.floor() as i32);
         max_x = max_x.max(wx.ceil() as i32);
@@ -2971,7 +3359,18 @@ fn footprint_bounds(
     (min_x, max_x, min_z, max_z)
 }
 
+/// `place_beside` with no neighbour to keep.
+#[cfg(test)]
 fn place_one(editor: &mut WorldEditor, args: &Args, placement: &LandmarkPlacement) {
+    place_beside(editor, args, placement, None);
+}
+
+fn place_beside(
+    editor: &mut WorldEditor,
+    args: &Args,
+    placement: &LandmarkPlacement,
+    kept: Option<&HashSet<(i32, i32)>>,
+) {
     let landmark = placement.landmark;
     let model = match Model::load(landmark) {
         Ok(m) => m,
@@ -3029,7 +3428,8 @@ fn place_one(editor: &mut WorldEditor, args: &Args, placement: &LandmarkPlacemen
         _ => landmark.ground_y + 2,
     };
 
-    let (mut min_x, mut max_x, mut min_z, mut max_z) = footprint_bounds(placement, args, &model);
+    let extent = [model.min_x, model.max_x, model.min_z, model.max_z];
+    let (mut min_x, mut max_x, mut min_z, mut max_z) = footprint_bounds(placement, args, extent);
     let (world_min_x, world_min_z) = editor.get_min_coords();
     let (world_max_x, world_max_z) = editor.get_max_coords();
     min_x = min_x.max(world_min_x);
@@ -3052,7 +3452,7 @@ fn place_one(editor: &mut WorldEditor, args: &Args, placement: &LandmarkPlacemen
     // Below full scale a world column merges several model columns; walls win over what's behind.
     let outside = (args.scale < 1.0).then(|| model.outside()).flatten();
     let lay = |columns: &[Column]| {
-        let (low, layers) = column_layers(
+        let (low, layers) = layers_with_doors(
             columns,
             landmark.ground_y,
             args.scale,
@@ -3122,7 +3522,16 @@ fn place_one(editor: &mut WorldEditor, args: &Args, placement: &LandmarkPlacemen
                 } else {
                     top
                 };
+                // A neighbour's wall stays wherever the drawing holds no block, in a doorway too.
+                let beside = kept.is_some_and(|k| k.contains(&(wx, wz)));
+                let drawn = |y: i32| {
+                    let row = usize::try_from(y - column_bottom).ok();
+                    row.and_then(|i| layers.get(i)).is_some_and(Option::is_some)
+                };
                 for y in clear_from.max(world_floor)..top {
+                    if beside && y > terrain && !drawn(y) {
+                        continue;
+                    }
                     if editor.get_block_absolute(wx, y, wz).is_some() {
                         editor.set_block_absolute(AIR, wx, y, wz, None, Some(&[]));
                     }
@@ -3290,6 +3699,10 @@ pub(crate) fn keep_authored(fresh: &mut BlockWithProperties, authored: &BlockWit
 
 /// A block with full sides that walls, fences and panes join, read from its name.
 pub(crate) fn sturdy(block: Block) -> bool {
+    sturdy_name(block.name())
+}
+
+pub(crate) fn sturdy_name(name: &str) -> bool {
     const THIN: &[&str] = &[
         "air",
         "light",
@@ -3348,7 +3761,6 @@ pub(crate) fn sturdy(block: Block) -> bool {
         "button", "plate", "torch", "banner", "sign", "leaves", "head", "skull", "bed", "candle",
         "pickle", "sapling", "tulip", "orchid", "bluet", "daisy", "bush", "flower", "box",
     ];
-    let name = block.name();
     let kind = name.rsplit('_').next().unwrap_or(name);
     !(THIN.contains(&name) || THIN_KINDS.contains(&kind) || name.starts_with("potted_"))
 }
@@ -3405,7 +3817,7 @@ fn stand_on_terrain(
             };
             let base = ground + 1 + scaled_offset(landmark, args);
             let (low, layers) =
-                column_layers(&columns, landmark.ground_y, args.scale, palette, None);
+                layers_with_doors(&columns, landmark.ground_y, args.scale, palette, None);
             let bottom = base + low;
             let top = bottom + layers.len() as i32;
             let clear_top = top.max(base + (f64::from(height) * args.scale).round() as i32);
@@ -3502,7 +3914,7 @@ fn covering_columns<'m>(
 /// Columns laid out in world layers from their lowest, offset from the ground layer, as for
 /// other landmarks: each model layer covers at least one world layer. Where several share one,
 /// a solid block facing `outside` beats one behind it, then a plain block one with states, that
-/// a plant, that air; then the higher layer, then the later column.
+/// a plant, that an unseen light, that air; then the higher layer, then the later column.
 fn column_layers(
     columns: &[Column],
     ground_y: i32,
@@ -3525,15 +3937,17 @@ fn column_layers(
         let block = &palette[slot as usize];
         let class = if block.block == AIR {
             0
-        } else if crate::ground_decoration::LOOSE_PLANTS.contains(&block.block) {
+        } else if block.block == LIGHT {
             1
-        } else if block.properties.is_some() {
+        } else if crate::ground_decoration::LOOSE_PLANTS.contains(&block.block) {
             2
-        } else {
+        } else if block.properties.is_some() {
             3
+        } else {
+            4
         };
         let class = class
-            + if class >= 2 && outside.is_some_and(|o| o.facade(voxel)) {
+            + if class >= 3 && outside.is_some_and(|o| o.facade(voxel)) {
                 4
             } else {
                 0
@@ -3550,6 +3964,79 @@ fn column_layers(
     }
     let layers = layers.into_iter().map(|l| l.map(|(slot, _)| slot));
     (low, layers.collect())
+}
+
+/// `column_layers` with every door whole at any scale, between the blocks under and over it.
+fn layers_with_doors(
+    columns: &[Column],
+    ground_y: i32,
+    scale: f64,
+    palette: &[BlockWithProperties],
+    outside: Option<&Outside>,
+) -> (i32, Vec<Option<u8>>) {
+    let is_door = |slot: u8| palette[slot as usize].block.name().ends_with("_door");
+    if scale == 1.0 || !columns.iter().any(|c| c.iter().any(|v| is_door(v.3))) {
+        return column_layers(columns, ground_y, scale, palette, outside);
+    }
+    // A door block without its other half is dropped here, as it opens nothing.
+    let bare: Vec<Vec<_>> = columns
+        .iter()
+        .map(|c| c.iter().filter(|v| !is_door(v.3)).copied().collect())
+        .filter(|c: &Vec<_>| !c.is_empty())
+        .collect();
+    let bare: Vec<Column> = bare.iter().map(Vec::as_slice).collect();
+    let (mut low, mut layers) = column_layers(&bare, ground_y, scale, palette, outside);
+    let offset = |dy: i32| (f64::from(dy) * scale).round() as i32;
+    // Two door blocks over each other, not the upper of one pair and what stands on it.
+    let halves = |c: Column, i: usize| {
+        c.get(i..i + 2)
+            .is_some_and(|p| is_door(p[0].3) && is_door(p[1].3) && p[1].1 == p[0].1 + 1)
+    };
+    let open = |layer: Option<&Option<u8>>| {
+        layer.copied().flatten().is_none_or(|s| {
+            let block = palette[s as usize].block;
+            block == AIR || block == LIGHT
+        })
+    };
+    let mut feet: Vec<i32> = Vec::new();
+    for column in columns {
+        for i in (0..column.len()).filter(|&i| halves(column, i)) {
+            if i > 0 && halves(column, i - 1) {
+                continue;
+            }
+            let (lower, upper) = (column[i], column[i + 1]);
+            let dy = i32::from(lower.1) - ground_y;
+            let foot = offset(dy).max(offset(dy - 1) + 1);
+            // Right over another door or half in it, it has no room at this scale.
+            if feet.iter().any(|f| matches!((foot - f).abs(), 1 | 2)) {
+                continue;
+            }
+            feet.push(foot);
+            let over = column.get(i + 2).filter(|v| v.1 == upper.1 + 1);
+            if layers.is_empty() || foot < low {
+                let gap = if layers.is_empty() { 0 } else { low - foot };
+                layers.splice(0..0, (0..gap).map(|_| None));
+                low = foot;
+            }
+            let at = (foot - low) as usize;
+            let mut head = ((offset(dy + 2) - low).max(0) as usize).max(at + 2);
+            // A thin floor that shared the layer of its upper half goes on over it.
+            if over.is_some() && open(layers.get(at + 2)) {
+                head = head.max(at + 3);
+            }
+            layers.resize(layers.len().max(head), None);
+            let under = i.checked_sub(1).map(|b| column[b]);
+            if let Some(under) = under.filter(|v| at > 0 && v.1 == lower.1 - 1) {
+                layers[at - 1] = Some(under.3);
+            }
+            layers[at] = Some(lower.3);
+            layers[at + 1] = Some(upper.3);
+            for layer in &mut layers[at + 2..head] {
+                *layer = over.map(|v| v.3);
+            }
+        }
+    }
+    (low, layers)
 }
 
 /// The cells the base height is read at: a 17 by 17 grid over the suppress box, or over the box
@@ -3920,7 +4407,7 @@ mod tests {
 
     #[test]
     fn joins_read_whole_block_names_and_keep_tall_sides() {
-        use crate::block_definitions::{LANTERN, LIGHT, SEA_LANTERN, STONE_BRICK_WALL, WATER};
+        use crate::block_definitions::{LANTERN, SEA_LANTERN, STONE_BRICK_WALL, WATER};
         assert!(sturdy(LIGHT_GRAY_CONCRETE) && sturdy(SEA_LANTERN) && sturdy(STONE));
         assert!(!sturdy(LIGHT) && !sturdy(LANTERN) && !sturdy(WATER) && !sturdy(AIR));
 
@@ -4644,6 +5131,9 @@ mod tests {
         use rayon::prelude::*;
         LANDMARKS.par_iter().for_each(|l| {
             let model = Model::load(l).unwrap_or_else(|e| panic!("{}: {e}", l.name));
+            let extent = Model::extent(l).unwrap();
+            let laid_out = [model.min_x, model.max_x, model.min_z, model.max_z];
+            assert_eq!(extent, laid_out, "{}", l.name);
             let turns: Vec<f64> = match l.turn {
                 Some(t) => vec![t - 3.0, t, t + 3.0],
                 None => vec![0.0, 17.0, 45.0, -33.0],
@@ -4662,13 +5152,13 @@ mod tests {
                         world_z: 1020,
                         base_y: None,
                     };
-                    let regions = held_regions(&placement, &args, &model);
+                    let regions = held_regions(&placement, &args, extent);
                     let held = |x: i32, z: i32| regions.contains(&(x >> 9, z >> 9));
                     let what = format!("{} at {turn} x{scale}", l.name);
                     for (x, z) in ground_samples(&placement, &args) {
                         assert!(held(x, z), "{what}: sample {x} {z}");
                     }
-                    let (x0, x1, z0, z1) = footprint_bounds(&placement, &args, &model);
+                    let (x0, x1, z0, z1) = footprint_bounds(&placement, &args, extent);
                     for wz in z0 - 2..=z1 + 2 {
                         for wx in x0 - 2..=x1 + 2 {
                             let stamped =
@@ -4932,7 +5422,7 @@ mod tests {
                     }
                     let both = [own.as_slice(), shared.as_slice()].concat();
                     let (low, layers) =
-                        column_layers(&both, l.ground_y, 0.5, &model.palette, outside.as_ref());
+                        layers_with_doors(&both, l.ground_y, 0.5, &model.palette, outside.as_ref());
                     for (y, slot) in (base + low..).zip(layers) {
                         let Some(block) = slot.map(|s| model.palette[s as usize].block) else {
                             continue;
@@ -5080,6 +5570,157 @@ mod tests {
         let columns: [Column; 2] = [&inner, &tuft];
         let merged = column_layers(&columns, 0, 0.5, &palette, Some(&outside));
         assert_eq!(merged, (1, vec![Some(0)]));
+    }
+
+    /// A landmark placed on flat ground, and the layer its ground layer lands on.
+    fn placed_at<'a>(
+        l: &'static Landmark,
+        scale: f64,
+        rotation: f64,
+        bbox: &'a XZBBox,
+    ) -> (WorldEditor<'a>, i32) {
+        use clap::Parser;
+        let llbbox = LLBBox::new(48.17, 11.54, 48.18, 11.56).unwrap();
+        let args = Args::parse_from([
+            "arnis".to_string(),
+            "--bbox=48.17,11.54,48.18,11.56".to_string(),
+            format!("--scale={scale}"),
+            format!("--rotation={rotation}"),
+        ]);
+        let placement = LandmarkPlacement {
+            landmark: l,
+            world_x: 0,
+            world_z: 0,
+            base_y: None,
+        };
+        let mut editor =
+            WorldEditor::new(std::path::PathBuf::from("/dev/null/unused"), bbox, llbbox);
+        let base = base_ground_y(&editor, &args, &placement);
+        place_one(&mut editor, &args, &placement);
+        (editor, base)
+    }
+
+    /// Every door of a placed landmark, checked to be whole, and whether both its sides are free.
+    fn whole_doors(editor: &WorldEditor, l: &Landmark, scale: f64) -> Vec<((i32, i32, i32), bool)> {
+        let at = |x: i32, y: i32, z: i32| editor.get_block_absolute(x, y, z);
+        let is_door = |b: Option<Block>| b.is_some_and(|b| b.name().ends_with("_door"));
+        let state =
+            |x: i32, y: i32, z: i32, key: &str| match editor.block_properties_absolute(x, y, z) {
+                Some(Value::Compound(p)) => match p.get(key) {
+                    Some(Value::String(v)) => v.clone(),
+                    _ => panic!("{x} {y} {z} has no {key}"),
+                },
+                _ => panic!("{x} {y} {z} has no states"),
+            };
+        let free = |b: Option<Block>| b.is_none() || b == Some(LIGHT) || is_door(b);
+        let reach = (f64::from(l.reach_m) * scale).ceil() as i32;
+        let mut doors = Vec::new();
+        for x in -reach..=reach {
+            for z in -reach..=reach {
+                for y in (0..=100).filter(|&y| is_door(at(x, y, z)) && !is_door(at(x, y - 1, z))) {
+                    let here = format!("{} at {x} {y} {z}, scale {scale}", l.name);
+                    assert_eq!(state(x, y, z, "half"), "lower", "{here}");
+                    assert!(is_door(at(x, y + 1, z)), "half a door: {here}");
+                    assert_eq!(state(x, y + 1, z, "half"), "upper", "{here}");
+                    assert!(!is_door(at(x, y + 2, z)), "stacked: {here}");
+                    let under = at(x, y - 1, z).map(|b| sturdy(b) && !b.name().ends_with("_pane"));
+                    assert_eq!(under, Some(true), "nothing whole under it: {here}");
+                    let (dx, dz) = match state(x, y, z, "facing").as_str() {
+                        "east" | "west" => (1, 0),
+                        _ => (0, 1),
+                    };
+                    let open = [-1, 1].iter().all(|side| {
+                        let (x, z) = (x + side * dx, z + side * dz);
+                        let foot = at(x, y, z);
+                        // A lower slab is a step.
+                        let step = foot.is_some_and(|b| b.name().ends_with("_slab"))
+                            && state(x, y, z, "type") == "bottom";
+                        (free(foot) || step) && free(at(x, y + 1, z))
+                    });
+                    doors.push(((x, y, z), open));
+                }
+            }
+        }
+        doors
+    }
+
+    #[test]
+    fn scaled_doors_are_whole_and_free_to_walk_through() {
+        use crate::block_definitions::DARK_OAK_DOOR_LOWER;
+        let l = landmark("Q151897");
+        let bbox = XZBBox::rect_from_min_max(-600, -600, 600, 600).unwrap();
+        let model = Model::load(l).unwrap();
+        let lower = model
+            .voxels
+            .iter()
+            .filter(|v| model.palette[v.3 as usize].block == DARK_OAK_DOOR_LOWER);
+        for scale in [0.5, 0.75, 0.9, 1.0, 2.0] {
+            let (editor, _) = placed_at(l, scale, 0.0, &bbox);
+            let doors = whole_doors(&editor, l, scale);
+            for (at, open) in &doors {
+                assert!(open, "walled up at {at:?}, scale {scale}");
+            }
+            for v in lower.clone() {
+                let world = |c: i16, anchor: f64| ((f64::from(c) + 0.5 - anchor) * scale).floor();
+                let at = (world(v.0, l.anchor_x) as i32, world(v.2, l.anchor_z) as i32);
+                assert!(
+                    doors.iter().any(|((x, _, z), _)| (*x, *z) == at),
+                    "no door at {at:?}, scale {scale}"
+                );
+            }
+        }
+    }
+
+    // Turning takes the nearest column of the model, which can leave a wall before a door.
+    #[test]
+    fn a_turned_world_keeps_doors_whole_but_may_wall_one_up() {
+        let l = landmark("Q151897");
+        let bbox = XZBBox::rect_from_min_max(-600, -600, 600, 600).unwrap();
+        let (editor, _) = placed_at(l, 1.0, 30.0, &bbox);
+        let doors = whole_doors(&editor, l, 1.0);
+        let shut = doors.iter().filter(|(_, open)| !open).count();
+        assert!(doors.len() >= 12 && shut <= 1, "{shut} of {}", doors.len());
+    }
+
+    #[test]
+    fn a_landmark_on_terrain_keeps_its_doors_whole_too() {
+        let l = landmark("Q79961");
+        let bbox = XZBBox::rect_from_min_max(-600, -600, 600, 600).unwrap();
+        for scale in [0.5, 0.75, 1.0, 2.0] {
+            let (editor, _) = placed_at(l, scale, 0.0, &bbox);
+            assert!(!whole_doors(&editor, l, scale).is_empty(), "scale {scale}");
+        }
+    }
+
+    // A hidden lamp right by a floor once won its layer below full scale.
+    #[test]
+    fn a_floor_keeps_the_layer_it_shares_with_a_hidden_lamp() {
+        use crate::block_definitions::STONE_BLOCK_SLAB;
+        let palette = [STONE_BLOCK_SLAB, LIGHT]
+            .map(|b| BlockWithProperties::new(b, Some(Value::Compound(Default::default()))));
+        for (lower, upper) in [(0, 1), (1, 0)] {
+            let column = [(0, 1, 0, lower), (0, 2, 0, upper)];
+            let merged = column_layers(&[&column], 0, 0.5, &palette, None);
+            assert_eq!(merged, (1, vec![Some(0)]));
+        }
+    }
+
+    #[test]
+    fn a_scaled_door_keeps_the_floor_over_it_and_gives_way_to_the_one_below() {
+        use crate::block_definitions::{DARK_OAK_DOOR_LOWER, DARK_OAK_DOOR_UPPER};
+        let palette = [STONE, DARK_OAK_DOOR_LOWER, DARK_OAK_DOOR_UPPER]
+            .map(|b| BlockWithProperties::new(b, None));
+        let half = |slots: &[(i16, u8)]| {
+            let column: Vec<_> = slots.iter().map(|&(y, slot)| (0, y, 0, slot)).collect();
+            layers_with_doors(&[&column], 0, 0.5, &palette, None)
+        };
+        let door = [(0, 0), (1, 1), (2, 2), (3, 0)];
+        let whole = [Some(0), Some(1), Some(2), Some(0)];
+        assert_eq!(half(&door), (0, whole.to_vec()));
+        // One in the storey over it, four blocks up, has no room of its own.
+        let (_, layers) = half(&[&door[..], &[(4, 0), (5, 1), (6, 2), (7, 0)]].concat());
+        assert_eq!(layers[..3], whole[..3]);
+        assert!(layers[3..].iter().all(|s| matches!(s, None | Some(0))));
     }
 
     // The loader drops a block name it does not know, which would leave a hole in the model.
@@ -5323,6 +5964,8 @@ mod tests {
 
     fn drawing_of<'a>(schem: &'a [u8], size: [i32; 3], turn: f64, name: &'a str) -> Drawing<'a> {
         Drawing {
+            id: name,
+            modelled: &|e| crate::models_3d::may_replace(e.tags()),
             name,
             credits: "",
             replaces: &[("way", 7)],
@@ -5335,6 +5978,8 @@ mod tests {
             schem,
             sha256: name,
             levelled: false,
+            turns_freely: false,
+            group: None,
         }
     }
 
@@ -5435,6 +6080,134 @@ mod tests {
                 }
             }
             assert_eq!(found, placed, "{quarters} quarters");
+        }
+    }
+
+    /// A house of 24 by 14 blocks about its middle, its floor on the ground layer.
+    fn house() -> Vec<u8> {
+        let mut cells: Vec<([i16; 3], &str)> = Vec::new();
+        for (x, z) in (0..24).flat_map(|x| (0..14).map(move |z| (x, z))) {
+            cells.push(([x, 0, z], "minecraft:stone"));
+            if x == 0 || z == 0 || x == 23 || z == 13 {
+                cells.extend((1..4).map(|y| ([x, y, z], "minecraft:bricks")));
+            }
+        }
+        crate::structures::schematic::test_schem([24, 4, 14], &cells)
+    }
+
+    #[test]
+    fn a_run_turns_each_of_many_drawings_once() {
+        let schem = house();
+        let free = |degrees: i32| FreeTurn {
+            degrees: f64::from(degrees) + 0.5,
+            group: Arc::new(vec![GroupFile {
+                schem: schem.clone(),
+                sha256: "many".to_string(),
+                size: [24, 4, 14],
+                origin: [0; 3],
+                at: (0.0, 0.0),
+            }]),
+            which: 0,
+        };
+        // Another test's run may end in between and take them along.
+        let kept = (0..20).any(|_| {
+            let first: Vec<_> = (1..=12).map(|d| free(d).turned().unwrap()).collect();
+            let again = (1..=12).map(|d| free(d).turned().unwrap());
+            first.iter().zip(again).all(|(a, b)| Arc::ptr_eq(a, &b))
+        });
+        assert!(kept);
+    }
+
+    #[test]
+    fn a_drawing_that_turns_freely_lands_on_its_turned_outline() {
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let schem = house();
+        let d = Drawing {
+            origin: [4, 0, 3],
+            turns_freely: true,
+            ..drawing_of(&schem, [24, 4, 14], 0.0, "free")
+        };
+        let flat = |_: i32, _: i32| 0;
+        for rotation in [-33.0f64, -3.1, 3.1, 20.0, 45.0, 70.0] {
+            let args = world_turned(CHELSEA_BBOX, rotation);
+            let (ax, az) = world_anchor(d.lat, d.lon, llbbox, &args).unwrap();
+            let (sin, cos) = rotation.to_radians().sin_cos();
+            // The outline is turned as the map is, by the world's own rotator.
+            let still = world_turned(CHELSEA_BBOX, 0.0);
+            let (sx, sz) = world_anchor(d.lat, d.lon, llbbox, &still).unwrap();
+            let (_, mut area) = unturned(d.lat, d.lon, llbbox, &still).unwrap();
+            let way = crate::element_processing::building_test_support::rect_way;
+            let tags = [("building", "yes")];
+            let house = way(7, sx - 4, sz - 3, sx + 19, sz + 10, &tags);
+            let mut building = [ProcessedElement::Way(house)];
+            let mut land = crate::ground::Ground::new_flat(0);
+            let rotate = crate::map_transformation::rotate::rotate_world_onto;
+            rotate(rotation, &mut building, &mut area, &mut land, None).unwrap();
+            let judge = |d: &Drawing, ground: &dyn Fn(i32, i32) -> i32| {
+                LandmarkPrescan::default().judge_drawing(d, &building, llbbox, &args, Some(ground))
+            };
+            let bound = Drawing {
+                turns_freely: false,
+                ..d
+            };
+            assert_eq!(
+                judge(&bound, &flat).err().as_deref(),
+                Some("it is drawn for another turn of the world")
+            );
+            let ready = judge(&d, &flat).unwrap();
+            let mut landmarks = LandmarkPrescan::default();
+            landmarks.add_drawing(ready);
+            // Every column of it lies within three blocks of the turned house, the mask one wider.
+            let masks = landmarks.drawn_masks(&args);
+            let (mut on, mut off) = (0, 0);
+            for (x, z) in (-40..=40).flat_map(|a| (-40..=40).map(move |b| (ax + a, az + b))) {
+                if !masks[0].contains(x, z) {
+                    continue;
+                }
+                let (a, b) = (f64::from(x - ax), f64::from(z - az));
+                let (mx, mz) = (a * cos + b * sin + 4.0, b * cos - a * sin + 3.0);
+                let near = (-4.0..=27.0).contains(&mx) && (-4.0..=17.0).contains(&mz);
+                (on, off) = (on + i32::from(near), off + i32::from(!near));
+            }
+            assert!(on >= 26 * 16 && off == 0, "{rotation}: {on} on, {off} off");
+            // Its ground is judged where it stands now, by the same rules.
+            let slope =
+                |x: i32, z: i32| ((f64::from(x - ax) * cos + f64::from(z - az) * sin) / 3.0) as i32;
+            assert_eq!(
+                judge(&d, &slope).err().as_deref(),
+                Some("the ground under it is too uneven"),
+                "{rotation}"
+            );
+            let level = Drawing {
+                levelled: true,
+                ..d
+            };
+            assert!(judge(&level, &slope).is_ok(), "{rotation}");
+        }
+    }
+
+    // Within the tolerance a drawing that turns freely goes in as one that does not.
+    #[test]
+    fn a_drawing_that_turns_freely_is_not_moved_near_a_quarter_turn() {
+        let (schem, size, _) = turnable();
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        for off in [-3.0, 0.0, 2.9, 90.0, 181.5] {
+            let args = world_turned(CHELSEA_BBOX, -29.0 + off);
+            let laid = |turns_freely: bool| {
+                let d = Drawing {
+                    turns_freely,
+                    ..drawing_of(&schem, size, -29.0, "near")
+                };
+                let ready = judged(&d, &args, llbbox).unwrap();
+                assert!(ready.run.free.is_none(), "{off}");
+                (
+                    ready.key(),
+                    ready.file_key(),
+                    ready.run.footing,
+                    ready.run.columns,
+                )
+            };
+            assert_eq!(laid(true), laid(false), "{off}");
         }
     }
 
@@ -5548,7 +6321,7 @@ mod tests {
         // Larger than a building, or more than a cellar's depth under the ground.
         for (size, origin) in [
             ([513, 2, 3], [0, 0, 0]),
-            ([5, 385, 3], [0, 0, 0]),
+            ([5, 2094, 3], [0, 0, 0]),
             ([5, 12, 3], [0, 9, 0]),
         ] {
             let big = Drawing { size, origin, ..d };
@@ -5739,6 +6512,100 @@ mod tests {
         assert_eq!((at(2, 2), at(2, 1)), (Some(BRICK), None));
     }
 
+    // The wall a neighbour shares with a replaced building stands on where the drawing is low.
+    #[test]
+    fn a_neighbour_keeps_its_wall_in_the_columns_a_drawing_shares_with_it() {
+        use crate::block_definitions::{BRICK, OAK_PLANKS};
+        use crate::element_processing::building_test_support::rect_way;
+        let mut cells: Vec<([i16; 3], &str)> = (0..36)
+            .map(|i| ([i % 6, 0, i / 6], "minecraft:stone"))
+            .collect();
+        cells.push(([0, 3, 0], "minecraft:stone"));
+        cells.push(([5, 1, 2], "minecraft:oak_planks"));
+        let schem = crate::structures::schematic::test_schem([6, 4, 6], &cells);
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let args = world_turned(CHELSEA_BBOX, -29.0);
+        let d = drawing_of(&schem, [6, 4, 6], -29.0, "beside");
+        let mut landmarks = LandmarkPrescan::default();
+        landmarks.add_drawing(judged(&d, &args, llbbox).unwrap());
+        let (x0, z0) = (
+            landmarks.placements[0].world_x,
+            landmarks.placements[0].world_z,
+        );
+        let way = |id, xs: (i32, i32), zs: (i32, i32), kind: &str| {
+            let (xs, zs) = ((x0 + xs.0, x0 + xs.1), (z0 + zs.0, z0 + zs.1));
+            ProcessedElement::Way(rect_way(id, xs.0, zs.0, xs.1, zs.1, &[(kind, "yes")]))
+        };
+        let elements = [
+            way(8, (5, 12), (0, 5), "building"),
+            way(9, (0, 5), (5, 12), "building:part"),
+            // Drawn over whole, it is no neighbour.
+            way(10, (1, 4), (1, 4), "building"),
+        ];
+        let bbox = XZBBox::rect_from_min_max(x0 - 9, z0 - 9, x0 + 20, z0 + 20).unwrap();
+        let after = |standing: &dyn Fn(&(&'static str, u64)) -> bool| {
+            let mut editor =
+                WorldEditor::new(std::path::PathBuf::from("/dev/null/unused"), &bbox, llbbox);
+            let base = editor.get_ground_level(x0, z0) + 1;
+            let walls = [(5, 2), (2, 5), (1, 2)];
+            for (x, z) in walls {
+                for y in 0..4 {
+                    editor.set_block_absolute(BRICK, x0 + x, base + y, z0 + z, None, None);
+                }
+            }
+            let kept = landmarks.neighbours_kept(&elements, &args, standing);
+            landmarks.place(&mut editor, &args, &[0], &kept);
+            walls.map(|(x, z)| {
+                let at = |y| editor.get_block_absolute(x0 + x, base + y, z0 + z);
+                [at(0), at(1), at(2), at(3)]
+            })
+        };
+        let (brick, stone, planks) = (Some(BRICK), Some(STONE), Some(OAK_PLANKS));
+        let cut = [stone, None, None, None];
+        assert_eq!(
+            after(&|_| true),
+            [
+                [stone, planks, brick, brick],
+                [stone, brick, brick, brick],
+                cut
+            ]
+        );
+        // One that is replaced as well, or that another model stands for, has no wall to keep.
+        assert_eq!(after(&|_| false), [[stone, planks, None, None], cut, cut]);
+    }
+
+    // A neighbour the drawing reaches into keeps its wall there and none of the room behind it.
+    #[test]
+    fn a_neighbour_drawn_into_keeps_its_wall_and_no_floor() {
+        use crate::block_definitions::BRICK;
+        use crate::element_processing::building_test_support::rect_way;
+        let mut cells: Vec<([i16; 3], &str)> = (0..36)
+            .map(|i| ([i % 6, 0, i / 6], "minecraft:stone"))
+            .collect();
+        cells.push(([0, 3, 0], "minecraft:stone"));
+        let schem = crate::structures::schematic::test_schem([6, 4, 6], &cells);
+        let llbbox = LLBBox::new(40.7432, -73.9983, 40.7454, -73.9953).unwrap();
+        let args = world_turned(CHELSEA_BBOX, -29.0);
+        let d = drawing_of(&schem, [6, 4, 6], -29.0, "into");
+        let mut landmarks = LandmarkPrescan::default();
+        landmarks.add_drawing(judged(&d, &args, llbbox).unwrap());
+        let p = &landmarks.placements[0];
+        let (x0, z0) = (p.world_x, p.world_z);
+        let house = rect_way(8, x0 + 3, z0, x0 + 12, z0 + 5, &[("building", "yes")]);
+        let elements = [ProcessedElement::Way(house)];
+        let bbox = XZBBox::rect_from_min_max(x0 - 9, z0 - 9, x0 + 20, z0 + 20).unwrap();
+        let mut editor =
+            WorldEditor::new(std::path::PathBuf::from("/dev/null/unused"), &bbox, llbbox);
+        let high = editor.get_ground_level(x0, z0) + 3;
+        for x in 2..=7 {
+            editor.set_block_absolute(BRICK, x0 + x, high, z0 + 2, None, None);
+        }
+        let kept = landmarks.neighbours_kept(&elements, &args, |_| true);
+        landmarks.place(&mut editor, &args, &[0], &kept);
+        let left = (2..=7).filter(|x| editor.get_block_absolute(x0 + x, high, z0 + 2).is_some());
+        assert_eq!(left.collect::<Vec<_>>(), [3, 6, 7]);
+    }
+
     // Only placed drawings are kept, each file once, within a bound.
     #[test]
     fn placed_drawings_are_kept_by_their_checksum_and_within_a_bound() {
@@ -5830,10 +6697,10 @@ mod tests {
         bedrock.bedrock = true;
         let cells = [
             ([0i16, 0, 0], "minecraft:stone"),
-            ([1, 0, 0], "minecraft:target"),
+            ([1, 0, 0], "minecraft:chorus_plant"),
         ];
         let schem = crate::structures::schematic::test_schem([2, 1, 1], &cells);
-        let d = drawing_of(&schem, [2, 1, 1], -29.0, "target");
+        let d = drawing_of(&schem, [2, 1, 1], -29.0, "chorus_plant");
         assert_eq!(
             judged(&d, &bedrock, llbbox).err().as_deref(),
             Some(BEYOND_TABLE)
@@ -5842,7 +6709,7 @@ mod tests {
             .map(|i| format!("minecraft:oak_sign[rotation={}]", i % 16))
             .chain((0..300).map(|i| format!("minecraft:stone_brick_wall[east=low,up={i}]")))
             .collect();
-        let mut cells: Vec<([i16; 3], &str)> = vec![([0, 0, 0], "minecraft:target")];
+        let mut cells: Vec<([i16; 3], &str)> = vec![([0, 0, 0], "minecraft:chorus_plant")];
         let at = |i: usize| [(i % 200) as i16, 0, (i / 200) as i16];
         cells.extend(
             states
@@ -5853,7 +6720,7 @@ mod tests {
         let wide = crate::structures::schematic::test_schem([200, 1, 4], &cells);
         let d = drawing_of(&wide, [200, 1, 4], -29.0, "too many states");
         assert!(judged(&d, &args, llbbox).is_err());
-        assert!(!crate::block_definitions::Block::is_drawn("target"));
+        assert!(!crate::block_definitions::Block::is_drawn("chorus_plant"));
     }
 
     // A block of the game the table lacks goes into a Java world for the newest version under

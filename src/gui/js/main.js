@@ -2145,11 +2145,6 @@ function initSettings() {
     const credit = (title, body) =>
       `<div class="credit"><h4>${title}</h4>${body}</div>`;
 
-    runtime.insertAdjacentHTML("beforeend", credit(
-      "3D Model Repository (3DMR)",
-      `<p>Landmark models from <a href="https://3dmr.eu" target="_blank" rel="noopener noreferrer">3dmr.eu</a> are fetched on demand and voxelized. Individual models retain the license declared by their uploader; specific per-model attribution is printed to the generation log. See the <a href="https://3dmr.eu" target="_blank" rel="noopener noreferrer">3DMR website</a> for any model used.</p>`
-    ));
-
     // The premade facade set. All CC0, so attribution is a courtesy rather than
     // a condition, but the sources are named because someone should be able to
     // find them and because it says plainly that the pixels are free to ship.
@@ -2470,6 +2465,8 @@ function refreshGameplayRows(format) {
     [gameplayToggle('moving-cars-toggle'), 'reason_moving_vehicles']);
   setSettingsRowAvailable('police-chase-toggle', !policeWhy, policeWhy);
   gate('pedestrians-toggle', [earth, 'reason_earth'], newerWhy);
+  const itemModels = [getMcVersion() === '1.21.4', 'reason_mc_version'];
+  gate('rides-toggle', [earth, 'reason_earth'], itemModels);
   const gravityWhy = why([!earth, 'reason_moon_mars'], ...packWhy, newerWhy);
   setSettingsRowAvailable('body-gravity-toggle', !gravityWhy, gravityWhy);
   // Last, as it reads whether the outbreak and the disasters are still available.
@@ -5821,6 +5818,7 @@ async function startGeneration(confirmed = false, prewarm = false) {
         movingVehicles: gameplayToggle('moving-cars-toggle'),
         policeChase: gameplayToggle('police-chase-toggle'),
         pedestrians: gameplayToggle('pedestrians-toggle'),
+        rides: gameplayToggle('rides-toggle'),
         zombieOutbreak: gameplayToggle('zombie-outbreak-toggle'),
         disasters: gameplayToggle('disasters-toggle'),
         bodyGravity: gameplayToggle('body-gravity-toggle'),

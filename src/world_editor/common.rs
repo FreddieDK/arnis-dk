@@ -774,6 +774,44 @@ impl PackedBlockStorage {
         len - live
     }
 
+    /// One Java long holds sixteen four-bit indices. Each storage word contains
+    /// exactly one, two or four such groups. Translate them directly, in the
+    /// order cells are first seen, omitting unused slots left by overwrites.
+    fn to_section(&self, y: i8) -> Section {
+        let width = 1usize << self.shift;
+        let mask = (1u64 << width) - 1;
+        let group_bits = width * 16;
+        let group_mask = u64::MAX >> (64 - group_bits);
+        let mut remap = [u8::MAX; PACKED_KINDS];
+        let mut palette = Vec::with_capacity(self.kinds().len());
+        let mut data = Vec::with_capacity(SECTION_BLOCKS / 16);
+        // Flat layers repeat whole rows. Once a row has been translated its
+        // slots never change, even as later rows introduce more kinds.
+        let mut previous = None;
+        let mut packed = 0i64;
+        for &word in &self.words {
+            for offset in (0..64).step_by(group_bits) {
+                let row = (word >> offset) & group_mask;
+                if previous != Some(row) {
+                    previous = Some(row);
+                    packed = 0;
+                    for col in 0..16 {
+                        let slot = ((row >> (col * width)) & mask) as usize;
+                        let entry = &mut remap[slot];
+                        if *entry == u8::MAX {
+                            *entry = palette.len() as u8;
+                            palette.push(make_palette_item(self.palette[slot], None));
+                        }
+                        packed |= i64::from(*entry) << (col * 4);
+                    }
+                }
+                data.push(packed);
+            }
+        }
+        let data = (palette.len() > 1).then(|| LongArray::new(data));
+        make_section(y, palette, data)
+    }
+
     /// The one block every cell holds, if they all hold the same.
     fn single(&self) -> Option<Block> {
         let first = self.slot(0);
@@ -1137,6 +1175,17 @@ fn dense_storage_from_blocks(
 
 fn pack_palette_indices(indices: &[u16; SECTION_BLOCKS], bits_per_block: usize) -> LongArray {
     let mut data = Vec::with_capacity(SECTION_BLOCKS.div_ceil(64 / bits_per_block));
+    // The usual palette fits exactly sixteen entries per long, without padding.
+    if bits_per_block == 4 {
+        for row in indices.as_chunks::<16>().0 {
+            let mut word = 0i64;
+            for (col, &slot) in row.iter().enumerate() {
+                word |= i64::from(slot) << (col * 4);
+            }
+            data.push(word);
+        }
+        return LongArray::new(data);
+    }
     let mut cur: i64 = 0;
     let mut cur_idx = 0usize;
 
@@ -1393,40 +1442,7 @@ impl SectionToModify {
         if self.properties.is_empty() {
             match &self.storage {
                 BlockStorage::Uniform(_) => {}
-                BlockStorage::Packed(storage) => {
-                    let mut slot_to_palette = [u16::MAX; PACKED_KINDS];
-                    let mut palette_blocks: Vec<Block> = Vec::with_capacity(storage.kinds().len());
-                    let mut indices = [0u16; SECTION_BLOCKS];
-
-                    storage.for_each_slot(|i, slot| {
-                        let entry = &mut slot_to_palette[slot];
-                        if *entry == u16::MAX {
-                            *entry = palette_blocks.len() as u16;
-                            palette_blocks.push(storage.palette[slot]);
-                        }
-                        indices[i] = *entry;
-                    });
-
-                    if palette_blocks.len() == 1 {
-                        return make_section(
-                            y,
-                            vec![make_palette_item(palette_blocks[0], None)],
-                            None,
-                        );
-                    }
-
-                    let bits_per_block = bits_for_palette_len(palette_blocks.len());
-                    let palette = palette_blocks
-                        .into_iter()
-                        .map(|block| make_palette_item(block, None))
-                        .collect();
-
-                    return make_section(
-                        y,
-                        palette,
-                        Some(pack_palette_indices(&indices, bits_per_block)),
-                    );
-                }
+                BlockStorage::Packed(storage) => return storage.to_section(y),
                 BlockStorage::Dense(ids) => {
                     let mut id_to_palette = [u16::MAX; DENSE_BLOCK_IDS];
                     let mut palette_blocks: Vec<Block> = Vec::new();
@@ -2033,8 +2049,8 @@ impl RegionToModify {
     }
 }
 
-/// FxHash-style hasher for `(i32, i32)` coordinate keys: two multiplies where FNV takes
-/// eight dependent byte rounds, and every block lookup starts by hashing its region key.
+/// FxHash-style hasher for `(i32, i32)` coordinate keys and OSM ids: a multiply a number where
+/// FNV takes eight dependent byte rounds, and every block lookup starts by hashing its region key.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct CoordHasher(u64);
 
@@ -2059,6 +2075,16 @@ impl std::hash::Hasher for CoordHasher {
     }
 
     #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
     fn finish(&self) -> u64 {
         self.0
     }
@@ -2066,6 +2092,84 @@ impl std::hash::Hasher for CoordHasher {
 
 pub(crate) type CoordMap<V> =
     std::collections::HashMap<(i32, i32), V, std::hash::BuildHasherDefault<CoordHasher>>;
+pub(crate) type CoordSet =
+    std::collections::HashSet<(i32, i32), std::hash::BuildHasherDefault<CoordHasher>>;
+
+/// A Y for some of the world's columns, kept a chunk at a time, as roads fill much of a chunk.
+#[derive(Default)]
+pub(crate) struct ColumnYs {
+    chunks: CoordMap<Box<[i16; 256]>>,
+}
+
+impl ColumnYs {
+    /// No Y in this column; far below any world.
+    const NONE: i16 = i16::MIN;
+
+    #[inline]
+    fn slot(x: i32, z: i32) -> usize {
+        ((z & 15) << 4 | (x & 15)) as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, x: i32, z: i32) -> Option<i32> {
+        let y = self.chunks.get(&(x >> 4, z >> 4))?[Self::slot(x, z)];
+        (y != Self::NONE).then_some(i32::from(y))
+    }
+
+    #[inline]
+    pub fn insert(&mut self, x: i32, z: i32, y: i32) {
+        let chunk = self
+            .chunks
+            .entry((x >> 4, z >> 4))
+            .or_insert_with(|| Box::new([Self::NONE; 256]));
+        chunk[Self::slot(x, z)] = y.clamp(i32::from(Self::NONE) + 1, i32::from(i16::MAX)) as i16;
+    }
+
+    /// Takes over the columns of `other` that `keep` wants.
+    pub fn merge(&mut self, other: Self, keep: impl Fn(i32, i32) -> bool) {
+        for ((cx, cz), mut ys) in other.chunks {
+            let mut any = false;
+            for (i, y) in ys.iter_mut().enumerate().filter(|c| *c.1 != Self::NONE) {
+                if keep((cx << 4) + (i as i32 & 15), (cz << 4) + (i as i32 >> 4)) {
+                    any = true;
+                } else {
+                    *y = Self::NONE;
+                }
+            }
+            if !any {
+                continue;
+            }
+            match self.chunks.entry((cx, cz)) {
+                std::collections::hash_map::Entry::Vacant(free) => {
+                    free.insert(ys);
+                }
+                std::collections::hash_map::Entry::Occupied(mut held) => {
+                    let held = held.get_mut().iter_mut().zip(ys.iter());
+                    for (held, &y) in held.filter(|c| *c.1 != Self::NONE) {
+                        *held = y;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drops the columns of region (rx, rz).
+    pub fn clear_region(&mut self, rx: i32, rz: i32) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        for cx in rx << 5..(rx + 1) << 5 {
+            for cz in rz << 5..(rz + 1) << 5 {
+                self.chunks.remove(&(cx, cz));
+            }
+        }
+    }
+}
 
 /// The entire world being modified.
 #[derive(Default)]
@@ -2097,6 +2201,14 @@ impl WorldToModify {
         };
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (rx, rz).hash(&mut h);
+        // The ids beyond the table differ from run to run, so those blocks count by name.
+        let add = |b: Block, h: &mut std::collections::hash_map::DefaultHasher| {
+            if b.beyond_table() {
+                b.name().hash(h);
+            } else {
+                b.hash(h);
+            }
+        };
         // Both iterate in ascending key order, which the hash depends on.
         for (ck, chunk) in region.chunks.iter() {
             ck.hash(&mut h);
@@ -2106,14 +2218,14 @@ impl WorldToModify {
                 // is hashed identically whether it ended up paletted or direct.
                 let storage = &section.storage;
                 match storage {
-                    BlockStorage::Uniform(b) => b.hash(&mut h),
+                    BlockStorage::Uniform(b) => add(*b, &mut h),
                     _ => {
                         let first = storage.get(0);
                         if storage.iter().all(|b| b == first) {
-                            first.hash(&mut h);
+                            add(first, &mut h);
                         } else {
                             for b in storage.iter() {
-                                b.hash(&mut h);
+                                add(b, &mut h);
                             }
                         }
                     }
@@ -2147,6 +2259,18 @@ impl WorldToModify {
             y,
             (z & 15).try_into().unwrap(),
         )
+    }
+
+    /// Whether the column at (x, z) holds `block` from `min_y` to `max_y`, in one chunk lookup.
+    #[inline]
+    pub fn column_holds(&self, block: Block, x: i32, z: i32, min_y: i32, max_y: i32) -> bool {
+        let chunk = self
+            .get_region(x >> 9, z >> 9)
+            .and_then(|region| region.get_chunk((x >> 4) & 31, (z >> 4) & 31));
+        let (local_x, local_z) = ((x & 15) as u8, (z & 15) as u8);
+        chunk.is_some_and(|chunk| {
+            (min_y..=max_y).any(|y| chunk.get_block(local_x, y, local_z) == Some(block))
+        })
     }
 
     /// Stored properties of the block at (x, y, z), if any.
@@ -2361,6 +2485,30 @@ impl WorldToModify {
             } else {
                 section.storage.set(idx, block);
                 section.clear_properties_at(idx);
+            }
+        }
+    }
+
+    /// Puts `block` at height `y` into the columns of a chunk marked in `columns`, bit x of row z.
+    pub fn set_chunk_layer(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+        y: i32,
+        columns: &[u16; 16],
+        block: Block,
+    ) {
+        if columns.iter().all(|&row| row == 0) {
+            return;
+        }
+        let section = self
+            .get_or_create_region(chunk_x >> 5, chunk_z >> 5)
+            .get_or_create_chunk(chunk_x & 31, chunk_z & 31)
+            .sections
+            .get_or_default((y >> 4) as i8);
+        for (z, &row) in columns.iter().enumerate() {
+            for x in (0..16).filter(|x| row >> x & 1 == 1) {
+                section.set_block(x, (y & 15) as u8, z as u8, block);
             }
         }
     }
@@ -3248,8 +3396,44 @@ mod to_section_tests {
         s.storage.set(0, COBBLESTONE);
         // Arnis-DK: not a block `to_section` saves as a look-alike.
         s.storage.set(2, SANDSTONE);
+        check_plain_section(&s);
+    }
 
-        let (want_blocks, want_indices) = reference_palette(&s);
+    #[test]
+    fn packed_rows_match_the_reference_at_every_width_and_after_overwrites() {
+        let blocks = distinct_dense_non_air_test_blocks(15);
+        for kinds in 2..=16 {
+            let mut s = SectionToModify::default();
+            // Allocate slots in a different order than they occur on disk.
+            for (i, &block) in blocks[..kinds - 1].iter().enumerate() {
+                s.storage.set(SECTION_BLOCKS - 1 - i, block);
+            }
+            for i in 0..SECTION_BLOCKS / 2 {
+                let slot = (i * 13 + i / 64) % kinds;
+                if slot != 0 {
+                    s.storage.set(i, blocks[slot - 1]);
+                }
+            }
+            assert!(matches!(s.storage, BlockStorage::Packed(_)));
+            check_plain_section(&s);
+            // All ones in the first storage word, then repeated rows of air.
+            for i in 0..SECTION_BLOCKS {
+                s.storage
+                    .set(i, if i < 64 { blocks[kinds - 2] } else { AIR });
+            }
+            check_plain_section(&s);
+            for i in 0..64 {
+                s.storage.set(i, AIR);
+            }
+            let uniform = s.to_section(-2);
+            assert_eq!(uniform.block_states.palette.len(), 1);
+            assert!(uniform.block_states.data.is_none());
+            assert_eq!(uniform.y, -2);
+        }
+    }
+
+    fn check_plain_section(s: &SectionToModify) {
+        let (want_blocks, want_indices) = reference_palette(s);
         let got = s.to_section(0);
 
         assert_eq!(got.block_states.palette.len(), want_blocks.len());
@@ -4177,6 +4361,34 @@ mod tests {
             Some(STONE),
             "occupied cell must not be overwritten"
         );
+    }
+
+    #[test]
+    fn a_layer_goes_only_into_the_marked_columns() {
+        let _g = FLOOR_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut world = WorldToModify::default();
+        world.set_block_if_absent(-16, 40, 37, STONE);
+        let mut columns = [0u16; 16];
+        columns[5] = 1 << 15 | 1;
+        world.set_chunk_layer(-1, 2, 40, &columns, BEDROCK);
+        for (x, z) in (-16..0).flat_map(|x| (32..48).map(move |z| (x, z))) {
+            let marked = z == 37 && (x == -16 || x == -1);
+            assert_eq!(world.get_block(x, 40, z), marked.then_some(BEDROCK));
+        }
+    }
+
+    #[test]
+    fn column_holds_reads_every_height_asked_for() {
+        let _g = FLOOR_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut world = WorldToModify::default();
+        world.set_block_if_absent(5, 15, 9, WATER);
+        for (from, to) in [(15, 17), (13, 15), (14, 16)] {
+            assert!(world.column_holds(WATER, 5, 9, from, to), "{from}..={to}");
+            assert!(!world.column_holds(STONE, 5, 9, from, to), "{from}..={to}");
+        }
+        assert!(!world.column_holds(WATER, 5, 9, 16, 18));
+        assert!(!world.column_holds(WATER, 5, 10, 13, 17));
+        assert!(!world.column_holds(WATER, 600, 9, 13, 17));
     }
 
     #[test]

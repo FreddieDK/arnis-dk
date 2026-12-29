@@ -545,14 +545,15 @@ pub struct Args {
     pub disasters: bool,
 
     /// Cars that drive the streets at the speed limit, queue behind each other, turn at
-    /// junctions and, with --traffic-lights, stop at red; trains, S-Bahns, metros and
-    /// trams that run the mapped tracks and stop at their stations; and aircraft that are
-    /// pushed back from their stands, taxi out, take off, fly a circuit and land. On Java,
-    /// level crossings close their booms for each train and the cars wait, right-click a
-    /// car, train or aircraft to get in, or click one as a spectator to follow it, and
-    /// parked cars are the same models as the moving ones. In a car, W or S takes the
-    /// wheel to drive it yourself, from Java 1.21.2. Java 1.21.1+ or Bedrock
-    /// 1.21.120+; Bedrock has no traffic lights or level crossings to stop at.
+    /// junctions and, with --traffic-lights, stop at red. Trains, S-Bahns, metros and
+    /// trams follow mapped tracks and stop at stations. Aircraft push back from their
+    /// stands, taxi out, take off, fly a circuit and land. Java 1.21.1+ or Bedrock
+    /// 1.21.120+. On Java, cars wait at level crossings. Right-click a car, train or
+    /// aircraft to board, or click as a spectator to follow it.
+    ///
+    /// On Java 1.21.2+ and Bedrock, use forward or back to take the controls in a car
+    /// or the pilot's seat of an aircraft. Steer left or right, look up or down to
+    /// pitch and hold jump to climb once you reach takeoff speed.
     #[arg(long, alias = "moving-cars", default_value_t = false)]
     pub moving_vehicles: bool,
 
@@ -570,6 +571,11 @@ pub struct Args {
     /// game's own skins, older versions as villagers.
     #[arg(long, default_value_t = false)]
     pub pedestrians: bool,
+
+    /// Ride cable cars, ski lifts and fairground attractions. Right-click a seat to
+    /// board and sneak to get off. Java 1.21.4+.
+    #[arg(long)]
+    pub rides: bool,
 
     #[command(flatten)]
     pub live: LiveArgs,
@@ -1840,6 +1846,7 @@ pub fn apply_body_defaults(args: &mut Args) {
     args.moving_vehicles = false;
     args.police_chase = false;
     args.pedestrians = false;
+    args.rides = false;
     // Nothing lives there, and the one barren biome would still spawn zombies.
     args.mob_spawning = MobSpawning::Off;
     // Airless bodies look right at night. Only a default: comparing against the
@@ -2069,6 +2076,7 @@ pub fn validate_args(args: &Args) -> Result<(), String> {
         (args.moving_vehicles, "--moving-vehicles"),
         (args.police_chase, "--police-chase"),
         (args.pedestrians, "--pedestrians"),
+        (args.rides, "--rides"),
     ];
     if !args.java() {
         // Bedrock runs the vehicles and the chase from an add-on of its own.
@@ -2092,6 +2100,11 @@ pub fn validate_args(args: &Args) -> Result<(), String> {
     if args.police_chase && !args.moving_vehicles {
         return Err(
             "--police-chase needs --moving-vehicles, whose cars it chases you in.".to_string(),
+        );
+    }
+    if args.rides && !args.mc_version.item_models() {
+        return Err(
+            "--rides requires Java 1.21.4 or newer. Use the default Minecraft version.".to_string(),
         );
     }
     // The police cars are drawn by item models and driven by the keys' driving.
@@ -2672,6 +2685,16 @@ mod tests {
         let walkers = validate_args(&parse(&["--bedrock", "--pedestrians"])).unwrap_err();
         assert!(walkers.contains("--pedestrians"), "{walkers}");
         assert!(validate_args(&parse(&["--pedestrians", "--moving-vehicles"])).is_ok());
+        assert!(validate_args(&parse(&["--rides"])).is_ok());
+        for args in [
+            &["--bedrock", "--rides"][..],
+            &["--one-world", "--rides"],
+            &["--mc-version", "1.21.1", "--rides"],
+            &["--mc-version", "1.20.1", "--rides"],
+        ] {
+            let error = validate_args(&parse(args)).unwrap_err();
+            assert!(error.contains("--rides"), "{error}");
+        }
         let lights = validate_args(&parse(&[
             "--bedrock",
             "--moving-vehicles",

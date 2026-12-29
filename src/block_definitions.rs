@@ -103,7 +103,7 @@ fn drawn_name(id: u16) -> Option<&'static str> {
 }
 
 impl Block {
-    /// A block the table lacks by its name in the game: only a Java world writes it.
+    /// A block outside the table, by its validated Java name.
     pub(crate) fn drawn(name: &str) -> Option<Block> {
         let mut drawn = DRAWN.write().unwrap_or_else(|e| e.into_inner());
         let at = match drawn.iter().position(|n| *n == name) {
@@ -2073,11 +2073,10 @@ pub fn get_slab_block_for_material(material: Block) -> Block {
         QUARTZ_BLOCK | QUARTZ_BRICKS | WHITE_CONCRETE | MUSHROOM_STEM | CALCITE
         | PINK_TERRACOTTA | LIME_TERRACOTTA => QUARTZ_SLAB_TOP,
         POLISHED_ANDESITE => POLISHED_ANDESITE_SLAB,
-        SMOOTH_STONE
-        | ANDESITE
-        | GRAY_CONCRETE
-        | LIGHT_GRAY_CONCRETE
-        | LIGHT_GRAY_CONCRETE_POWDER => SMOOTH_STONE_SLAB,
+        ANDESITE => ANDESITE_SLAB,
+        SMOOTH_STONE | GRAY_CONCRETE | LIGHT_GRAY_CONCRETE | LIGHT_GRAY_CONCRETE_POWDER => {
+            SMOOTH_STONE_SLAB
+        }
         // Roof coverings: the slab of the same texture as the stair.
         DEEPSLATE_BRICKS | POLISHED_DEEPSLATE => POLISHED_DEEPSLATE_SLAB,
         DEEPSLATE_TILES => DEEPSLATE_TILE_SLAB,
@@ -2093,7 +2092,7 @@ pub fn get_slab_block_for_material(material: Block) -> Block {
         CHERRY_PLANKS => CHERRY_SLAB,
         BIRCH_PLANKS => CUT_SANDSTONE_SLAB,
         PALE_OAK_PLANKS => SMOOTH_QUARTZ_SLAB,
-        SANDSTONE | SMOOTH_SANDSTONE => STONE_BLOCK_SLAB,
+        SANDSTONE | SMOOTH_SANDSTONE => SMOOTH_SANDSTONE_SLAB,
         _ => STONE_BRICK_SLAB,
     }
 }
@@ -2173,14 +2172,9 @@ pub static TOWER_WINDOW_OPTIONS: [Block; 5] = [
     CYAN_STAINED_GLASS,
 ];
 
-// Religious window options (stained glass).
-pub static RELIGIOUS_WINDOW_OPTIONS: [Block; 5] = [
-    BLUE_STAINED_GLASS,
-    CYAN_STAINED_GLASS,
-    LIGHT_BLUE_STAINED_GLASS,
-    BROWN_STAINED_GLASS,
-    WHITE_STAINED_GLASS,
-];
+// Religious window options: leaded glass is dark from outside.
+pub static RELIGIOUS_WINDOW_OPTIONS: [Block; 3] =
+    [GRAY_STAINED_GLASS, BLACK_STAINED_GLASS, BROWN_STAINED_GLASS];
 
 // Farm window options, plain glazing since barns don't get tinted variety.
 pub static FARM_WINDOW_OPTIONS: [Block; 3] = [GLASS, WHITE_STAINED_GLASS, LIGHT_GRAY_STAINED_GLASS];

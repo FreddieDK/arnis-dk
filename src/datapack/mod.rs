@@ -12,6 +12,7 @@ mod dialogs;
 pub mod disasters;
 pub mod discoveries;
 mod resources;
+pub(crate) mod rides;
 
 use crate::args::Args;
 use crate::celestial::CelestialBody;
@@ -154,6 +155,31 @@ const TRAINS: &[(&str, &[u8])] = static_files![
     "data/arnis/function/trains/gone_at.mcfunction",
     "data/arnis/function/trains/sweep.mcfunction",
     "data/arnis/function/trains/board.mcfunction",
+    "data/arnis/function/trains/board_plane.mcfunction",
+    "data/arnis/function/trains/park.mcfunction",
+    "data/arnis/function/trains/return.mcfunction",
+    "data/arnis/tags/block/airspace.json",
+    "data/arnis/function/trains/flight/bank.mcfunction",
+    "data/arnis/function/trains/flight/blocked.mcfunction",
+    "data/arnis/function/trains/flight/check.mcfunction",
+    "data/arnis/function/trains/flight/clear.mcfunction",
+    "data/arnis/function/trains/flight/find.mcfunction",
+    "data/arnis/function/trains/flight/fly.mcfunction",
+    "data/arnis/function/trains/flight/hud.mcfunction",
+    "data/arnis/function/trains/flight/leave.mcfunction",
+    "data/arnis/function/trains/flight/load.mcfunction",
+    "data/arnis/function/trains/flight/move.mcfunction",
+    "data/arnis/function/trains/flight/parachute.mcfunction",
+    "data/arnis/function/trains/flight/pilot.mcfunction",
+    "data/arnis/function/trains/flight/place.mcfunction",
+    "data/arnis/function/trains/flight/power.mcfunction",
+    "data/arnis/function/trains/flight/roll.mcfunction",
+    "data/arnis/function/trains/flight/seat.mcfunction",
+    "data/arnis/function/trains/flight/start.mcfunction",
+    "data/arnis/function/trains/flight/steer.mcfunction",
+    "data/arnis/function/trains/flight/step.mcfunction",
+    "data/arnis/function/trains/flight/tick.mcfunction",
+    "data/arnis/function/trains/flight/touch.mcfunction",
     "data/arnis/function/trains/air.mcfunction",
     "data/arnis/function/trains/air_at.mcfunction",
     "data/arnis/function/trains/air_put.mcfunction",
@@ -230,6 +256,7 @@ const WALK: &[(&str, &[u8])] = static_files![
     "data/arnis/function/walk/turn_back_to.mcfunction",
     "data/arnis/function/walk/wear.mcfunction",
     "ov88/data/arnis/function/walk/body.mcfunction",
+    "ov88/data/arnis/function/walk/dress.mcfunction",
 ];
 
 const OUTBREAK: &[(&str, &[u8])] = static_files![
@@ -558,6 +585,7 @@ pub struct Extras {
     /// Set once a level crossing turns out to have trains to close for.
     pub crossings: bool,
     pub pedestrians: bool,
+    pub rides: bool,
 }
 
 impl Extras {
@@ -578,6 +606,7 @@ impl Extras {
             trains: false,
             crossings: false,
             pedestrians: args.pedestrians,
+            rides: args.rides && args.body.is_earth() && args.mc_version.item_models(),
         }
     }
 
@@ -605,6 +634,7 @@ impl Extras {
             || self.cars
             || self.trains
             || self.pedestrians
+            || self.rides
     }
 
     /// Whether the area's name and places are needed at all.
@@ -652,6 +682,46 @@ pub struct Destination {
     pub ground_y: Option<i32>,
 }
 
+/// The same way can be drawn by several tile editors. Keep a single animation
+/// and assign the same part numbers regardless of the order the tiles finish.
+pub(crate) struct RideMap {
+    pub area: crate::coordinate_system::cartesian::XZBBox,
+    entries: std::sync::Mutex<std::collections::BTreeMap<(u8, u64), rides::Ride>>,
+}
+
+impl RideMap {
+    pub fn new(area: &crate::coordinate_system::cartesian::XZBBox) -> Self {
+        Self {
+            area: area.clone(),
+            entries: Default::default(),
+        }
+    }
+
+    pub fn insert(&self, kind: u8, id: u64, ride: rides::Ride) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((kind, id))
+            .or_insert(ride);
+    }
+
+    pub fn finish(&self, pack: &mut Vec<(String, Vec<u8>)>) -> Vec<(String, String)> {
+        let map = std::mem::take(&mut *self.entries.lock().unwrap_or_else(|e| e.into_inner()));
+        if map.is_empty() {
+            return Vec::new();
+        }
+        let files = rides::functions(&map.values().collect::<Vec<_>>());
+        let mut assets = std::collections::BTreeMap::new();
+        for ride in map.into_values() {
+            for (file, bytes) in ride.assets {
+                assets.entry(file).or_insert(bytes);
+            }
+        }
+        pack.extend(assets);
+        files
+    }
+}
+
 /// Everything the pack is written from.
 pub struct PackContext {
     pub extras: Extras,
@@ -672,9 +742,10 @@ pub struct PackContext {
     pub crossing_functions: Vec<(String, String)>,
     /// The functions that hold the footways and move the walkers at the world's scale.
     pub walk_functions: Vec<(String, String)>,
+    pub ride_functions: Vec<(String, String)>,
     /// Which disasters the area gets and the water maps they rise by.
     pub disasters: Option<disasters::Plan>,
-    /// The resource pack files the moving vehicles are drawn with, as (path, bytes).
+    /// Vehicle and ride models and sounds, as (path, bytes).
     pub vehicle_pack: Vec<(String, Vec<u8>)>,
     /// Set for a world written for 1.21.1.
     pub legacy: Option<Legacy>,
@@ -736,7 +807,7 @@ pub fn install(world: &Path, ctx: &PackContext) -> Result<(), String> {
     }
     crate::world_utils::enable_datapack_in_level_dat(world, PACK_NAME)?;
     if ctx.extras.pause_menu || !ctx.vehicle_pack.is_empty() {
-        // Only the logo and the vehicles need it, so a failure costs those and nothing else.
+        // The logo, vehicles and rides share the world's resource pack.
         // Numbered once the functions have taken theirs, so every number a display can carry
         // that the pack defines a model for gets drawn.
         let (format, numbered) = match numbers.as_mut() {
@@ -752,9 +823,9 @@ pub fn install(world: &Path, ctx: &PackContext) -> Result<(), String> {
         let pack: Vec<&(String, Vec<u8>)> = ctx.vehicle_pack.iter().chain(&numbered).collect();
         if let Err(e) = resources::install(world, ctx.extras.pause_menu, &pack, format) {
             let what = match (ctx.extras.pause_menu, ctx.vehicle_pack.is_empty()) {
-                (true, false) => "the pause menu logo and the vehicle models",
+                (true, false) => "the pause menu logo and the custom models",
                 (true, true) => "the pause menu logo",
-                _ => "the vehicle models",
+                _ => "the custom models",
             };
             eprintln!("Warning: resources.zip was not written, so it lacks {what}: {e}");
         }
@@ -859,6 +930,7 @@ fn current_files(ctx: &PackContext) -> Vec<(String, Vec<u8>)> {
         // After the trains, whose clock the crossings read.
         (ex.crossings, "xing"),
         (ex.pedestrians, "walk"),
+        (!ctx.ride_functions.is_empty(), "rides"),
     ]
     .into_iter()
     .filter_map(|(on, name)| on.then_some(name))
@@ -896,6 +968,15 @@ fn current_files(ctx: &PackContext) -> Vec<(String, Vec<u8>)> {
         );
     }
     if ex.trains {
+        // The cockpit shares the wheel's input predicates. These get resolved
+        // when functions load, even for an airport without road traffic.
+        if !ex.cars {
+            out.extend(
+                crate::element_processing::driving::predicates()
+                    .into_iter()
+                    .map(|(path, text)| (path, text.into_bytes())),
+            );
+        }
         out.extend(
             ctx.train_functions
                 .iter()
@@ -917,6 +998,11 @@ fn current_files(ctx: &PackContext) -> Vec<(String, Vec<u8>)> {
         );
     }
 
+    out.extend(
+        ctx.ride_functions
+            .iter()
+            .map(|(path, text)| (path.clone(), text.as_bytes().to_vec())),
+    );
     if ex.gravity {
         if let Some(r) = gravity_ratio(ctx.body) {
             out.push((
@@ -1044,6 +1130,7 @@ fn pack_mcmeta(ex: Extras, legacy: Option<crate::java_version::JavaVersion>) -> 
         (ex.trains, "trains"),
         (ex.crossings, "level crossings"),
         (ex.pedestrians, "pedestrians"),
+        (ex.rides, "rides"),
     ] {
         if on {
             features.push(name);
@@ -1180,6 +1267,11 @@ mod tests {
             train_functions: Vec::new(),
             crossing_functions: Vec::new(),
             walk_functions: Vec::new(),
+            ride_functions: if extras.rides {
+                rides::functions(&[])
+            } else {
+                Vec::new()
+            },
             disasters: extras
                 .disasters
                 .then(|| disasters::Plan::for_tests(CelestialBody::Moon)),
@@ -1201,6 +1293,7 @@ mod tests {
             trains: true,
             crossings: true,
             pedestrians: true,
+            rides: true,
         }
     }
 
@@ -1219,6 +1312,23 @@ mod tests {
                 assert!(
                     has(&format!("data/arnis/function/{path}.mcfunction")),
                     "{path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rides_share_the_load_and_tick_tags_with_traffic_and_pedestrians() {
+        let files = files(&ctx(all()));
+        for tag in ["load", "tick"] {
+            let path = format!("data/minecraft/tags/function/{tag}.json");
+            let (_, bytes) = files.iter().find(|(p, _)| p == &path).unwrap();
+            let values: Value = serde_json::from_slice(bytes).unwrap();
+            for name in ["cars", "trains", "walk", "rides"] {
+                let id = format!("arnis:{name}/{tag}");
+                assert!(
+                    values["values"].as_array().unwrap().contains(&json!(id)),
+                    "{id}"
                 );
             }
         }
@@ -1392,6 +1502,51 @@ mod tests {
                 let text = String::from_utf8(bytes).unwrap();
                 assert!(text.contains(r#""Kreuzberg \"Süd\"""#), "{text}");
             }
+        }
+    }
+
+    #[test]
+    fn a_train_pack_without_cars_or_planes_still_resolves_its_cockpit_inputs() {
+        use crate::coordinate_system::cartesian::XZBBox;
+        use crate::element_processing::trains::TrainNetwork;
+        let world = XZBBox::rect_from_min_max(-50, -80, 110, 150).unwrap();
+        let mut c = ctx(Extras {
+            trains: true,
+            ..Extras::default()
+        });
+        c.train_functions =
+            TrainNetwork::build(&[], 1.0, &world, &|_| true).pack_functions(|_, _, _| None);
+        c.legacy = Some(Legacy {
+            version: crate::java_version::JavaVersion::V1_21_1,
+            numbers: Default::default(),
+            car_numbers: None,
+        });
+        let files = files(&c);
+        let get = |path: &str| {
+            files
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, b)| String::from_utf8_lossy(b))
+        };
+        assert!(!get("data/arnis/function/trains/network.mcfunction")
+            .unwrap()
+            .contains("#planes"));
+        assert!(!get("data/arnis/function/trains/flight/tick.mcfunction")
+            .unwrap()
+            .contains("function arnis:"));
+        for path in [
+            "data/arnis/predicate/wheel/forward.json",
+            "data/arnis/function/trains/flight/pilot.mcfunction",
+        ] {
+            assert!(get(path).is_none());
+            assert!(get(&format!("ov57/{path}")).is_some());
+            assert!(get(&format!("ov61/{path}")).is_some());
+        }
+        for (overlay, field) in [("", "condition"), ("ov121/", "type")] {
+            let path = format!("{overlay}data/arnis/predicate/flight/inside.json");
+            let check: Value = serde_json::from_str(&get(&path).unwrap()).unwrap();
+            assert_eq!(check[field], "minecraft:location_check");
+            assert_eq!(check["predicate"]["position"]["z"]["min"], -80);
         }
     }
 

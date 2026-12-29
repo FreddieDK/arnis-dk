@@ -221,6 +221,7 @@ impl DecalRegistry {
     }
 
     /// For a world that already holds maps.
+    #[cfg(test)]
     pub fn from_keys_starting_at(keys: BTreeSet<DecalKey>, first_id: i32) -> Self {
         Self::from_keys_reusing(keys, first_id, &DecalIndex::new())
     }

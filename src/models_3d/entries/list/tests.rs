@@ -326,7 +326,10 @@ fn a_drawing_that_does_not_hold_is_left_out_and_the_values_stand() {
         (r#", "url": 7"#.to_string(), "own address"),
         (r#", "size": [0, 1, 1]"#.to_string(), "not a building's"),
         (r#", "size": [513, 1, 1]"#.to_string(), "not a building's"),
-        (r#", "size": [60, 385, 93]"#.to_string(), "not a building's"),
+        (
+            r#", "size": [60, 2094, 93]"#.to_string(),
+            "not a building's",
+        ),
         (
             r#", "size": [60, 36, 93], "origin": [38, 9, 1]"#.to_string(),
             "too deep",
@@ -356,6 +359,28 @@ fn a_drawing_that_does_not_hold_is_left_out_and_the_values_stand() {
     };
     assert_eq!((levelled(""), levelled(big)), (Some(false), Some(true)));
     assert_eq!(levelled(r#", "levelled": "yes""#), Some(false));
+}
+
+#[test]
+fn a_drawing_turns_freely_only_where_its_entry_says_so() {
+    let read_with = |extra: &str| {
+        let list = read(&[entry("Q1", 1, &drawing(extra))]);
+        assert!(list.notes.is_empty(), "{:?}", list.notes);
+        list.entries[0].drawing.clone().unwrap()
+    };
+    let free = read_with(r#", "turns": "any""#);
+    assert!(free.turns_freely && free.fits(0.0) && free.fits(-71.83));
+    // Absent, or in a word of a later build: as before, near a quarter turn from its own turn.
+    for extra in [
+        "",
+        r#", "turns": "halves""#,
+        r#", "turns": true"#,
+        r#", "turns": null"#,
+    ] {
+        let bound = read_with(extra);
+        assert!(!bound.turns_freely, "{extra}");
+        assert!(bound.fits(18.17) && !bound.fits(0.0), "{extra}");
+    }
 }
 
 #[test]

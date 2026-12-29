@@ -75,15 +75,38 @@ fn pitch_kind(way: &ProcessedWay) -> Option<PitchKind> {
 
 /// Ground a pitch of this sport is laid with when the map gives no surface.
 pub(crate) fn default_surface(tags: &std::collections::HashMap<String, String>) -> Option<Block> {
-    let sport = tags.get("sport")?;
-    sport.split(';').find_map(|s| match s.trim() {
+    let sports: Vec<&str> = tags.get("sport")?.split(';').map(str::trim).collect();
+    let laid = sports.iter().find_map(|s| match *s {
         "beachvolleyball" | "beach_volleyball" | "beachhandball" | "beach_soccer" => Some(SAND),
         "equestrian" | "horse_racing" => Some(COARSE_DIRT),
         "athletics" | "running" => Some(RED_TERRACOTTA),
         "boules" | "petanque" | "bocce" => Some(GRAVEL),
         "skateboard" => Some(SMOOTH_STONE),
         _ => None,
-    })
+    });
+    // A court for basketball as well as football is no lawn.
+    let field = sports.iter().all(|s| {
+        matches!(
+            *s,
+            "soccer"
+                | "football"
+                | "association_football"
+                | "american_football"
+                | "canadian_football"
+                | "rugby"
+                | "rugby_union"
+                | "rugby_league"
+                | "baseball"
+                | "softball"
+                | "australian_football"
+                | "gaelic_games"
+                | "gaelic_football"
+                | "hurling"
+                | "cricket"
+                | "archery"
+        )
+    });
+    laid.or(field.then_some(GRASS_BLOCK))
 }
 
 /// A running track mapped as a ring: a multipolygon with the infield as its hole. Drawn as a
@@ -91,7 +114,7 @@ pub(crate) fn default_surface(tags: &std::collections::HashMap<String, String>) 
 pub(crate) fn is_running_ring(tags: &std::collections::HashMap<String, String>) -> bool {
     tags.get("leisure").map(String::as_str) == Some("track")
         && tags.get("type").map(String::as_str) == Some("multipolygon")
-        && has_sport(tags, &["athletics", "running"])
+        && is_for_running(tags)
 }
 
 /// A running track mapped as the line round its infield: a wide closed way of some length that
@@ -101,7 +124,7 @@ pub(crate) fn is_running_loop(way: &ProcessedWay, scale: f64) -> bool {
     if tag("leisure") != Some("track")
         || tag("area") == Some("yes")
         || tag("type") == Some("multipolygon")
-        || !has_sport(&way.tags, &["athletics", "running"])
+        || !is_for_running(&way.tags)
         || way.nodes.len() < 4
         || (way.nodes[0].x, way.nodes[0].z)
             != way.nodes.last().map_or((i32::MIN, 0), |n| (n.x, n.z))
@@ -119,35 +142,9 @@ pub(crate) fn is_running_loop(way: &ProcessedWay, scale: f64) -> bool {
     area > 2500.0 * scale * scale && area > 0.04 * length * length
 }
 
-/// Ground laid for sport, which the satellite's land cover reads as a pond where it is a dark
-/// artificial pitch: a pitch, or a running track, unless the sport is held on the water.
-pub(crate) fn is_dry_ground(tags: &std::collections::HashMap<String, String>) -> bool {
-    let laid = match tags.get("leisure").map(String::as_str) {
-        Some("pitch") => true,
-        Some("track") => has_sport(tags, &["athletics", "running"]),
-        _ => false,
-    };
-    laid && tags.get("surface").map(String::as_str) != Some("water")
-        && !tags.contains_key("water")
-        && tags.get("natural").map(String::as_str) != Some("water")
-        && !has_sport(
-            tags,
-            &[
-                "canoe",
-                "canoe_polo",
-                "kayak",
-                "kayaking",
-                "rowing",
-                "sailing",
-                "scuba_diving",
-                "surfing",
-                "swimming",
-                "wakeboarding",
-                "water_polo",
-                "water_ski",
-                "windsurfing",
-            ],
-        )
+/// Whether a track is for running, by its sport.
+pub(crate) fn is_for_running(tags: &std::collections::HashMap<String, String>) -> bool {
+    has_sport(tags, &["athletics", "running"])
 }
 
 fn has_sport(tags: &std::collections::HashMap<String, String>, wanted: &[&str]) -> bool {
@@ -973,7 +970,10 @@ mod tests {
         };
         assert_eq!(default_surface(&tags("beachvolleyball")), Some(SAND));
         assert_eq!(default_surface(&tags("athletics")), Some(RED_TERRACOTTA));
-        assert_eq!(default_surface(&tags("soccer")), None);
+        assert_eq!(default_surface(&tags("soccer")), Some(GRASS_BLOCK));
+        assert_eq!(default_surface(&tags("soccer; rugby")), Some(GRASS_BLOCK));
+        assert_eq!(default_surface(&tags("tennis")), None);
+        assert_eq!(default_surface(&tags("soccer;basketball")), None);
     }
 
     #[test]

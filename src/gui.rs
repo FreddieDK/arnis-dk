@@ -2540,6 +2540,7 @@ fn piece_argv(args: &Args, world_path: &Path, flags: &[String]) -> Vec<std::ffi:
         ("--moving-vehicles", args.moving_vehicles),
         ("--police-chase", args.police_chase),
         ("--pedestrians", args.pedestrians),
+        ("--rides", args.rides),
     ];
     values.extend(switches.iter().filter(|f| f.1).map(|f| f.0.to_string()));
     // Only when on, so a job started before the setting resumes without a changed one.
@@ -2990,6 +2991,7 @@ fn gui_start_generation(
     moving_vehicles: bool,
     police_chase: bool,
     pedestrians: bool,
+    rides: bool,
     body_gravity: bool,
     one_world: bool,
     one_world_name: String,
@@ -3459,6 +3461,7 @@ fn gui_start_generation(
                 moving_vehicles,
                 police_chase: police_chase && moving_vehicles,
                 pedestrians,
+                rides,
                 live: Default::default(),
                 progress: None,
                 no_update_check: false,
@@ -3486,6 +3489,7 @@ fn gui_start_generation(
             // Nor a chase without the police cars' item models.
             if !args.mc_version.item_models() {
                 args.police_chase = false;
+                args.rides = false;
             }
             if !args.mc_version.macros() {
                 args.moving_vehicles = false;
@@ -3928,10 +3932,12 @@ fn gui_start_generation(
                     // The terrain thread waits on this before fitting its height range. Overture's
                     // building heights follow once it is in, for the thread to wait on only if
                     // needed. Without OSM there is nothing to follow, so the sender goes now.
+                    let replaced = Default::default();
                     let peak_tx = match fetch_result.as_ref() {
                         Ok(raw) => {
-                            let _ = peak_tx
-                                .send(crate::elevation::TerrainHints::from_osm(raw, &args, &peaks));
+                            let _ = peak_tx.send(crate::elevation::TerrainHints::from_osm(
+                                raw, &args, &peaks, &replaced,
+                            ));
                             Some(peak_tx)
                         }
                         Err(_) => {
@@ -3952,6 +3958,7 @@ fn gui_start_generation(
                                 raw,
                                 &args,
                                 &overture_data,
+                                &replaced,
                             ));
                         }
                     }
@@ -3977,8 +3984,8 @@ fn gui_start_generation(
                 return Err(error_msg);
             };
             if args.prewarm && fetch_result.is_ok() {
-                // Same as run_cli: 3D models download while they are placed, so their prescan
-                // fetches them. A prewarm owns no selected world, so nothing is removed.
+                // Same as run_cli: 3D models download in their prescan, so it runs here to
+                // fetch them. A prewarm owns no selected world, so nothing is removed.
                 if let (true, Ok(raw)) = (args.use_3d && !args.skip_objects(), fetch_result) {
                     let (elements, ..) = osm_parser::parse_osm_data(
                         raw,
@@ -3993,8 +4000,7 @@ fn gui_start_generation(
                         &Default::default(),
                         &Default::default(),
                         bbox,
-                    )
-                    .prewarm();
+                    );
                 }
                 return prewarmed(&args, bbox);
             }
@@ -4025,12 +4031,8 @@ fn gui_start_generation(
                         &crate::projection::ProjectionSpec::from_args(&args),
                     );
 
-                    crate::danish_buildings::apply(&mut parsed_elements, &args, bbox).map_err(
-                        |error| {
-                            emit_gui_error(&error);
-                            error
-                        },
-                    )?;
+                    crate::danish_buildings::apply(&mut parsed_elements, &args, bbox)
+                        .inspect_err(|error| emit_gui_error(error))?;
 
                     // Same as run_cli: the turned selection is the outline.
                     let mut overture_data = overture_data;

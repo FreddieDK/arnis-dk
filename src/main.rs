@@ -2,6 +2,12 @@
     all(not(debug_assertions), feature = "gui"),
     windows_subsystem = "windows"
 )]
+// Arnis-DK: the world projections are small and copied now, and still lent out as they were.
+#![allow(
+    clippy::needless_borrows_for_generic_args,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
 
 mod args;
 mod arnis_tiles;
@@ -1037,8 +1043,9 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         }
         // The terrain thread waits on this before fitting its height range. Overture's
         // building heights follow once it is in, for the thread to wait on only if needed.
+        let replaced = Default::default();
         let _ = peak_tx.send(crate::elevation::TerrainHints::from_osm(
-            &raw_data, &args, &peaks,
+            &raw_data, &args, &peaks, &replaced,
         ));
 
         // A panicked worker already reported itself through the panic hook, so
@@ -1056,6 +1063,7 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
                 &raw_data,
                 &args,
                 &overture_data,
+                &replaced,
             ));
         }
         // Nothing more follows, so a terrain thread still waiting is let go before the join.
@@ -1072,7 +1080,7 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
     bench.reset();
 
     if args.prewarm {
-        // 3D models download while they are placed, so their prescan runs here to fetch them.
+        // 3D models download in their prescan, so it runs here to fetch them.
         if args.use_3d && !skip_objects {
             let (elements, ..) = osm_parser::parse_osm_data(
                 raw_data,
@@ -1087,8 +1095,7 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
                 &Default::default(),
                 &Default::default(),
                 effective_bbox,
-            )
-            .prewarm();
+            );
         }
         let uncached = net::uncached();
         if !uncached.is_empty() {

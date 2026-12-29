@@ -1,11 +1,11 @@
-//! 3D model substitution pipelines (3DMR glTF, Wikidata P4896 STL, ImmersiveMap catalogue) and
+//! 3D model substitution pipelines (Wikidata P4896 STL, ImmersiveMap catalogue) and
 //! the building entries.
 
 pub(crate) mod catalogue;
 pub(crate) mod entries;
+pub(crate) mod footprint;
 pub(crate) mod pipeline;
 mod published;
-pub(crate) mod three_dmr;
 pub(crate) mod voxelize;
 pub(crate) mod wikidata;
 
@@ -21,19 +21,17 @@ use std::path::Path;
 
 /// Tag the parser leaves in a One World on an element a model may stand in for, and on a
 /// building the area's edge cuts: its anchor and bounds as mapped, "x z min_x min_z max_x
-/// max_z". Every area or piece then puts the model in one place at one size and hides the
-/// same buildings under it.
+/// max_z". With the outline beside it, every area or piece then puts the model in one place
+/// at one size and hides the same buildings under it.
 const FOOTPRINT_TAG: &str = "arnis:model_footprint";
 
 /// Whether a 3D model may stand in for an element with these tags.
 pub(crate) fn may_replace(tags: &HashMap<String, String>) -> bool {
-    tags.contains_key("3dmr")
-        || tags
-            .get("wikidata")
-            .is_some_and(|q| wikidata::has_model(q.trim()))
+    tags.get("wikidata")
+        .is_some_and(|q| wikidata::has_model(q.trim()))
 }
 
-/// Whether an element with these tags is hidden when its anchor lies in a model's footprint.
+/// Whether an element with these tags is hidden when it stands under a model.
 pub(crate) fn may_be_hidden(tags: &HashMap<String, String>) -> bool {
     tags.contains_key("building") || tags.contains_key("building:part")
 }
@@ -384,25 +382,32 @@ fn retired_archetype_cache_root() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("./.arnis_custom_cache"))
 }
 
+/// Where the models of a retired source were cached; listed for the same reason.
+fn retired_models_cache_root() -> std::path::PathBuf {
+    crate::elevation::cache::user_cache_dir()
+        .map(|d| d.join("arnis/3dmr"))
+        .unwrap_or_else(|| std::path::PathBuf::from("./.arnis_3dmr_cache"))
+}
+
 /// Every root the 3D model fetchers cache into, for the settings panel's size
 /// readout.
 pub fn model_cache_roots() -> Vec<std::path::PathBuf> {
     vec![
-        three_dmr::client::cache_root(),
         wikidata::client::cache_root(),
         catalogue::cache_root(),
         entries::cache_root(),
         retired_archetype_cache_root(),
+        retired_models_cache_root(),
     ]
 }
 
 /// Clears on-disk caches for every 3D-model fetcher.
 pub fn clear_model_caches() -> CacheClearStats {
-    clear_cache_dir(&three_dmr::client::cache_root())
-        .combined(clear_cache_dir(&wikidata::client::cache_root()))
+    clear_cache_dir(&wikidata::client::cache_root())
         .combined(clear_cache_dir(&catalogue::cache_root()))
         .combined(clear_cache_dir(&entries::cache_root()))
         .combined(clear_cache_dir(&retired_archetype_cache_root()))
+        .combined(clear_cache_dir(&retired_models_cache_root()))
 }
 
 #[cfg(test)]

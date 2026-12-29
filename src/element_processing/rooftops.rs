@@ -18,45 +18,30 @@ use crate::osm_parser::ArchEra;
 use crate::world_editor::WorldEditor;
 use rand::RngExt;
 
-/// What a flat roof is covered in: a field block with low-frequency patches of
-/// a second tone and the odd rectangular repair, like a membrane laid in sheets
-/// and patched over the years. The patches follow world coordinates, so the
-/// parts of one building continue one roof.
+/// What a flat roof is covered in: one block, on a green roof with world-aligned blobs of a second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RoofMembrane {
     base: Block,
     patch: Block,
-    repair: Block,
     /// Strip along the parapet: the bare margin of a green roof.
     margin: Option<Block>,
     seed: u64,
 }
 
 impl RoofMembrane {
-    /// One block over the whole roof, for a mapped roof colour or material.
+    /// One block over the whole roof.
     pub(crate) fn uniform(block: Block) -> Self {
         Self {
             base: block,
             patch: block,
-            repair: block,
             margin: None,
             seed: 0,
         }
     }
 
     pub(crate) fn block_at(&self, x: i32, z: i32) -> Block {
-        if self.patch == self.base && self.repair == self.base {
+        if self.patch == self.base {
             return self.base;
-        }
-        // Repairs are whole sheets of a coarse grid; tone patches are blobs.
-        if hash2(
-            self.seed ^ 0x7E9A_12C5_0000_0001,
-            x.div_euclid(4),
-            z.div_euclid(3),
-        ) % 100
-            < 4
-        {
-            return self.repair;
         }
         if value_noise(self.seed, x, z, 7) > 0.64 {
             self.patch
@@ -102,21 +87,16 @@ impl RoofMembrane {
     pub(crate) fn palette_blocks() -> Vec<Block> {
         MEMBRANES
             .iter()
-            .flat_map(|family| family.iter())
-            .flat_map(|&(a, b, c)| [a, b, c])
+            .flat_map(|family| family.iter().copied())
             .chain([MOSS_BLOCK, GRASS_BLOCK, COARSE_DIRT])
             .collect()
     }
 }
 
-/// (field, patch, repair) per membrane family. Light roofs dominate in New
-/// York (white and light grey membranes), older
-/// stock keeps more dark tar. European roofs are grey membrane, or gravel
-/// ballast with moss and dirt where it has weathered (Berlin, Dresden).
-/// Elsewhere the roof is mostly the bare slab: dusty sand-grey concrete in
-/// the desert, monsoon-stained concrete under the odd blue tarpaulin in the
-/// tropics, red-oxide or brick-tile terraces in Mexico, Argentina and
-/// Taiwan, green-painted slabs in Korea.
+/// The fields of each membrane family. Light roofs dominate in New York, older stock keeps more
+/// dark tar; European roofs are grey membrane or gravel ballast. Elsewhere it is mostly the bare
+/// slab: dusty sand-grey in the desert, monsoon-stained in the tropics, red oxide or brick tile
+/// in Mexico, Argentina and Taiwan, painted green in Korea.
 const WHITE: usize = 0;
 const LIGHT: usize = 1;
 const GREY: usize = 2;
@@ -127,56 +107,17 @@ const DUSTY: usize = 6;
 const STAINED: usize = 7;
 const CLAY: usize = 8;
 const PAINTED_GREEN: usize = 9;
-const MEMBRANES: [&[(Block, Block, Block)]; 10] = [
-    &[
-        (CALCITE, WHITE_WOOL, SMOOTH_STONE),
-        (WHITE_CONCRETE, DIORITE, LIGHT_GRAY_CONCRETE),
-        (WHITE_WOOL, CALCITE, POLISHED_ANDESITE),
-    ],
-    &[
-        (SMOOTH_STONE, LIGHT_GRAY_CONCRETE, ANDESITE),
-        (LIGHT_GRAY_CONCRETE, SMOOTH_STONE, POLISHED_ANDESITE),
-    ],
-    &[
-        (GRAY_WOOL, GRAY_CONCRETE, POLISHED_BLACKSTONE),
-        (POLISHED_ANDESITE, ANDESITE, GRAY_CONCRETE),
-    ],
-    &[
-        (SMOOTH_BASALT, GRAY_WOOL, BLACK_CONCRETE),
-        (GRAY_WOOL, SMOOTH_BASALT, POLISHED_BLACKSTONE),
-    ],
-    &[
-        (ANDESITE, MOSS_BLOCK, COARSE_DIRT),
-        (ANDESITE, TUFF, GRAY_CONCRETE),
-        (GRAY_CONCRETE, COARSE_DIRT, MOSS_BLOCK),
-    ],
-    &[
-        (GRAY_CONCRETE, LIGHT_GRAY_CONCRETE, SMOOTH_STONE),
-        (LIGHT_GRAY_CONCRETE, SMOOTH_STONE, GRAY_CONCRETE),
-        (SMOOTH_STONE, GRAY_WOOL, LIGHT_GRAY_CONCRETE),
-    ],
-    &[
-        (MUSHROOM_STEM, SMOOTH_SANDSTONE, LIGHT_GRAY_CONCRETE),
-        (LIGHT_GRAY_CONCRETE, MUSHROOM_STEM, SMOOTH_SANDSTONE),
-        (SMOOTH_SANDSTONE, MUSHROOM_STEM, SMOOTH_STONE),
-    ],
-    &[
-        (LIGHT_GRAY_CONCRETE, GRAY_CONCRETE, BLUE_WOOL),
-        (GRAY_CONCRETE, CYAN_TERRACOTTA, LIGHT_GRAY_CONCRETE),
-        (SMOOTH_STONE, GRAY_CONCRETE, CYAN_TERRACOTTA),
-    ],
-    &[
-        (TERRACOTTA, RED_TERRACOTTA, LIGHT_GRAY_CONCRETE),
-        (RED_TERRACOTTA, TERRACOTTA, SMOOTH_STONE),
-    ],
-    &[
-        (WAXED_OXIDIZED_COPPER, CYAN_TERRACOTTA, LIGHT_GRAY_CONCRETE),
-        (
-            WAXED_OXIDIZED_COPPER,
-            WAXED_OXIDIZED_COPPER,
-            CYAN_TERRACOTTA,
-        ),
-    ],
+const MEMBRANES: [&[Block]; 10] = [
+    &[CALCITE, WHITE_CONCRETE, WHITE_WOOL],
+    &[SMOOTH_STONE, LIGHT_GRAY_CONCRETE],
+    &[GRAY_WOOL, POLISHED_ANDESITE],
+    &[SMOOTH_BASALT, GRAY_WOOL],
+    &[ANDESITE, ANDESITE, GRAY_CONCRETE],
+    &[GRAY_CONCRETE, LIGHT_GRAY_CONCRETE, SMOOTH_STONE],
+    &[MUSHROOM_STEM, LIGHT_GRAY_CONCRETE, SMOOTH_SANDSTONE],
+    &[LIGHT_GRAY_CONCRETE, GRAY_CONCRETE, SMOOTH_STONE],
+    &[TERRACOTTA, RED_TERRACOTTA],
+    &[WAXED_OXIDIZED_COPPER],
 ];
 
 /// Membrane families by share in percent, for the regions whose flat roofs
@@ -253,11 +194,9 @@ pub(crate) fn pick_membrane(
         };
         if rng.random_bool(green_share) {
             return RoofMembrane {
-                // Moss and sedum in two greens, with the odd bare sheet of
-                // substrate.
+                // Moss and sedum in two greens.
                 base: MOSS_BLOCK,
                 patch: GRASS_BLOCK,
-                repair: COARSE_DIRT,
                 margin: Some(COARSE_DIRT),
                 seed: style_seed,
             };
@@ -288,66 +227,60 @@ pub(crate) fn pick_membrane(
         }
     };
     let options = MEMBRANES[family];
-    let (base, patch, repair) = options[rng.random_range(0..options.len())];
-    RoofMembrane {
-        base,
-        patch,
-        repair,
-        margin: None,
-        seed: style_seed,
-    }
+    RoofMembrane::uniform(options[rng.random_range(0..options.len())])
 }
 
-/// Coping for a parapet in `wall`: light stone over brick, quartz or diorite
-/// over white stone, the wall's own family elsewhere, the accent's slab on glass.
+/// Coping for a parapet in `wall`: a shade off the wall in its own family; the accent's slab on glass.
 pub(crate) fn coping_for(wall: Block, accent: Block, seed: u64) -> Block {
     let pick = |options: &[Block]| {
         options[(hash2(seed ^ 0xC0B1_4600_0000_0001, 0, 0) % options.len() as u64) as usize]
     };
     match wall {
-        BRICK | MUD_BRICKS | TERRACOTTA | RED_TERRACOTTA | ORANGE_TERRACOTTA | BROWN_TERRACOTTA
-        | GRANITE | POLISHED_GRANITE | BROWN_CONCRETE | NETHER_BRICK | RED_NETHER_BRICKS => {
+        BRICK | MUD_BRICKS | TERRACOTTA | LIGHT_GRAY_TERRACOTTA | GRANITE | POLISHED_GRANITE => {
             pick(&[
-                SMOOTH_STONE_SLAB,
-                SMOOTH_STONE_SLAB,
-                STONE_BRICK_SLAB,
-                QUARTZ_SLAB_TOP,
-                CUT_SANDSTONE_SLAB,
+                POLISHED_GRANITE_SLAB,
+                MUD_BRICK_SLAB,
+                POLISHED_GRANITE_SLAB,
+                BRICK_SLAB,
             ])
         }
-        QUARTZ_BLOCK | QUARTZ_BRICKS | SMOOTH_QUARTZ | WHITE_CONCRETE | WHITE_TERRACOTTA
-        | CALCITE | DIORITE | POLISHED_DIORITE => {
-            pick(&[SMOOTH_QUARTZ_SLAB, POLISHED_DIORITE_SLAB, QUARTZ_SLAB_TOP])
+        RED_TERRACOTTA | PINK_TERRACOTTA => BRICK_SLAB,
+        // Ochre and orange plaster: tan, since a red brick or pink granite cap rings the roof.
+        ORANGE_TERRACOTTA | YELLOW_TERRACOTTA => MUD_BRICK_SLAB,
+        LIME_TERRACOTTA => MOSSY_STONE_BRICK_SLAB,
+        QUARTZ_BLOCK | QUARTZ_BRICKS | SMOOTH_QUARTZ | CALCITE | PALE_OAK_PLANKS | IRON_BLOCK => {
+            SMOOTH_QUARTZ_SLAB
         }
-        SANDSTONE | SMOOTH_SANDSTONE | END_STONE_BRICKS | YELLOW_TERRACOTTA => {
-            pick(&[CUT_SANDSTONE_SLAB, SMOOTH_STONE_SLAB])
+        WHITE_CONCRETE | WHITE_TERRACOTTA | DIORITE | POLISHED_DIORITE | MUSHROOM_STEM => {
+            POLISHED_DIORITE_SLAB
+        }
+        SANDSTONE | SMOOTH_SANDSTONE | END_STONE_BRICKS => CUT_SANDSTONE_SLAB,
+        SMOOTH_STONE | LIGHT_GRAY_CONCRETE_POWDER | crate::block_definitions::CLAY => {
+            SMOOTH_STONE_SLAB
         }
         STONE_BRICKS
         | STONE
         | ANDESITE
         | POLISHED_ANDESITE
-        | SMOOTH_STONE
         | LIGHT_GRAY_CONCRETE
         | COBBLESTONE
         | TUFF
-        | LIGHT_GRAY_TERRACOTTA => {
-            pick(&[SMOOTH_STONE_SLAB, STONE_BRICK_SLAB, POLISHED_ANDESITE_SLAB])
+        | LIGHT_BLUE_TERRACOTTA
+        | LIGHT_BLUE_CONCRETE => pick(&[STONE_BRICK_SLAB, POLISHED_ANDESITE_SLAB]),
+        // A dark wall of a colour keeps a cap of that colour: a grey one reads as a black rim.
+        BROWN_TERRACOTTA | BROWN_CONCRETE => DARK_OAK_SLAB,
+        RED_CONCRETE => MANGROVE_SLAB,
+        GREEN_STAINED_HARDENED_CLAY | GREEN_CONCRETE | CYAN_CONCRETE => DARK_PRISMARINE_SLAB,
+        GRAY_CONCRETE | DEEPSLATE_TILES | BLUE_CONCRETE | NETHERITE_BLOCK => DEEPSLATE_TILE_SLAB,
+        GRAY_TERRACOTTA | POLISHED_BLACKSTONE | POLISHED_BLACKSTONE_BRICKS | BLACK_TERRACOTTA => {
+            POLISHED_BLACKSTONE_SLAB
         }
-        BLACKSTONE
-        | POLISHED_BLACKSTONE
-        | POLISHED_BLACKSTONE_BRICKS
-        | DEEPSLATE
-        | DEEPSLATE_BRICKS
-        | POLISHED_DEEPSLATE
-        | GRAY_CONCRETE
-        | BLACK_CONCRETE
-        | GRAY_TERRACOTTA
-        | CYAN_TERRACOTTA
-        | BLUE_TERRACOTTA => pick(&[
-            POLISHED_BLACKSTONE_SLAB,
-            SMOOTH_STONE_SLAB,
-            DEEPSLATE_TILE_SLAB,
-        ]),
+        BLACKSTONE | BLACK_CONCRETE => BLACKSTONE_SLAB,
+        DEEPSLATE | DEEPSLATE_BRICKS | POLISHED_DEEPSLATE | COBBLED_DEEPSLATE | CYAN_TERRACOTTA
+        | BLUE_TERRACOTTA => POLISHED_DEEPSLATE_SLAB,
+        OAK_LOG => SPRUCE_SLAB,
+        SPRUCE_LOG | DARK_OAK_LOG => DARK_OAK_SLAB,
+        CRIMSON_PLANKS => CRIMSON_SLAB,
         _ if is_glass(wall) && is_glass(accent) => SMOOTH_STONE_SLAB,
         _ if is_glass(wall) => get_slab_block_for_material(accent),
         _ => get_slab_block_for_material(wall),
@@ -559,6 +492,10 @@ pub(crate) struct RooftopBrief {
     pub sparse: bool,
     /// A planted roof, which carries hardly any plant.
     pub green: bool,
+    /// Mapped as a car park.
+    pub car_deck: bool,
+    /// Bounds of the whole outline, `[min_x, min_z, max_x, max_z]`, where the area's edge cut it.
+    pub whole: Option<[i32; 4]>,
 }
 
 impl RooftopBrief {
@@ -585,7 +522,7 @@ impl RooftopBrief {
 pub(crate) fn fit_out_roof(editor: &mut WorldEditor, deck: &mut RoofDeck, brief: &RooftopBrief) {
     let mut rng = element_rng(brief.seed ^ 0x2F0F_70F5_0000_0001);
     let usable = deck.count_at_least(2);
-    if usable == 0 {
+    if usable == 0 || brief.car_deck {
         return;
     }
     let na = brief.region == BuildingRegion::NorthAmerica;
@@ -748,18 +685,27 @@ pub(crate) fn fit_out_roof(editor: &mut WorldEditor, deck: &mut RoofDeck, brief:
         }
     }
 
-    // Skylights down the middle; industrial halls get rows of them.
-    let skylights = if matches!(
+    // A wide low hall is lit by rows of rooflights over its whole floor.
+    let hall = matches!(
         brief.category,
         BuildingCategory::Industrial | BuildingCategory::Warehouse
-    ) {
+    );
+    let rows_of_lights = has_rooflights(brief, hall, usable);
+    if rows_of_lights {
+        lay_rooflights(editor, deck, brief);
+    }
+
+    // Skylights down the middle; industrial halls get rows of them.
+    let skylights = if rows_of_lights {
+        0
+    } else if hall {
         count(120.0, 8)
     } else if usable >= 60 && rng.random_bool(0.4 * density.min(1.0)) {
         1 + usize::from(usable >= 200 && rng.random_bool(0.5))
     } else {
         0
     };
-    let (sw, sd) = oriented(brief.scaled(4), brief.scaled(3));
+    let (sw, sd) = oriented(brief.scaled(4), brief.scaled(4));
     for i in 0..skylights as i32 {
         let along = if i % 2 == 0 {
             i / 2 * 6
@@ -923,6 +869,67 @@ pub(crate) fn fit_out_roof(editor: &mut WorldEditor, deck: &mut RoofDeck, brief:
         };
         let height = brief.scaled(if brief.height >= 40 { 5 } else { 3 });
         place_mast(editor, x, y, z, height);
+    }
+}
+
+/// Whether a low hall's roof has rows of rooflights, by its whole box where the area cuts it.
+fn has_rooflights(brief: &RooftopBrief, hall: bool, usable: usize) -> bool {
+    let cells = brief.whole.map_or(usable as f64, |[x0, z0, x1, z1]| {
+        f64::from(x1 - x0) * f64::from(z1 - z0)
+    });
+    let least = if hall { 600.0 } else { 1500.0 };
+    let kind = hall
+        || matches!(
+            brief.category,
+            BuildingCategory::Commercial | BuildingCategory::Default
+        );
+    kind && !brief.green
+        && !brief.residential
+        && brief.height <= brief.scaled(14)
+        && cells >= least * brief.scale * brief.scale
+        && element_rng(brief.seed ^ 0x2F0F_70F5_0000_0002).random_bool(if hall {
+            0.75
+        } else {
+            0.5
+        })
+}
+
+/// Rooflights in a regular grid, about a hundred at most.
+fn lay_rooflights(editor: &mut WorldEditor, deck: &mut RoofDeck, brief: &RooftopBrief) {
+    let [x0, z0, x1, z1] = brief.whole.unwrap_or([
+        deck.grid.min_x,
+        deck.grid.min_z,
+        deck.grid.min_x + deck.grid.width - 1,
+        deck.grid.min_z + deck.grid.height - 1,
+    ]);
+    let (gw, gh) = (x1 - x0 + 1, z1 - z0 + 1);
+    let along_x = gw >= gh;
+    let (len, wide) = (brief.scaled(6), brief.scaled(4));
+    let (w, d) = if along_x { (wide, len) } else { (len, wide) };
+    let area = f64::from(brief.scaled(9) * brief.scaled(12));
+    let spread = (f64::from(gw) * f64::from(gh) / area / 100.0)
+        .sqrt()
+        .max(1.0);
+    let pitch = |v: i32| (f64::from(brief.scaled(v)) * spread).round() as i32;
+    let (px, pz) = if along_x {
+        (pitch(9), pitch(12))
+    } else {
+        (pitch(12), pitch(9))
+    };
+    let first = |size: i32, p: i32, own: i32| (size - own).rem_euclid(p) / 2;
+    let mut x = first(gw, px, w);
+    while x + w <= gw {
+        let mut z = first(gh, pz, d);
+        while z + d <= gh {
+            let at = (x0 + x, z0 + z);
+            if deck.fits(at.0, at.1, w, d, 3) {
+                place_skylight(editor, deck, at, (w, d));
+                // Everything else keeps two blocks off.
+                deck.reserve(at.0 - 1, at.1 - 1, w + 2, d + 2);
+            }
+            z += pz;
+        }
+        x += px;
     }
 }
 
@@ -1473,6 +1480,8 @@ pub(crate) const PROP_BLOCKS: &[Block] = &[
     BARREL,
     SPRUCE_STAIRS,
     SPRUCE_SLAB,
+    CRIMSON_SLAB,
+    DARK_OAK_SLAB,
     SPRUCE_PLANKS,
     DARK_OAK_FENCE,
     IRON_BARS,
@@ -1502,8 +1511,12 @@ pub(crate) const PROP_BLOCKS: &[Block] = &[
     OAK_LEAVES,
     SMOOTH_STONE_SLAB,
     STONE_BRICK_SLAB,
-    QUARTZ_SLAB_TOP,
     CUT_SANDSTONE_SLAB,
+    POLISHED_GRANITE_SLAB,
+    MUD_BRICK_SLAB,
+    BRICK_SLAB,
+    BLACKSTONE_SLAB,
+    POLISHED_DEEPSLATE_SLAB,
     SMOOTH_QUARTZ_SLAB,
     POLISHED_DIORITE_SLAB,
     POLISHED_ANDESITE_SLAB,
@@ -1568,6 +1581,8 @@ mod tests {
             whole_building: true,
             sparse: false,
             green: false,
+            car_deck: false,
+            whole: None,
         };
         let kind = |m, c| home_water(&brief(m, c)).map(|(k, _)| k);
         assert!(matches!(
@@ -1583,11 +1598,10 @@ mod tests {
     }
 
     #[test]
-    fn membrane_patches_are_low_frequency() {
+    fn green_roof_patches_are_low_frequency() {
         let m = RoofMembrane {
-            base: SMOOTH_STONE,
-            patch: LIGHT_GRAY_CONCRETE,
-            repair: ANDESITE,
+            base: MOSS_BLOCK,
+            patch: GRASS_BLOCK,
             margin: None,
             seed: 99,
         };
@@ -1596,7 +1610,7 @@ mod tests {
             for x in 0..60 {
                 let b = m.block_at(x, z);
                 cells += 1;
-                patched += usize::from(b != SMOOTH_STONE);
+                patched += usize::from(b != MOSS_BLOCK);
                 changes += usize::from(b != m.block_at(x + 1, z));
             }
         }
@@ -1610,6 +1624,31 @@ mod tests {
             "{changes} tone changes in {cells} cells"
         );
         assert_eq!(RoofMembrane::uniform(GRAY_WOOL).block_at(5, 7), GRAY_WOOL);
+    }
+
+    #[test]
+    fn unmapped_flat_roofs_are_one_tone() {
+        for region in [BuildingRegion::Europe, BuildingRegion::NorthAmerica] {
+            for materials in [
+                MaterialRegion::Central,
+                MaterialRegion::SouthAsia,
+                MaterialRegion::Korea,
+            ] {
+                for seed in 0..60 {
+                    let roof = pick_membrane(
+                        region,
+                        materials,
+                        BuildingCategory::Commercial,
+                        ArchEra::Unknown,
+                        12,
+                        seed,
+                    );
+                    let field = roof.block_at(0, 0);
+                    let plain = (0..40).all(|i| roof.block_at(i, i * 7 % 40) == field);
+                    assert!(plain || roof.is_green(), "{}", field.name());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1667,6 +1706,8 @@ mod tests {
             whole_building: true,
             sparse: false,
             green: false,
+            car_deck: false,
+            whole: None,
         };
         let cells: Vec<(i32, i32)> = (0..40).flat_map(|x| (0..40).map(move |z| (x, z))).collect();
         let xzbbox = XZBBox::rect_from_xz_lengths(50.0, 50.0).unwrap();
@@ -1683,5 +1724,95 @@ mod tests {
         for (x, z) in [(20, 20), (17, 17), (23, 23)] {
             assert!(editor.get_block_absolute(x, 11 + 4, z).is_none());
         }
+    }
+
+    fn hall_brief(seed: u64) -> RooftopBrief {
+        RooftopBrief {
+            region: BuildingRegion::Europe,
+            materials: MaterialRegion::Central,
+            category: BuildingCategory::Industrial,
+            era: ArchEra::Unknown,
+            height: 8,
+            floor_cycle: 4,
+            wall: WHITE_CONCRETE,
+            scale: 1.0,
+            seed,
+            residential: false,
+            whole_building: true,
+            sparse: false,
+            green: false,
+            car_deck: false,
+            whole: None,
+        }
+    }
+
+    #[test]
+    fn big_low_halls_are_lit_from_the_roof() {
+        let share = |hall: bool, usable: usize, change: &dyn Fn(&mut RooftopBrief)| {
+            (0..400u64)
+                .filter(|&seed| {
+                    let mut brief = hall_brief(seed);
+                    if !hall {
+                        brief.category = BuildingCategory::Commercial;
+                    }
+                    change(&mut brief);
+                    has_rooflights(&brief, hall, usable)
+                })
+                .count()
+        };
+        assert!((260..340).contains(&share(true, 900, &|_| {})));
+        assert!((160..240).contains(&share(false, 2000, &|_| {})));
+        assert_eq!(share(true, 400, &|_| {}), 0);
+        assert_eq!(share(false, 900, &|_| {}), 0);
+        assert_eq!(share(true, 900, &|b| b.green = true), 0);
+        assert_eq!(share(true, 900, &|b| b.residential = true), 0);
+        assert_eq!(share(true, 900, &|b| b.height = 30), 0);
+    }
+
+    // The two pieces of a hall the area's edge cuts lay one grid.
+    #[test]
+    fn rooflights_run_on_across_a_cut() {
+        use crate::coordinate_system::cartesian::XZBBox;
+        use crate::element_processing::building_test_support::test_editor;
+        let xz = XZBBox::rect_from_xz_lengths(100.0, 60.0).unwrap();
+        let lights = |x0: i32, x1: i32, whole| {
+            let cells: Vec<(i32, i32)> = (x0..x1)
+                .flat_map(|x| (5..45).map(move |z| (x, z)))
+                .collect();
+            let mut editor = test_editor(&xz);
+            let mut deck = RoofDeck::new(&cells, 10).unwrap();
+            let brief = RooftopBrief {
+                whole,
+                ..hall_brief(3)
+            };
+            lay_rooflights(&mut editor, &mut deck, &brief);
+            let glass = |&(x, z): &(i32, i32)| editor.get_block_absolute(x, 10, z) == Some(GLASS);
+            cells.iter().copied().filter(glass).collect::<Vec<_>>()
+        };
+        let all = lights(5, 85, None);
+        assert!(all.len() >= 8 * 12, "{}", all.len());
+        let whole = Some([5, 5, 84, 44]);
+        for (from, to) in [(5, 41), (41, 85)] {
+            let piece = lights(from, to, whole);
+            assert!(!piece.is_empty() && piece.iter().all(|c| all.contains(c)));
+        }
+    }
+
+    #[test]
+    fn a_car_deck_carries_no_plant() {
+        use crate::coordinate_system::cartesian::XZBBox;
+        use crate::element_processing::building_test_support::test_editor;
+        let xz = XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap();
+        let cells: Vec<(i32, i32)> = (5..45).flat_map(|x| (5..45).map(move |z| (x, z))).collect();
+        let mut editor = test_editor(&xz);
+        let mut deck = RoofDeck::new(&cells, 10).unwrap();
+        let brief = RooftopBrief {
+            car_deck: true,
+            ..hall_brief(3)
+        };
+        fit_out_roof(&mut editor, &mut deck, &brief);
+        let placed =
+            |&(x, z): &(i32, i32)| (10..20).any(|y| editor.get_block_absolute(x, y, z).is_some());
+        assert!(!cells.iter().any(placed));
     }
 }
