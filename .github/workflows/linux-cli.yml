@@ -2,6 +2,9 @@ name: Linux CLI
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - uden-biler
 
 permissions:
   contents: read
