@@ -11,6 +11,7 @@ on:
   push:
     branches:
       - main
+      - uden-biler
   workflow_dispatch:
 
 jobs:
