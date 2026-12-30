@@ -782,7 +782,7 @@ pub struct Args {
     /// Which 3D props to place: all, none, or a list of boat, car, crane, excavator,
     /// fountain, helicopter, jetbridge, landmark, lighthouse, plane, playground, starship,
     /// tombstone, tractor and windturbine. Given, it decides the props whatever --no-3d
-    /// says; left out, they follow --no-3d.
+    /// says; left out, they follow --no-3d, without cars.
     #[arg(long, value_parser = crate::structures::PropSet::parse)]
     pub props: Option<crate::structures::PropSet>,
 
@@ -1498,15 +1498,15 @@ impl Args {
         self.mode.skip_objects() || self.scale < OBJECT_SKIP_SCALE
     }
 
-    /// The prop families this run places: `--props`, else all or none by `--no-3d`;
-    /// none below `--props-min-scale`.
+    /// The prop families this run places: `--props`, else all but cars or none by
+    /// `--no-3d`; none below `--props-min-scale`.
     pub fn props(&self) -> crate::structures::PropSet {
         use crate::structures::PropSet;
         if self.props_min_scale.is_some_and(|min| self.scale < min) {
             return PropSet::NONE;
         }
         self.props.unwrap_or(if self.use_3d {
-            PropSet::ALL
+            PropSet::unasked()
         } else {
             PropSet::NONE
         })
@@ -3971,7 +3971,8 @@ mod tests {
         use crate::structures::{Prop, PropSet};
         let parse =
             |extra: &[&str]| Args::parse_from(["arnis", "--bbox", "1,2,3,4"].iter().chain(extra));
-        assert_eq!(parse(&[]).props(), PropSet::ALL);
+        assert_eq!(parse(&[]).props(), PropSet::unasked());
+        assert_eq!(parse(&["--props", "all"]).props(), PropSet::ALL);
         assert_eq!(parse(&["--no-3d"]).props(), PropSet::NONE);
         let car = parse(&["--no-3d", "--props", "car"]).props();
         assert!(car.has(Prop::Car) && !car.has(Prop::Boat));
@@ -3994,7 +3995,7 @@ mod tests {
             .props()
         };
         assert_eq!(at("0.4"), PropSet::NONE);
-        assert_eq!(at("0.5"), PropSet::ALL);
+        assert_eq!(at("0.5"), PropSet::unasked());
         assert!(Args::try_parse_from(["arnis", "--props-min-scale", "-1"]).is_err());
     }
 

@@ -58,6 +58,12 @@ impl PropSet {
         self.0 & (1 << prop as u16) != 0
     }
 
+    /// What a run places unasked: every family but cars, which Arnis-DK leaves out.
+    /// Only `--props` brings them back.
+    pub fn unasked() -> PropSet {
+        PropSet(PropSet::ALL.0 & !(1 << Prop::Car as u16))
+    }
+
     /// `all`, `none`, or a comma list of families.
     pub fn parse(spec: &str) -> Result<PropSet, String> {
         use clap::ValueEnum;
@@ -95,5 +101,9 @@ mod tests {
             PropSet::ALL.0.count_ones() as usize,
             Prop::value_variants().len()
         );
+        // Unasked, a run places every family but cars.
+        for prop in Prop::value_variants() {
+            assert_eq!(PropSet::unasked().has(*prop), *prop != Prop::Car);
+        }
     }
 }
