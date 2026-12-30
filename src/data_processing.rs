@@ -1956,8 +1956,11 @@ pub fn generate_world_with_options(
     // Ski runs, planned whole so their snow, aisles and poles agree across the tiles.
     let piste_index = {
         let height = |x: i32, z: i32| editor.get_ground_level(x, z);
+        // Arnis-DK: Danish maps stand all year, so a sledging hill is grass, not snow blocks,
+        // except in --winter.
+        let runs: &[ProcessedElement] = if args.winter { &elements } else { &[] };
         Arc::new(pistes::PisteIndex::build(
-            &elements,
+            runs,
             &pistes::Inputs {
                 xzbbox: &xzbbox,
                 scale: args.scale,
