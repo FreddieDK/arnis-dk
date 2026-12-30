@@ -102,6 +102,12 @@ pub enum DecalKey {
     },
     /// A motorway guide sign panel, as many tiles as its legend needs.
     Guide(Box<super::guide::GuidePanel>),
+    /// Arnis-DK: a picture from the landmark folder, by its file there.
+    Art {
+        name: &'static str,
+        cols: u8,
+        rows: u8,
+    },
 }
 
 /// Colour of a ski run, as its poles and boards show it.
@@ -156,6 +162,7 @@ impl DecalKey {
             DecalKey::LocalMap { .. } => (2, 2),
             DecalKey::PisteBoard { .. } => (2, 1),
             DecalKey::Guide(panel) => panel.dims(),
+            DecalKey::Art { cols, rows, .. } => (u32::from(*cols), u32::from(*rows)),
             _ => (1, 1),
         }
     }

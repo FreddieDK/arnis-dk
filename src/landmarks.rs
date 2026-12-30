@@ -1529,6 +1529,7 @@ enum FolderPlacement {
 /// Reads the landmarks in `dir` once, for every later world; returns how many there are.
 pub fn load_folder(dir: &std::path::Path) -> Result<usize, String> {
     let loaded = read_folder(dir)?;
+    crate::landmark_signs::load(dir)?;
     let count = loaded.len();
     FOLDER
         .set(loaded)
@@ -1752,6 +1753,27 @@ impl Landmark {
         }
     }
 
+    /// Its anchor in the world, if its reach overlaps the world.
+    fn anchor_in(&self, xzbbox: &XZBBox, llbbox: LLBBox, args: &Args) -> Option<(i32, i32)> {
+        let (x, z) = world_anchor(self.lat, self.lon, llbbox, args)?;
+        let reach = (self.reach_m as f64 * args.scale).ceil() as i32;
+        let overlaps = x + reach >= xzbbox.min_x()
+            && x - reach <= xzbbox.max_x()
+            && z + reach >= xzbbox.min_z()
+            && z - reach <= xzbbox.max_z();
+        overlaps.then_some((x, z))
+    }
+
+    /// Arnis-DK: the picture signs it carries in this world. They hang on whole blocks, so only
+    /// where the model stands as it was drawn.
+    fn signs(&self, args: &Args) -> &'static [crate::landmark_signs::Sign] {
+        if args.scale == 1.0 && self.spin(args) == 0.0 {
+            crate::landmark_signs::of(self.name)
+        } else {
+            &[]
+        }
+    }
+
     /// Where in its cell the anchor lies. A drawing turns about its origin cell's middle, as
     /// the map's cells turn about each other, so a quarter turn takes cells to cells.
     fn anchor_inset(&self) -> f64 {
@@ -1787,6 +1809,22 @@ pub fn placed(args: &Args) -> bool {
     args.props().has(crate::structures::Prop::Landmark) && !args.skip_objects() && args.buildings
 }
 
+/// Arnis-DK: the pictures the landmarks inside this world hang up as signs.
+pub(crate) fn sign_keys(
+    xzbbox: &XZBBox,
+    llbbox: LLBBox,
+    args: &Args,
+) -> Vec<crate::decals::DecalKey> {
+    if !placed(args) {
+        return Vec::new();
+    }
+    every_landmark()
+        .filter(|l| l.fits(args.rotation) && !l.signs(args).is_empty())
+        .filter(|l| l.anchor_in(xzbbox, llbbox, args).is_some())
+        .flat_map(|l| l.signs(args).iter().map(|s| s.key()))
+        .collect()
+}
+
 /// Resolve the landmarks inside this world and collect what they replace.
 /// `relief` is the terrain's blocks per metre, `None` without elevation.
 pub fn prescan(
@@ -1803,19 +1841,9 @@ pub fn prescan(
     }
 
     for landmark in every_landmark().filter(|l| l.fits(args.rotation)) {
-        let Some((world_x, world_z)) = world_anchor(landmark.lat, landmark.lon, llbbox, args)
-        else {
+        let Some((world_x, world_z)) = landmark.anchor_in(xzbbox, llbbox, args) else {
             continue;
         };
-        // The model only matters if its reach overlaps the world.
-        let reach = (landmark.reach_m as f64 * args.scale).ceil() as i32;
-        if world_x + reach < xzbbox.min_x()
-            || world_x - reach > xzbbox.max_x()
-            || world_z + reach < xzbbox.min_z()
-            || world_z - reach > xzbbox.max_z()
-        {
-            continue;
-        }
         let true_relief = relief.is_some_and(|bpm| (bpm / args.scale - 1.0).abs() <= 0.02);
         if matches!(landmark.model, Source::Terrain(_)) && !true_relief {
             println!(
@@ -3609,6 +3637,15 @@ fn place_beside(
         }
     }
 
+    let (anchor_x, anchor_z) = (landmark.anchor_x as i32, landmark.anchor_z as i32);
+    crate::landmark_signs::hang(editor, landmark.signs(args), |(x, y, z)| {
+        (
+            placement.world_x + x - anchor_x,
+            layer(y - landmark.ground_y),
+            placement.world_z + z - anchor_z,
+        )
+    });
+
     if placed > 0 {
         let credits = match landmark.model {
             Source::Drawing { credits, .. } => credits,
@@ -4193,6 +4230,37 @@ mod tests {
             .err()
             .expect("refused")
             .contains("twice"));
+    }
+
+    /// Each sign of the folder names a landmark, has a picture of its size, and hangs flat on
+    /// that model's own blocks with nothing of the model before it.
+    #[test]
+    fn every_landmark_sign_hangs_on_its_model() {
+        let names: HashMap<&str, &'static Landmark> = all().iter().map(|l| (l.name, *l)).collect();
+        for (name, signs) in crate::landmark_signs::all() {
+            let l = names.get(name).unwrap_or_else(|| panic!("no landmark {name}"));
+            let model = Model::load(l).unwrap();
+            let filled: HashSet<(i32, i32, i32)> = model
+                .voxels
+                .iter()
+                .map(|v| (i32::from(v.0), i32::from(v.1), i32::from(v.2)))
+                .collect();
+            for s in signs {
+                let png = image::load_from_memory(crate::landmark_signs::art(s.image).unwrap())
+                    .unwrap_or_else(|e| panic!("{}: {e}", s.image));
+                let size = (u32::from(s.cols) * 128, u32::from(s.rows) * 128);
+                assert_eq!((png.width(), png.height()), size, "{}", s.image);
+                for (col, row) in (0..i32::from(s.cols))
+                    .flat_map(|c| (0..i32::from(s.rows)).map(move |r| (c, r)))
+                {
+                    let (x, y, z) = s.block(col, row);
+                    assert!(filled.contains(&(x, y, z)), "{name}: no wall behind {s:?}");
+                    let (fx, fz) = [(0, -1), (0, 1), (-1, 0), (1, 0)][s.facing as usize - 2];
+                    let before = (x + fx, y, z + fz);
+                    assert!(!filled.contains(&before), "{name}: a block before {s:?}");
+                }
+            }
+        }
     }
 
     /// Looked up by identity so adding a landmark cannot repoint a test.

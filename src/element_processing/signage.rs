@@ -1056,6 +1056,7 @@ pub fn build_context(
         crate::element_processing::town_signs::plan(elements, guide_style, args.scale, bounds);
     town.trim(MAX_TOWN_TILES);
     keys.extend(town.keys());
+    keys.extend(crate::landmarks::sign_keys(bounds, llbbox, args));
     for post in intersections.values() {
         for blade in &post.blades {
             keys.insert(DecalKey::text(

@@ -57,6 +57,7 @@ mod ground_scatter;
 mod hytale_block_map;
 mod java_version;
 mod land_cover;
+mod landmark_signs;
 mod landmarks;
 mod live;
 mod luanti_block_map;

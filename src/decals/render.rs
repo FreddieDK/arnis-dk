@@ -69,6 +69,9 @@ pub fn render(key: &DecalKey, preview: Option<&PreviewRaster>) -> Canvas {
             templates::piste_marker(&mut canvas, *colour, number)
         }
         DecalKey::Guide(panel) => super::guide::render(&mut canvas, panel),
+        DecalKey::Art { name, .. } => {
+            blit_art(&mut canvas, crate::landmark_signs::art(name), "sign")
+        }
     }
     canvas
 }
