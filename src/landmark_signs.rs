@@ -252,8 +252,7 @@ mod tests {
     fn a_sign_hangs_where_there_is_wall_behind_it() {
         let bbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
         let ll = LLBBox::new(55.0, 12.0, 55.001, 12.001).unwrap();
-        let mut editor =
-            WorldEditor::new(std::path::PathBuf::from("/dev/null/unused"), &bbox, ll);
+        let mut editor = WorldEditor::new(std::path::PathBuf::from("/dev/null/unused"), &bbox, ll);
         let sign = Sign {
             image: "name.png",
             at: (4, 6, 2),

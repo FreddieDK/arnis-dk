@@ -4238,7 +4238,9 @@ mod tests {
     fn every_landmark_sign_hangs_on_its_model() {
         let names: HashMap<&str, &'static Landmark> = all().iter().map(|l| (l.name, *l)).collect();
         for (name, signs) in crate::landmark_signs::all() {
-            let l = names.get(name).unwrap_or_else(|| panic!("no landmark {name}"));
+            let l = names
+                .get(name)
+                .unwrap_or_else(|| panic!("no landmark {name}"));
             let model = Model::load(l).unwrap();
             let filled: HashSet<(i32, i32, i32)> = model
                 .voxels
@@ -4250,8 +4252,8 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{}: {e}", s.image));
                 let size = (u32::from(s.cols) * 128, u32::from(s.rows) * 128);
                 assert_eq!((png.width(), png.height()), size, "{}", s.image);
-                for (col, row) in (0..i32::from(s.cols))
-                    .flat_map(|c| (0..i32::from(s.rows)).map(move |r| (c, r)))
+                for (col, row) in
+                    (0..i32::from(s.cols)).flat_map(|c| (0..i32::from(s.rows)).map(move |r| (c, r)))
                 {
                     let (x, y, z) = s.block(col, row);
                     assert!(filled.contains(&(x, y, z)), "{name}: no wall behind {s:?}");
