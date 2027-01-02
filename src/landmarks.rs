@@ -1639,6 +1639,17 @@ pub struct LandmarkPrescan {
 }
 
 impl LandmarkPrescan {
+    /// Stands the landmarks on the layers `fit_ground` laid the ground for.
+    pub(crate) fn settle(&mut self, layers: &HashMap<&'static str, i32>) {
+        for placement in &mut self.placements {
+            if let Some(&layer) = layers.get(placement.landmark.name) {
+                placement.base_y.get_or_insert(layer);
+            }
+        }
+    }
+}
+
+impl LandmarkPrescan {
     /// OSM elements a landmark replaces, also fed to the 3D-model prescan.
     pub fn suppressed(&self) -> &HashSet<(&'static str, u64)> {
         &self.suppressed
@@ -4114,6 +4125,124 @@ fn ground_samples<'a>(
     footing.chain(grid)
 }
 
+/// Blocks beside a folder model's walls over which the ground is brought to its floor.
+const APRON: usize = 12;
+
+/// The level a folder model's ground is laid at, from the levels beside its walls: the higher
+/// side's, so no door ends in a pit, but at most two blocks over the middle one. A bank against
+/// one wall is cut back instead of lifting the whole model onto it.
+fn apron_level(levels: &mut [i32]) -> Option<i32> {
+    if levels.is_empty() {
+        return None;
+    }
+    levels.sort_unstable();
+    let middle = levels[levels.len() / 2];
+    Some(levels[(levels.len() - 1) * 4 / 5].min(middle + 2))
+}
+
+/// A ground height `steps` cells from the wall of a model at `level`: as it lies, but no more than
+/// half a block off for each step past the first.
+fn apron_height(height: f32, level: i32, steps: usize) -> f32 {
+    let room = steps.saturating_sub(1) as f32 * 0.5;
+    height.clamp(level as f32 - room, level as f32 + room)
+}
+
+/// Arnis-DK: brings the ground to the folder's models. Their floors are flat and Danish streets
+/// are not, so at the middle height of its ground a long model stood a block or more in the ground
+/// at one end. Each is laid at the higher side, and the ground beside its walls slopes to it. Run
+/// before anything reads the ground, so roads, hedges and gardens follow. Returns the layer each
+/// one stands on, for `LandmarkPrescan::settle`.
+pub(crate) fn fit_ground(
+    ground: &mut crate::ground::Ground,
+    xzbbox: &XZBBox,
+    llbbox: LLBBox,
+    args: &Args,
+) -> HashMap<&'static str, i32> {
+    use crate::coordinate_system::cartesian::XZPoint;
+    let mut settled = HashMap::new();
+    if !placed(args) || args.scale != 1.0 {
+        return settled;
+    }
+    // Per cell the nearest model wall's distance and level.
+    let mut cells: HashMap<(i32, i32), (usize, i32)> = HashMap::new();
+    for landmark in FOLDER.get().into_iter().flatten().copied() {
+        let flat = matches!(landmark.model, Source::Schem(_))
+            && landmark.ground_offset == 0
+            && landmark.ground_overlap == 0
+            && landmark.ground_ring_m == 0.0;
+        if !flat || !landmark.fits(args.rotation) {
+            continue;
+        }
+        let Some((world_x, world_z)) = landmark.anchor_in(xzbbox, llbbox, args) else {
+            continue;
+        };
+        let Ok(model) = Model::load(landmark) else {
+            continue;
+        };
+        let placement = LandmarkPlacement {
+            landmark,
+            world_x,
+            world_z,
+            base_y: None,
+        };
+        // The course flush with the ground, a forecourt's paving too, and what stands on it.
+        let (low, high) = (landmark.ground_y - 1, landmark.ground_y + 2);
+        let feet: HashSet<(i32, i32)> = model
+            .voxels
+            .iter()
+            .filter(|v| (low..=high).contains(&i32::from(v.1)))
+            .map(|v| {
+                let (mx, mz) = (f64::from(v.0) + 0.5, f64::from(v.2) + 0.5);
+                let (wx, wz) = to_world_xz(&placement, args, mx, mz);
+                (wx.floor() as i32, wz.floor() as i32)
+            })
+            .collect();
+        let steps = steps_from(&feet, APRON);
+        let mut levels: Vec<i32> = steps
+            .iter()
+            .filter(|(&(x, z), &n)| n == 2 && xzbbox.contains(&XZPoint::new(x, z)))
+            .map(|(&(x, z), _)| ground.level(XZPoint::new(x - xzbbox.min_x(), z - xzbbox.min_z())))
+            .collect();
+        let Some(level) = apron_level(&mut levels) else {
+            continue;
+        };
+        settled.insert(landmark.name, level + 1);
+        for (cell, n) in steps {
+            let entry = cells.entry(cell).or_insert((n, level));
+            // The same distance from two models: the order in the folder decides.
+            if n < entry.0 {
+                *entry = (n, level);
+            }
+        }
+    }
+    ground.reshape(|x, z, height| {
+        cells
+            .get(&(x + xzbbox.min_x(), z + xzbbox.min_z()))
+            .map(|&(n, level)| apron_height(height, level, n))
+    });
+    settled
+}
+
+/// Cells within `reach` of `feet` and how many steps away each lies, 0 on them.
+fn steps_from(feet: &HashSet<(i32, i32)>, reach: usize) -> HashMap<(i32, i32), usize> {
+    let mut steps: HashMap<(i32, i32), usize> = feet.iter().map(|&c| (c, 0)).collect();
+    let mut edge: Vec<(i32, i32)> = feet.iter().copied().collect();
+    for n in 1..=reach {
+        let mut next = Vec::new();
+        for (x, z) in edge {
+            for (dx, dz) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))) {
+                let cell = (x + dx, z + dz);
+                if let std::collections::hash_map::Entry::Vacant(free) = steps.entry(cell) {
+                    free.insert(n);
+                    next.push(cell);
+                }
+            }
+        }
+        edge = next;
+    }
+    steps
+}
+
 /// Deepest foundation built when terrain falls away below a landmark.
 const MAX_FOUNDATION_DEPTH: i32 = 64;
 
@@ -4197,6 +4326,30 @@ mod tests {
             })
             .collect();
         format!(r#"{{"version": 1, "landmarks": [{}]}}"#, entries.join(", "))
+    }
+
+    #[test]
+    fn a_model_is_laid_at_the_higher_side_of_its_ground() {
+        // A street that rises a block along the model: the higher half decides.
+        let mut slope = [107, 107, 107, 107, 107, 108, 108, 108, 108, 108];
+        assert_eq!(apron_level(&mut slope), Some(108));
+        // One tall bank does not lift it, and a steep site at most two blocks.
+        let mut bank = [107, 107, 107, 107, 107, 107, 107, 107, 107, 115];
+        assert_eq!(apron_level(&mut bank), Some(107));
+        let mut steep = [100, 101, 102, 103, 104, 105, 106, 107, 108, 109];
+        assert_eq!(apron_level(&mut steep), Some(107));
+        assert_eq!(apron_level(&mut []), None);
+    }
+
+    #[test]
+    fn the_ground_slopes_to_a_models_walls() {
+        assert_eq!(apron_height(110.0, 107, 0), 107.0);
+        assert_eq!(apron_height(110.0, 107, 1), 107.0);
+        assert_eq!(apron_height(110.0, 107, 3), 108.0);
+        assert_eq!(apron_height(104.0, 107, 3), 106.0);
+        assert_eq!(apron_height(107.4, 107, 3), 107.4);
+        let steps = steps_from(&HashSet::from([(0, 0)]), 2);
+        assert_eq!((steps.len(), steps[&(0, 0)], steps[&(-2, 1)]), (25, 0, 2));
     }
 
     #[test]

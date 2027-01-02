@@ -1633,6 +1633,8 @@ pub fn generate_world_with_options(
     }
 
     let mut ground = ground;
+    // Arnis-DK: before anything reads the ground, it is brought to the folder's models.
+    let landmark_layers = crate::landmarks::fit_ground(&mut ground, &xzbbox, llbbox, args);
     let roads_at_grade = ground.take_roads_at_grade();
     let ground = Arc::new(ground);
     let mut bench = crate::bench::Bench::new(args.benchmark);
@@ -2173,6 +2175,7 @@ pub fn generate_world_with_options(
     let mut landmarks = skylights::with_taken(&ground_skylights, &mut elements, |elements| {
         crate::landmarks::prescan(elements, &xzbbox, llbbox, args, relief)
     });
+    landmarks.settle(&landmark_layers);
     // The building entries next: a drawing goes in as a landmark, values leave the building
     // to the generator, and the models below take neither.
     let entries = skylights::with_taken(&ground_skylights, &mut elements, |elements| {

@@ -1311,6 +1311,31 @@ impl Ground {
         );
     }
 
+    /// Arnis-DK: sets the height of every elevation cell for which `new`, given the block it lies on
+    /// (from the area's own corner) and its height, returns one.
+    pub(crate) fn reshape(&mut self, new: impl Fn(i32, i32, f32) -> Option<f32>) {
+        let Some(data) = self
+            .elevation_data
+            .as_mut()
+            .filter(|_| self.elevation_enabled)
+        else {
+            return;
+        };
+        let blocks =
+            |cells: usize, world: usize| (world - 1).max(1) as f64 / (cells - 1).max(1) as f64;
+        let along_x = blocks(data.width, data.world_width);
+        let along_z = blocks(data.height, data.world_height);
+        for (gz, row) in data.heights.iter_mut().enumerate() {
+            let z = (gz as f64 * along_z).round() as i32;
+            for (gx, height) in row.iter_mut().enumerate() {
+                let x = (gx as f64 * along_x).round() as i32;
+                if let Some(h) = new(x, z, *height) {
+                    *height = h;
+                }
+            }
+        }
+    }
+
     /// Trim ESA water back to land where OSM shows roads, buildings or its own shoreline.
     pub fn apply_osm_land_override(
         &mut self,
