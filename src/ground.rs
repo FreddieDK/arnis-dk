@@ -1314,7 +1314,11 @@ impl Ground {
     /// Arnis-DK: sets the height of every elevation cell for which `new`, given the block it lies on
     /// (from the area's own corner) and its height, returns one.
     pub(crate) fn reshape(&mut self, new: impl Fn(i32, i32, f32) -> Option<f32>) {
-        let Some(data) = self.elevation_data.as_mut().filter(|_| self.elevation_enabled) else {
+        let Some(data) = self
+            .elevation_data
+            .as_mut()
+            .filter(|_| self.elevation_enabled)
+        else {
             return;
         };
         let blocks =
